@@ -469,6 +469,13 @@ impl Launcher {
             );
             self.update_download_details(cx);
         }
+        if kind == "uninstall"
+            && steam_operation.is_none()
+            && let Some(game) = self.games.iter().find(|g| g.source.key == key)
+        {
+            let title = game.title.clone();
+            self.notice_until_replaced(format!("Uninstalling {title}…"), cx);
+        }
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let action_key = key.clone();
@@ -520,8 +527,9 @@ impl Launcher {
                 cx.notify();
             })
             .ok();
+            // The uninstall command has finished by now, so the library can
+            // show the result straight away.
             if refresh {
-                cx.background_executor().timer(millis(3500)).await;
                 this.update(cx, |this, cx| this.start_refresh(false, cx))
                     .ok();
             }

@@ -612,14 +612,22 @@ impl Launcher {
             .as_ref()
             .and_then(|a| a.note.clone())
             .unwrap_or_else(|| {
-                if game.source.store == "steam" {
-                    "Removes the local game files. The game stays in your Steam library.".into()
+                let library = if game.source.store == "steam" {
+                    "Steam"
                 } else {
-                    format!(
-                        "{} will handle removing this installation.",
-                        raesir_backend::catalog::client_label(&game.source.client)
-                    )
-                }
+                    raesir_backend::catalog::client_label(&game.source.client)
+                };
+                let path = game
+                    .source
+                    .installations
+                    .iter()
+                    .find(|i| i.os == raesir_backend::model::Os::host() && !i.path.is_empty())
+                    .map(|i| i.path.as_str());
+                let files = match path {
+                    Some(path) => format!("Deletes the game files from {path}."),
+                    None => "Deletes the local game files.".into(),
+                };
+                format!("{files} {} stays in your {library} library.", game.title)
             });
         modal(30., |panel| {
             panel

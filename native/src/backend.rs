@@ -525,6 +525,16 @@ impl Backend {
         if kind == "install" {
             return Err("Background installation is unavailable for this game".into());
         }
+        if kind == "uninstall" && matches!(action.target, ActionTarget::Command { .. }) {
+            let title = report
+                .catalog
+                .iter()
+                .find(|game| game.key == key)
+                .map_or("the game", |game| game.title.as_str());
+            actions::run_to_completion(&action.target)
+                .map_err(|error| format!("Couldn't uninstall {title}: {error}"))?;
+            return Ok(format!("Uninstalled {title}"));
+        }
         actions::perform(&report, key, kind)
     }
 

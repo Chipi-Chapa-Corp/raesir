@@ -1,5 +1,11 @@
 use crate::model::*;
-use std::process::{Command, Stdio};
+use std::{
+    collections::VecDeque,
+    io::{BufRead, BufReader},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
+};
 
 pub fn perform(report: &Report, key: &str, kind: &str) -> Result<String, String> {
     let action = resolve(report, key, kind)?;
@@ -18,7 +24,11 @@ pub fn perform(report: &Report, key: &str, kind: &str) -> Result<String, String>
             return launch_heroic(game, url);
         }
     }
-    dispatch(&action.target)?;
+    if kind == "launch" && matches!(action.target, ActionTarget::Command { .. }) {
+        launch_watched(&action.target)?;
+    } else {
+        dispatch(&action.target)?;
+    }
     Ok(action
         .note
         .unwrap_or_else(|| format!("Sent to {}", crate::catalog::client_label(&action.client))))
@@ -265,32 +275,153 @@ fn dispatch_with_visibility(target: &ActionTarget, hide: bool) -> Result<(), Str
         return Err("Client actions are disabled in this diagnostic profile".into());
     }
     let mut command = match target {
-        ActionTarget::Steam { .. } => {
-            return Err("Steam installation requests must be handled by the launcher".into());
-        }
         ActionTarget::Url { url } if !hide => return open_url(url),
-        ActionTarget::Url { .. } => return Err("This action requires a desktop link".into()),
-        ActionTarget::Command {
-            program,
-            args,
-            env,
-            cwd,
-        } => {
-            if program.trim().is_empty() || program.contains(['\0', '\r', '\n']) {
-                return Err("Invalid client executable".into());
-            }
-            let mut command = Command::new(program);
-            command.args(args).envs(env);
-            if let Some(path) = cwd {
-                command.current_dir(path);
-            }
-            command
-        }
+        _ => client_command(target, hide)?,
     };
+    command.stderr(Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Could not open the client: {e}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Run a client command in the background and wait for it, so its failure
+/// reaches the user instead of disappearing with a detached process.
+pub fn run_to_completion(target: &ActionTarget) -> Result<(), String> {
+    let mut command = client_command(target, true)?;
+    command.stderr(Stdio::piped());
+    let output = command
+        .output()
+        .map_err(|e| format!("Could not start the client: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(failure_reason(stderr.lines(), output.status))
+}
+
+/// How long a launch is watched for a client that gives up before the game
+/// starts. A launch still running after this is left to the game.
+const LAUNCH_GRACE: Duration = Duration::from_secs(20);
+
+/// Start a game through its client and watch the first moments of the launch,
+/// so a client that refuses to start the game reports why.
+pub fn launch_watched(target: &ActionTarget) -> Result<(), String> {
+    launch_watched_for(target, LAUNCH_GRACE)
+}
+
+fn launch_watched_for(target: &ActionTarget, grace: Duration) -> Result<(), String> {
+    let mut command = client_command(target, false)?;
+    command.stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Could not open the client: {e}"))?;
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    let (drained, finished) = mpsc::channel();
+    if let Some(stderr) = child.stderr.take() {
+        let tail = tail.clone();
+        // Keeps draining for the whole session so the client never blocks on
+        // a full pipe; only the last lines are kept.
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                let mut tail = tail.lock().unwrap_or_else(|p| p.into_inner());
+                if tail.len() == 64 {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
+            let _ = drained.send(());
+        });
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                // A helper the client started can keep the pipe open, so the
+                // reader is given a moment rather than waited on.
+                let _ = finished.recv_timeout(Duration::from_millis(500));
+                let tail = tail.lock().unwrap_or_else(|p| p.into_inner());
+                return Err(failure_reason(tail.iter().map(String::as_str), status));
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => break,
+        }
+    }
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// The line that explains a failed client command: Ferestre's `!!` error with
+/// its causes, or else the last thing the client printed.
+fn failure_reason<'a>(
+    lines: impl IntoIterator<Item = &'a str>,
+    status: std::process::ExitStatus,
+) -> String {
+    let lines: Vec<&str> = lines.into_iter().collect();
+    let reason = if let Some(start) = lines.iter().rposition(|line| line.starts_with("!! ")) {
+        let causes = lines[start + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("   ") && !line.trim().is_empty())
+            .map(|line| line.trim());
+        std::iter::once(lines[start].trim_start_matches("!! ").trim())
+            .chain(causes)
+            .collect::<Vec<_>>()
+            .join(": ")
+    } else {
+        lines
+            .iter()
+            .map(|line| line.trim())
+            .rfind(|line| !line.is_empty())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if reason.is_empty() {
+        format!("The client exited with {status}")
+    } else {
+        reason.chars().take(300).collect()
+    }
+}
+
+fn client_command(target: &ActionTarget, hide: bool) -> Result<Command, String> {
+    if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
+        return Err("Client actions are disabled in this diagnostic profile".into());
+    }
+    let ActionTarget::Command {
+        program,
+        args,
+        env,
+        cwd,
+    } = target
+    else {
+        return Err(match target {
+            ActionTarget::Steam { .. } => {
+                "Steam installation requests must be handled by the launcher"
+            }
+            _ => "This action requires a desktop link",
+        }
+        .into());
+    };
+    if program.trim().is_empty() || program.contains(['\0', '\r', '\n']) {
+        return Err("Invalid client executable".into());
+    }
+    let mut command = Command::new(program);
     command
+        .args(args)
+        .envs(env)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null());
+    if let Some(path) = cwd {
+        command.current_dir(path);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -299,13 +430,9 @@ fn dispatch_with_visibility(target: &ActionTarget, hide: bool) -> Result<(), Str
             command.show_window(0); // SW_HIDE
         }
     }
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("Could not open the client: {e}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    #[cfg(not(windows))]
+    let _ = hide;
+    Ok(command)
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -469,6 +596,58 @@ pub fn support(project: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn watched_launches_report_early_failures_and_leave_running_games_alone() {
+        let shell = |script: &str| ActionTarget::Command {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: Default::default(),
+            cwd: None,
+        };
+        let grace = Duration::from_secs(5);
+        assert_eq!(
+            launch_watched_for(
+                &shell("echo ':: starting' >&2; echo '!! RuneScape is not installed' >&2; echo '   download it first' >&2; exit 1"),
+                grace
+            ),
+            Err("RuneScape is not installed: download it first".into())
+        );
+        let started = Instant::now();
+        assert_eq!(launch_watched_for(&shell("sleep 3"), Duration::from_millis(300)), Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A helper holding stderr open must not hold up the report.
+        let started = Instant::now();
+        assert_eq!(
+            launch_watched_for(&shell("(sleep 3 &) ; echo 'gave up' >&2; exit 2"), grace),
+            Err("gave up".into())
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn waited_client_commands_report_their_last_error_line() {
+        let shell = |script: &str| ActionTarget::Command {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: Default::default(),
+            cwd: None,
+        };
+        assert_eq!(run_to_completion(&shell("exit 0")), Ok(()));
+        assert_eq!(
+            run_to_completion(&shell(
+                "echo noise >&2; echo 'title is running' >&2; exit 3"
+            )),
+            Err("title is running".into())
+        );
+        assert!(
+            run_to_completion(&shell("exit 4"))
+                .unwrap_err()
+                .contains("exit status: 4")
+        );
+    }
+
     use super::*;
 
     #[test]

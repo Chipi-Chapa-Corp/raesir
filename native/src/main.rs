@@ -471,6 +471,13 @@ impl Launcher {
         cx.notify();
     }
 
+    /// A notice for work in progress: it stays until the next notice replaces it.
+    fn notice_until_replaced(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice = Some(text);
+        self.notice_task = None;
+        cx.notify();
+    }
+
     fn hover(&mut self, i: usize, entered: bool, cx: &mut Context<Self>) {
         if entered {
             self.hovered = Some(i);
