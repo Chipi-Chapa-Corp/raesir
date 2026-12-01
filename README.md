@@ -263,7 +263,10 @@ Windows needs a compatible filesystem reader to access Linux partitions, such as
 
 On x86-64 Linux, open the Xbox library and select **Set up Xbox** if no Xbox client is installed.
 Raesir installs the CLI and its supporting files from the signed [Chipi-Chapa-Corp Ferestre releases](https://github.com/Chipi-Chapa-Corp/ferestre/releases).
-For an existing managed installation, open **Settings → Xbox CLI → Update or repair** to switch to the fork.
+Raesir checks for Ferestre CLI updates when it opens and hourly while running.
+Existing managed installations switch to the fork automatically when Xbox games and downloads are idle.
+Use **Settings → Xbox CLI → Update or repair** to check immediately or reinstall the current release.
+**Uninstall** removes the managed CLI and keeps Xbox games, sign-in, and runtime data.
 Select **Install Xbox runtime** to download the runtime before or after signing in.
 The Xbox library and Downloads show the current stage and bytes received. The background download continues if you close Raesir.
 Select **Sign in to Xbox** to open the Microsoft sign-in window and import the account's library. Game downloads and launches use the controls in Raesir.

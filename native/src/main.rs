@@ -54,6 +54,12 @@ const CARD_TITLE_FONT_SIZE: f32 = 1.125;
 const CARD_TITLE_OVERLAP: f32 = 0.08;
 const CARD_POSTER_RATIO: f32 = 1.5;
 
+#[derive(Clone)]
+enum UninstallTarget {
+    Game(String),
+    XboxCli,
+}
+
 struct Launcher {
     backend: Arc<backend::Backend>,
     report: Option<Arc<Report>>,
@@ -64,6 +70,7 @@ struct Launcher {
     load_error: Option<String>,
     load_task: Option<Task<()>>,
     ferestre_task: Option<(library::FerestreSetup, Task<()>)>,
+    ferestre_cli_checked: Option<Instant>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -89,7 +96,7 @@ struct Launcher {
     game_menu: Option<(String, Point<Pixels>)>,
     details: Option<Entity<details::DetailsPage>>,
     mods: Option<Entity<mods::ModBrowser>>,
-    confirm: Option<String>,
+    confirm: Option<UninstallTarget>,
     artwork_pending: HashMap<String, artwork::Job>,
     artwork_attempted: HashSet<String>,
     artwork_cache: artwork::Cache,
@@ -199,6 +206,7 @@ impl Launcher {
             load_error: None,
             load_task: None,
             ferestre_task: None,
+            ferestre_cli_checked: None,
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -973,6 +981,11 @@ impl Render for Launcher {
             .text_color(rgb(0xf0f8f3))
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ClearSearch, window, cx| {
+                if this.confirm.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.mods.is_some() && (this.menu || this.downloads_open) {
                     this.menu = false;
                     this.close_downloads(cx);
@@ -1000,7 +1013,6 @@ impl Render for Launcher {
                 this.search.update(cx, |search, cx| search.emplace("", cx));
                 this.menu = false;
                 this.game_menu = None;
-                this.confirm = None;
                 window.focus(&this.focus, cx);
                 cx.notify();
             }))
@@ -1040,6 +1052,11 @@ impl Render for Launcher {
                     return;
                 }
                 if key.key == "escape" {
+                    if this.confirm.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if this.mods.is_some() && (this.menu || this.downloads_open) {
                         this.menu = false;
                         this.close_downloads(cx);
@@ -1073,7 +1090,6 @@ impl Render for Launcher {
                     this.search.update(cx, |search, cx| search.emplace("", cx));
                     this.menu = false;
                     this.game_menu = None;
-                    this.confirm = None;
                     window.focus(&this.focus, cx);
                     cx.notify();
                 }

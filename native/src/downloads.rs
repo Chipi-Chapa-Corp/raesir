@@ -175,6 +175,10 @@ fn queue_order(progress: &Progress) -> (u8, u64) {
 
 impl Launcher {
     pub(crate) fn control_download(&mut self, key: String, resume: bool, cx: &mut Context<Self>) {
+        if resume && key.starts_with("xbox:") && self.xbox_cli_changing() {
+            self.notice("Wait for Xbox CLI maintenance to finish.".into(), cx);
+            return;
+        }
         if self.closing || self.pending_action.is_some() {
             return;
         }

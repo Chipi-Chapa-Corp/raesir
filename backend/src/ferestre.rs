@@ -45,7 +45,9 @@ fn find_managed_cli(data_dir: &Path) -> Option<PathBuf> {
 }
 
 fn managed_cli_ready(dir: &Path) -> bool {
-    [
+    dir.ancestors().take(3).all(|path| {
+        path.symlink_metadata().is_ok_and(|metadata| metadata.is_dir())
+    }) && [
         CLI,
         XODUS,
         XODUS_SERVICE,
@@ -581,17 +583,33 @@ fn repair_sets_aside_only_the_incomplete_target_runtime() {
     }));
 }
 
-pub fn install_managed(maintenance: bool) -> Result<(), String> {
-    check_setup_enabled()?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CliOperation {
+    Install,
+    Update,
+    Repair,
+    Uninstall,
+}
+
+pub fn manage_cli(
+    downloads: &crate::downloads::Manager,
+    operation: CliOperation,
+) -> Result<bool, String> {
+    if operation == CliOperation::Uninstall {
+        if env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
+            return Err("Ferestre setup is disabled in this diagnostic profile".into());
+        }
+    } else {
+        check_setup_enabled()?;
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     {
         let data = managed_data_dir().ok_or("Could not find a user data directory for Ferestre")?;
-        let path = find_managed_cli(&data).unwrap_or_else(|| cli_directory(&data, storage::APP_ID));
-        install::run(&path, maintenance)
+        install::run(&data, downloads, operation)
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
-        let _ = maintenance;
+        let _ = downloads;
         Err("Ferestre setup requires x86-64 Linux".into())
     }
 }
@@ -619,17 +637,21 @@ mod install {
         time::Duration,
     };
 
-    const RELEASE_API: &str = "https://api.github.com/repos/Chipi-Chapa-Corp/ferestre/releases/latest";
+    const RELEASE_REPOSITORY: &str = "Chipi-Chapa-Corp/ferestre";
     const RELEASE_KEY: &str = "RWTeiEdWAt82EZS1hXsQ1jqUdc1z5LHt1pN6jEWJ22spMJo5zyBZUa6N";
     const ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
 
-    pub(super) fn run(path: &Path, maintenance: bool) -> Result<(), String> {
-        if !maintenance && managed_installed() {
-            return Ok(());
-        }
+    fn lease(path: &Path) -> Result<fs::File, String> {
         let dir = path
             .parent()
             .ok_or("Invalid Ferestre installation directory")?;
+        for parent in dir.ancestors().take(2) {
+            match parent.symlink_metadata() {
+                Ok(metadata) if metadata.is_dir() => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                _ => return Err("The Xbox CLI directory is not managed by Raesir".into()),
+            }
+        }
         fs::create_dir_all(dir)
             .map_err(|err| format!("Could not create Ferestre directory: {err}"))?;
         let lease = fs::OpenOptions::new()
@@ -642,27 +664,53 @@ mod install {
         lease
             .try_lock()
             .map_err(|_| "Ferestre setup is already running")?;
-        if !maintenance && managed_cli_ready(path) {
-            return Ok(());
+        Ok(lease)
+    }
+
+    pub(super) fn run(
+        data: &Path,
+        downloads: &crate::downloads::Manager,
+        operation: CliOperation,
+    ) -> Result<bool, String> {
+        if operation == CliOperation::Update && find_managed_cli(data).is_none() {
+            return Ok(false);
         }
+        let current = cli_directory(data, storage::APP_ID);
+        let _lease = lease(&current)?;
+        if operation == CliOperation::Uninstall {
+            return downloads.with_idle_ferestre_cli(|| uninstall(data, &current));
+        }
+        let installed = find_managed_cli(data);
+        if (operation == CliOperation::Install && installed.is_some())
+            || (operation == CliOperation::Update && installed.is_none())
+        {
+            return Ok(false);
+        }
+        let path = installed.as_deref().unwrap_or(&current);
+        // Older Raesir versions lock the directory containing the active CLI.
+        let _legacy_lease = (path != current).then(|| lease(path)).transpose()?;
+        downloads.with_idle_ferestre_cli(|| Ok(()))?;
 
         let http = crate::http::https_only()?;
+        let release_api = format!("https://api.github.com/repos/{RELEASE_REPOSITORY}/releases/latest");
         let release: serde_json::Value =
-            serde_json::from_str(&read_text(http, RELEASE_API, 128 * 1024)?)
+            serde_json::from_str(&read_text(http, &release_api, 128 * 1024)?)
                 .map_err(|_| "Ferestre returned invalid release metadata")?;
         let tag = release["tag_name"].as_str().unwrap_or_default();
         let version = release_version(tag).ok_or("Ferestre returned an unsupported release tag")?;
-        if let Some(installed) = installed_version(path)
-            && version_numbers(&installed) > version_numbers(version)
-        {
-            return Err("A newer Xbox client is already installed".into());
+        let installed = installed_version(path);
+        let current_source = fs::read_to_string(path.join("release-source"))
+            .is_ok_and(|source| source == RELEASE_REPOSITORY);
+        if !needs_release(operation, installed.as_deref(), version, current_source)? {
+            return Ok(false);
         }
+        let dir = path.parent().ok_or("Invalid Ferestre installation directory")?;
         let package = format!("ferestre-{version}");
         let name = format!("{package}-x86_64.tar.zst");
-        let url = format!("https://github.com/Chipi-Chapa-Corp/ferestre/releases/download/{tag}/{name}");
+        let url = format!("https://github.com/{RELEASE_REPOSITORY}/releases/download/{tag}/{name}");
         let signature = read_text(http, &format!("{url}.minisig"), 4096)?;
         let signature = release_signature(&signature, &name, version)?;
-        let response = download(http, &url)?;
+        let response = download(http, &url, Duration::from_secs(180))?;
         let mut archive = tempfile::NamedTempFile::new_in(dir)
             .map_err(|err| format!("Could not stage Ferestre: {err}"))?;
         let size = io::copy(&mut response.take(ARCHIVE_LIMIT + 1), archive.as_file_mut())
@@ -677,9 +725,102 @@ mod install {
             .map_err(|err| format!("Could not extract Ferestre CLI: {err}"))?;
         fs::write(staging.path().join("version"), version)
             .map_err(|err| format!("Could not record the Ferestre version: {err}"))?;
-        publish(staging.path(), path)
-            .map_err(|err| format!("Could not install Ferestre: {err}"))?;
-        Ok(())
+        fs::write(staging.path().join("release-source"), RELEASE_REPOSITORY)
+            .map_err(|err| format!("Could not record the Ferestre release source: {err}"))?;
+        downloads.with_idle_ferestre_cli(|| {
+            publish(staging.path(), path)
+                .map_err(|err| format!("Could not install Ferestre: {err}"))?;
+            Ok(true)
+        })
+    }
+
+    fn needs_release(
+        operation: CliOperation,
+        installed: Option<&str>,
+        release: &str,
+        current_source: bool,
+    ) -> Result<bool, String> {
+        let installed = installed.and_then(version_numbers);
+        let release = version_numbers(release);
+        if installed > release {
+            return if operation == CliOperation::Update {
+                Ok(false)
+            } else {
+                Err("A newer Xbox client is already installed".into())
+            };
+        }
+        Ok(operation != CliOperation::Update || installed != release || !current_source)
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn automatic_update_migrates_legacy_installs_without_downgrading() {
+        let update = CliOperation::Update;
+        assert!(needs_release(update, Some("0.1.28"), "0.1.30", false).unwrap());
+        assert!(needs_release(update, Some("0.1.30"), "0.1.30", false).unwrap());
+        assert!(!needs_release(update, Some("0.1.30"), "0.1.30", true).unwrap());
+        assert!(!needs_release(update, Some("0.1.31"), "0.1.30", false).unwrap());
+        assert!(needs_release(CliOperation::Repair, Some("0.1.30"), "0.1.30", true).unwrap());
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn uninstall_removes_managed_copies_and_never_reinstalls_them() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let downloads = crate::downloads::Manager::new(&data);
+        let current = cli_directory(&data, storage::APP_ID);
+        let legacy = cli_directory(&data, storage::PREVIOUS_APP_IDS[0]);
+        let linked = cli_directory(&data, storage::PREVIOUS_APP_IDS[1]);
+        let standalone = root.path().join("standalone/cli");
+        let runtime = root.path().join("ferestre/runtimes");
+        for dir in [&current, &legacy, &standalone, &runtime] {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("marker"), "installed").unwrap();
+        }
+        fs::create_dir_all(linked.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&standalone, &linked).unwrap();
+
+        assert!(run(&data, &downloads, CliOperation::Uninstall).unwrap());
+        assert!(!current.exists());
+        assert!(!legacy.exists());
+        assert!(linked.is_symlink());
+        assert!(standalone.join("marker").is_file());
+        assert!(runtime.join("marker").is_file());
+        assert!(!run(&data, &downloads, CliOperation::Uninstall).unwrap());
+        assert!(!run(&data, &downloads, CliOperation::Update).unwrap());
+    }
+
+    fn uninstall(data: &Path, current: &Path) -> Result<bool, String> {
+        let mut paths = Vec::new();
+        let mut legacy_leases = Vec::new();
+        for path in cli_directories(data) {
+            // Only inspect Raesir's own install directories without following
+            // links to a standalone copy.
+            let mut inside = true;
+            for entry in path.ancestors().take_while(|entry| *entry != data) {
+                match fs::symlink_metadata(entry) {
+                    Ok(info) => inside &= info.is_dir(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => inside = false,
+                    Err(error) => return Err(format!("Could not inspect the Xbox CLI: {error}")),
+                }
+            }
+            if inside {
+                if path != current {
+                    legacy_leases.push(lease(&path)?);
+                }
+                paths.push(path);
+            }
+        }
+        for path in paths.iter().rev() {
+            let parent = path.parent().ok_or("Invalid Ferestre installation directory")?;
+            let removed = tempfile::tempdir_in(parent)
+                .map_err(|error| format!("Could not prepare to remove the Xbox CLI: {error}"))?;
+            // Remove the discoverable installation in one operation.
+            fs::rename(path, removed.path().join("cli"))
+                .map_err(|error| format!("Could not uninstall the Xbox CLI: {error}"))?;
+        }
+        Ok(!paths.is_empty())
     }
 
     fn installed_version(path: &Path) -> Option<String> {
@@ -775,16 +916,16 @@ mod install {
         .then_some(version)
     }
 
-    fn download(http: &Client, url: &str) -> Result<Response, String> {
+    fn download(http: &Client, url: &str, timeout: Duration) -> Result<Response, String> {
         http.get(url)
-            .timeout(Duration::from_secs(180))
+            .timeout(timeout)
             .send()
             .and_then(Response::error_for_status)
             .map_err(|err| format!("Could not fetch the Ferestre release: {err}"))
     }
 
     fn read_text(http: &Client, url: &str, limit: u64) -> Result<String, String> {
-        crate::util::read_limited_text(download(http, url)?, limit)
+        crate::util::read_limited_text(download(http, url, Duration::from_secs(15))?, limit)
             .map_err(|err| format!("Could not read Ferestre release metadata: {err}"))?
             .ok_or_else(|| "Ferestre release metadata exceeds the download size limit".into())
     }

@@ -1355,30 +1355,27 @@ impl Backend {
     pub fn configure_ferestre(
         &self,
         setup: crate::library::FerestreSetup,
-    ) -> Result<(Arc<Report>, Result<(), String>), String> {
+    ) -> Result<(Option<Arc<Report>>, Result<(), String>), String> {
         use crate::library::FerestreSetup;
-        use raesir_backend::ferestre;
+        use raesir_backend::ferestre::{self, CliOperation};
         self.ready()?;
         if self.fixture.is_some() {
             return Err("Ferestre setup is disabled in the fixture profile".into());
         }
-        if matches!(setup, FerestreSetup::Install | FerestreSetup::MaintainCli)
-            && self.downloads.snapshot().iter().any(|(key, progress)| {
-                (key.starts_with("xbox:") || key == ferestre::RUNTIME_JOB)
-                    && (progress.active()
-                        || progress.phase == raesir_backend::steam_control::Phase::Paused)
-            })
-        {
-            return Err("Finish any Xbox downloads before changing the Xbox CLI.".into());
-        }
+        let manage = |operation| ferestre::manage_cli(&self.downloads, operation);
         let result = match setup {
-            FerestreSetup::Install => ferestre::install_managed(false),
-            FerestreSetup::SignIn => ferestre::sign_in(),
-            FerestreSetup::Runtime => ferestre::start_runtime(&self.downloads, false),
-            FerestreSetup::MaintainCli => ferestre::install_managed(true),
-            FerestreSetup::MaintainRuntime => ferestre::start_runtime(&self.downloads, true),
+            FerestreSetup::Install => manage(CliOperation::Install),
+            FerestreSetup::UpdateCli => manage(CliOperation::Update),
+            FerestreSetup::MaintainCli => manage(CliOperation::Repair),
+            FerestreSetup::UninstallCli => manage(CliOperation::Uninstall),
+            FerestreSetup::SignIn => ferestre::sign_in().map(|()| true),
+            FerestreSetup::Runtime => ferestre::start_runtime(&self.downloads, false).map(|()| true),
+            FerestreSetup::MaintainRuntime => {
+                ferestre::start_runtime(&self.downloads, true).map(|()| true)
+            }
         };
-        Ok((self.scan()?, result))
+        let refresh = setup != FerestreSetup::UpdateCli || matches!(result, Ok(true));
+        Ok((refresh.then(|| self.scan()).transpose()?, result.map(|_| ())))
     }
 
     pub fn refresh_ferestre(&self) -> Result<(), String> {

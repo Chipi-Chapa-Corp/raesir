@@ -1,5 +1,5 @@
 use crate::{
-    Launcher,
+    Launcher, UninstallTarget,
     backend::{PartitionChoice, rememberable_partition},
     header::pill,
     library::FerestreSetup,
@@ -163,14 +163,17 @@ impl Launcher {
             .report
             .as_ref()
             .and_then(|report| crate::library::ferestre_setup(report, scope, store));
-        if self.host == Os::Linux && store == Some("xbox") && scope != 2
-            && (self.ferestre_task.as_ref().is_some_and(|(action, _)| *action == FerestreSetup::MaintainRuntime)
+        if self.host == Os::Linux && store == Some("xbox") && scope != 2 {
+            if let Some((action, _)) = &self.ferestre_task && action.changes_cli() {
+                ferestre_setup = Some(*action);
+            } else if self.ferestre_task.as_ref().is_some_and(|(action, _)| *action == FerestreSetup::MaintainRuntime)
                 || runtime_progress.is_some_and(|state| {
                     state.operation == raesir_backend::steam_control::Operation::Update
                         && (state.active() || state.phase == raesir_backend::steam_control::Phase::Failed)
-                }))
-        {
-            ferestre_setup = Some(FerestreSetup::MaintainRuntime);
+                })
+            {
+                ferestre_setup = Some(FerestreSetup::MaintainRuntime);
+            }
         }
         let xbox_link_needed = self.report.as_ref().is_some_and(|report| {
             report.linux_systems.iter().any(|system| {
@@ -230,7 +233,8 @@ impl Launcher {
                     (FerestreSetup::Runtime, true) => ("Starting the Xbox runtime install…", "Starting…"),
                     (FerestreSetup::MaintainRuntime, false) => ("Update or repair the Xbox runtime.", "Update or repair"),
                     (FerestreSetup::MaintainRuntime, true) => ("Checking the Xbox runtime release…", "Checking…"),
-                    (FerestreSetup::MaintainCli, _) => ("Checking the Xbox CLI release…", "Checking…"),
+                    (FerestreSetup::MaintainCli | FerestreSetup::UpdateCli, _) => ("Checking the Xbox CLI release…", "Checking…"),
+                    (FerestreSetup::UninstallCli, _) => ("Uninstalling the Xbox CLI…", "Uninstalling…"),
                 };
                 let (message, label) = if let Some(state) = runtime_progress
                     .filter(|state| runtime_setup && !busy
@@ -423,7 +427,7 @@ impl Launcher {
             .unwrap_or_default();
         let xbox = self.report.as_ref().filter(|report| report.host_os == Os::Linux)
             .and_then(|report| report.linux_systems.iter().find(|system| system.root == "/"))
-            .filter(|system| system.xbox_runtime && raesir_backend::ferestre::setup_supported());
+            .filter(|_| raesir_backend::ferestre::setup_supported());
         let xbox_action = self.ferestre_task.as_ref().map(|(action, _)| *action);
         let xbox_runtime_busy = self.download_operations.get(raesir_backend::ferestre::RUNTIME_JOB)
             .is_some_and(|progress| progress.active());
@@ -487,13 +491,28 @@ impl Launcher {
                 } else {
                     ("Install managed CLI", FerestreSetup::Install)
                 };
+                let label = match xbox_action {
+                    Some(FerestreSetup::UpdateCli) => "Checking…",
+                    Some(FerestreSetup::UninstallCli) => "Uninstalling…",
+                    Some(setup) if setup == action => "Working…",
+                    _ => label,
+                };
+                let cli_available = xbox_action.is_none() && !xbox_runtime_busy;
                 d.child(
                     div().flex().items_center().justify_between()
                         .child("Xbox CLI")
-                        .child(text_button("xbox-cli-setting", if xbox_action == Some(action) { "Working…" } else { label })
-                            .when(xbox_action.is_none() && !xbox_runtime_busy, |d| d.on_click(cx.listener(move |this, _, _, cx| {
-                                this.configure_ferestre(action, cx);
-                            }))))
+                        .child(div().flex().items_center().gap(rems(0.35))
+                            .child(text_button("xbox-cli-setting", label)
+                                .when(cli_available, |d| d.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.configure_ferestre(action, cx);
+                                }))))
+                            .when(system.managed_ferestre, |d| d.child(
+                                text_button("uninstall-xbox-cli", "Uninstall")
+                                    .when(cli_available, |d| d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm = Some(UninstallTarget::XboxCli);
+                                        cx.notify();
+                                    })))
+                            )))
                 )
                 .when(system.managed_ferestre, |d| d.child(
                     div().flex().items_center().justify_between()
@@ -599,42 +618,43 @@ impl Launcher {
     }
 
     pub fn confirm_uninstall(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(key) = &self.confirm else {
+        let Some(target) = self.confirm.clone() else {
             return div().into_any_element();
         };
-        let Some(game) = self.games.iter().find(|g| &g.source.key == key) else {
-            return div().into_any_element();
+        let (title, note) = match &target {
+            UninstallTarget::XboxCli => (
+                "Uninstall the Xbox CLI?".into(),
+                "Removes the Ferestre CLI installed by Raesir. Your Xbox games, sign-in, and runtime are kept.".into(),
+            ),
+            UninstallTarget::Game(key) => {
+                let Some(game) = self.games.iter().find(|g| &g.source.key == key) else {
+                    return div().into_any_element();
+                };
+                let note = game.source.uninstall.as_ref().and_then(|a| a.note.clone())
+                    .unwrap_or_else(|| {
+                        let library = if game.source.store == "steam" {
+                            "Steam"
+                        } else {
+                            raesir_backend::catalog::client_label(&game.source.client)
+                        };
+                        let path = game.source.installations.iter()
+                            .find(|i| i.os == raesir_backend::model::Os::host() && !i.path.is_empty())
+                            .map(|i| i.path.as_str());
+                        let files = match path {
+                            Some(path) => format!("Deletes the game files from {path}."),
+                            None => "Deletes the local game files.".into(),
+                        };
+                        format!("{files} {} stays in your {library} library.", game.title)
+                    });
+                (format!("Uninstall {}?", game.title), note)
+            }
         };
-        let key = key.clone();
-        let note = game
-            .source
-            .uninstall
-            .as_ref()
-            .and_then(|a| a.note.clone())
-            .unwrap_or_else(|| {
-                let library = if game.source.store == "steam" {
-                    "Steam"
-                } else {
-                    raesir_backend::catalog::client_label(&game.source.client)
-                };
-                let path = game
-                    .source
-                    .installations
-                    .iter()
-                    .find(|i| i.os == raesir_backend::model::Os::host() && !i.path.is_empty())
-                    .map(|i| i.path.as_str());
-                let files = match path {
-                    Some(path) => format!("Deletes the game files from {path}."),
-                    None => "Deletes the local game files.".into(),
-                };
-                format!("{files} {} stays in your {library} library.", game.title)
-            });
         modal(30., |panel| {
             panel
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("Uninstall {}?", game.title)),
+                        .child(title),
                 )
                 .child(div().text_size(rems(1.125)).whitespace_normal().child(note))
                 .child(
@@ -652,7 +672,10 @@ impl Launcher {
                                 .bg(rgba(0xff8f8f22))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm = None;
-                                    this.dispatch(key.clone(), "uninstall", cx);
+                                    match &target {
+                                        UninstallTarget::Game(key) => this.dispatch(key.clone(), "uninstall", cx),
+                                        UninstallTarget::XboxCli => this.configure_ferestre(FerestreSetup::UninstallCli, cx),
+                                    }
                                 })),
                         ),
                 )

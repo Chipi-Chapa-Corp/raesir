@@ -176,6 +176,21 @@ impl Manager {
         serde_json::from_value(read_json(&self.directory(key).join("request.json"))?).ok()
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_idle_ferestre_cli<T>(
+        &self,
+        change: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        if self.snapshot().iter().any(|(key, progress)| {
+            (key.starts_with("xbox:") || key == crate::ferestre::RUNTIME_JOB)
+                && progress.active()
+        }) {
+            return Err("Finish any Xbox downloads before changing the Xbox CLI.".into());
+        }
+        change()
+    }
+
     fn from_previous_session(&self, dir: &Path) -> bool {
         fs::metadata(dir.join("progress.json"))
             .and_then(|m| m.modified())
@@ -204,6 +219,9 @@ impl Manager {
             else {
                 continue;
             };
+            if progress.phase == Phase::Available && ferestre_cli_missing(&request) {
+                continue;
+            }
             if request.completion.is_ferestre_game()
                 && progress.phase == Phase::Failed
                 && progress.detail.as_deref() == Some(crate::ferestre::CONSOLE_ONLY_MESSAGE)
@@ -258,7 +276,9 @@ impl Manager {
             return Ok(());
         }
         if self.request(&request.key).is_some_and(|old| {
-            old.version == request.version && old.completion == request.completion
+            old.version == request.version
+                && old.completion == request.completion
+                && old.program == request.program
         }) && current.is_some()
         {
             return Ok(());
@@ -277,6 +297,9 @@ impl Manager {
         }
         let dir = self.directory(&request.key);
         let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        if ferestre_cli_missing(&request) {
+            return Err("The Xbox CLI is unavailable. Set up Xbox support and retry.".into());
+        }
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         if worker::busy(&dir) {
             if request.completion.is_runtime() {
@@ -496,6 +519,11 @@ impl Manager {
 
 fn read_progress(dir: &Path) -> Option<Progress> {
     serde_json::from_value(read_json(&dir.join("progress.json"))?).ok()
+}
+
+fn ferestre_cli_missing(request: &Request) -> bool {
+    let program = Path::new(&request.program);
+    request.completion.is_ferestre_game() && program.is_absolute() && !program.is_file()
 }
 
 fn remove_failure(dir: &Path, expected: &Progress) {

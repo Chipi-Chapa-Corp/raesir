@@ -1,4 +1,7 @@
-use crate::{Launcher, backend::PartitionChoice, library::Game};
+use crate::{
+    Launcher, UninstallTarget, backend::PartitionChoice,
+    library::{FerestreSetup, Game},
+};
 use gpui::*;
 use raesir_backend::{model::Report, steam_control::Operation};
 use std::{collections::HashMap, sync::Arc};
@@ -75,7 +78,7 @@ impl Launcher {
         {
             self.mods = None;
         }
-        if self.confirm.as_deref().is_some_and(missing) {
+        if matches!(&self.confirm, Some(UninstallTarget::Game(key)) if missing(key)) {
             self.confirm = None;
         }
         self.report = Some(report);
@@ -147,7 +150,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         self.start_ferestre_setup(
-            crate::library::FerestreSetup::SignIn,
+            FerestreSetup::SignIn,
             Some((key, operation)),
             cx,
         );
@@ -162,22 +165,20 @@ impl Launcher {
         if self.closing || self.ferestre_task.is_some() {
             return;
         }
-        if matches!(
-            setup,
-            crate::library::FerestreSetup::Install
-                | crate::library::FerestreSetup::MaintainCli
-                | crate::library::FerestreSetup::MaintainRuntime
-                | crate::library::FerestreSetup::Runtime
-        ) && self
-            .game_activity
-            .keys()
-            .any(|key| key.starts_with("xbox:"))
+        if (setup.changes_cli()
+            || matches!(setup, FerestreSetup::Runtime | FerestreSetup::MaintainRuntime))
+            && self.xbox_game_busy()
         {
-            self.notice(
-                "Quit your Xbox games before changing Xbox support.".into(),
-                cx,
-            );
+            if setup != FerestreSetup::UpdateCli {
+                self.notice(
+                    "Quit your Xbox games before changing Xbox support.".into(),
+                    cx,
+                );
+            }
             return;
+        }
+        if setup.changes_cli() {
+            self.ferestre_cli_checked = Some(std::time::Instant::now());
         }
         let backend = self.backend.clone();
         self.ferestre_task = Some((
@@ -201,12 +202,17 @@ impl Launcher {
                     this.ferestre_task = None;
                     match result {
                         Ok((report, result)) => {
-                            this.apply_report(report, cx);
-                            if let Err(error) = result {
+                            if let Some(report) = report {
+                                this.apply_report(report, cx);
+                            }
+                            if setup != FerestreSetup::UpdateCli
+                                && let Err(error) = result
+                            {
                                 this.notice(error, cx);
                             }
                         }
-                        Err(error) => this.notice(error, cx),
+                        Err(error) if setup != FerestreSetup::UpdateCli => this.notice(error, cx),
+                        Err(_) => {}
                     }
                     cx.notify();
                 })
@@ -214,6 +220,40 @@ impl Launcher {
             }),
         ));
         cx.notify();
+    }
+
+    fn xbox_game_busy(&self) -> bool {
+        self.pending_action
+            .as_ref()
+            .is_some_and(|key| key.starts_with("xbox:"))
+            || self.game_activity.keys().any(|key| key.starts_with("xbox:"))
+    }
+
+    pub(crate) fn xbox_cli_changing(&self) -> bool {
+        self.ferestre_task
+            .as_ref()
+            .is_some_and(|(setup, _)| setup.changes_cli())
+    }
+
+    fn check_ferestre_cli(&mut self, cx: &mut Context<Self>) {
+        if self.ferestre_task.is_some()
+            || self.confirm.is_some()
+            || self.xbox_game_busy()
+            || self
+                .ferestre_cli_checked
+                .is_some_and(|last| last.elapsed().as_secs() < 3600)
+            || !self.report.as_ref().is_some_and(|report| {
+                report.linux_systems.iter()
+                    .any(|system| system.root == "/" && system.managed_ferestre)
+            })
+            || self.download_operations.iter().any(|(key, progress)| {
+                (key.starts_with("xbox:") || key == raesir_backend::ferestre::RUNTIME_JOB)
+                    && progress.active()
+            })
+        {
+            return;
+        }
+        self.configure_ferestre(FerestreSetup::UpdateCli, cx);
     }
 
     pub fn refresh_on_focus(&mut self, cx: &mut Context<Self>) {
@@ -403,7 +443,7 @@ impl Launcher {
         }
         self.game_menu = None;
         if kind == "uninstall" {
-            self.confirm = Some(key);
+            self.confirm = Some(UninstallTarget::Game(key));
             cx.notify();
             return;
         }
@@ -412,6 +452,10 @@ impl Launcher {
 
     pub fn dispatch(&mut self, key: String, kind: &'static str, cx: &mut Context<Self>) {
         if self.closing || self.pending_action.is_some() {
+            return;
+        }
+        if key.starts_with("xbox:") && self.xbox_cli_changing() {
+            self.notice("Wait for Xbox CLI maintenance to finish.".into(), cx);
             return;
         }
         let launching = matches!(kind, "launch" | "launch-modded");
@@ -580,6 +624,7 @@ impl Launcher {
                         if this.closing {
                             return false;
                         }
+                        this.check_ferestre_cli(cx);
                         this.check_game_updates(false, cx);
                         true
                     })

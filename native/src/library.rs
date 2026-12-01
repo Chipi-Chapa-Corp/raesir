@@ -126,8 +126,16 @@ pub enum FerestreSetup {
     Install,
     SignIn,
     Runtime,
+    UpdateCli,
     MaintainCli,
     MaintainRuntime,
+    UninstallCli,
+}
+
+impl FerestreSetup {
+    pub fn changes_cli(self) -> bool {
+        matches!(self, Self::Install | Self::UpdateCli | Self::MaintainCli | Self::UninstallCli)
+    }
 }
 
 pub fn ferestre_setup(
