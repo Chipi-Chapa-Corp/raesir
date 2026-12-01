@@ -14,6 +14,8 @@ use std::{
 };
 use sysinfo::{Pid, ProcessStatus, ProcessesToUpdate, Signal, System};
 
+const STEAM_BACKGROUND_FLAGS: [&str; 3] = ["-silent", "-nochatui", "-nofriendsui"];
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Client {
     pub root: String,
@@ -99,18 +101,73 @@ pub fn clients() -> Vec<Client> {
     result
 }
 
-pub(crate) fn launch_target(
+pub(crate) fn launch_app(
     root: &Path,
     appid: u32,
+    installation: &Path,
     args: &[String],
-) -> Result<crate::model::ActionTarget, String> {
-    let (program, mut argv) = steam_launcher(root)
-        .ok_or("Could not start this game's Steam client in the background")?;
-    argv.extend(["-silent".into(), "-applaunch".into(), appid.to_string()]);
+) -> Result<(), String> {
+    let (program, mut argv) =
+        steam_launcher(root).ok_or("Could not start this game's Steam client in the background")?;
+    argv.extend(STEAM_BACKGROUND_FLAGS.map(str::to_owned));
+    let send = |argv| {
+        let target = crate::catalog::command("Steam", program.to_string_lossy().into_owned(), argv);
+        crate::actions::dispatch_background(&target.target)
+    };
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if env::var_os("RAESIR_DISABLE_STEAM_IPC").is_none()
+        && let (Ok(root), Ok(installation)) = (root.canonicalize(), installation.canonicalize())
+    {
+        // Serialize startup requests so a second Play can reuse the same client.
+        static LAUNCH: Mutex<()> = Mutex::new(());
+        let _launch = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+        let root_text = root.to_string_lossy();
+        let launched = launch_through_ipc(
+            || crate::mods::steam::launch_app(&root, appid, args, Some(&installation)),
+            || {
+                if snapshot()
+                    .processes()
+                    .values()
+                    .any(|process| belongs_to(process, &root_text))
+                {
+                    return Ok(());
+                }
+                send(argv.clone())
+            },
+            Duration::from_secs(10),
+        )?;
+        if launched {
+            return Ok(());
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = installation;
+    argv.extend(["-applaunch".into(), appid.to_string()]);
     argv.extend_from_slice(args);
-    Ok(
-        crate::catalog::command("Steam", program.to_string_lossy().into_owned(), argv).target,
-    )
+    send(argv)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn launch_through_ipc(
+    mut launch: impl FnMut() -> Result<(), crate::mods::steam::Error>,
+    start_if_needed: impl FnOnce() -> Result<(), String>,
+    startup_wait: Duration,
+) -> Result<bool, String> {
+    use crate::mods::steam::Error;
+    let mut result = launch();
+    if matches!(result, Err(Error::NotReady)) {
+        start_if_needed()?;
+        let deadline = Instant::now() + startup_wait;
+        while matches!(result, Err(Error::NotReady)) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(250));
+            result = launch();
+        }
+    }
+    match result {
+        Ok(()) => Ok(true),
+        Err(Error::NotReady | Error::Unavailable(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn shortcut_launch_action(
@@ -118,7 +175,8 @@ pub(crate) fn shortcut_launch_action(
     game_id: u64,
 ) -> Option<crate::model::GameAction> {
     let (program, mut argv) = steam_launcher(root)?;
-    argv.extend(["-silent".into(), format!("steam://rungameid/{game_id}")]);
+    argv.extend(STEAM_BACKGROUND_FLAGS.map(str::to_owned));
+    argv.push(format!("steam://rungameid/{game_id}"));
     Some(crate::catalog::command(
         "Steam",
         program.to_string_lossy().into_owned(),
@@ -611,6 +669,57 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn game_launch_retries_startup_without_resubmitting_a_launch() {
+        use crate::mods::steam::Error;
+
+        assert_eq!(
+            launch_through_ipc(
+                || Ok(()),
+                || panic!("Steam is already ready"),
+                Duration::ZERO
+            ),
+            Ok(true)
+        );
+        let mut results = [Err(Error::NotReady), Ok(())].into_iter();
+        let mut starts = 0;
+        assert_eq!(
+            launch_through_ipc(
+                || results.next().expect("launch attempted again"),
+                || {
+                    starts += 1;
+                    Ok(())
+                },
+                Duration::from_secs(2),
+            ),
+            Ok(true)
+        );
+        assert_eq!(starts, 1);
+        assert!(results.next().is_none());
+        assert_eq!(
+            launch_through_ipc(|| Err(Error::NotReady), || Ok(()), Duration::ZERO),
+            Ok(false)
+        );
+        assert_eq!(
+            launch_through_ipc(
+                || Err(Error::Unavailable("incompatible client".into())),
+                || panic!("an incompatible IPC interface cannot become ready"),
+                Duration::ZERO,
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            launch_through_ipc(
+                || Err(Error::Failed("Steam's reply was lost".into())),
+                || panic!("Steam may already have launched the game"),
+                Duration::ZERO,
+            ),
+            Err("Steam's reply was lost".into())
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn existing_client_is_borrowed_and_survives_success_failure_and_cleanup() {

@@ -34,10 +34,9 @@ pub fn perform(report: &Report, key: &str, kind: &str) -> Result<String, String>
         .unwrap_or_else(|| format!("Sent to {}", crate::catalog::client_label(&action.client))))
 }
 
-/// Preserve Steam's normal client routing while explicitly disabling a loader
-/// for Play when mods were found in a separate profile or the game directory.
+/// Start an installed Steam game, with optional per-launch game arguments.
 pub fn launch_with_args(report: &Report, key: &str, args: &[String]) -> Result<String, String> {
-    let mut action = resolve(report, key, "launch")?;
+    let action = resolve(report, key, "launch")?;
     let game = report
         .catalog
         .iter()
@@ -54,8 +53,12 @@ pub fn launch_with_args(report: &Report, key: &str, args: &[String]) -> Result<S
         .ok_or("This game is not installed on this OS")?;
     let root = crate::runtime::steam_client_root(std::path::Path::new(&installation.library))
         .ok_or("Could not find the owning Steam client")?;
-    action.target = crate::client_control::launch_target(&root, appid, args)?;
-    dispatch_background(&action.target)?;
+    crate::client_control::launch_app(
+        &root,
+        appid,
+        std::path::Path::new(&installation.path),
+        args,
+    )?;
     Ok("Sent to Steam".into())
 }
 

@@ -31,6 +31,7 @@ pub fn scan(
     report.warnings.extend(ea_warnings);
     let (catalog, warnings) = adapters::scan(&report, previous, prefixes);
     report.catalog = catalog;
+    steam::userdata::hydrate_play_history(&mut report);
     crate::catalog::remove_host_mount_aliases(&mut report.catalog);
     report.linux_systems = crate::linux_support::scan(&report);
     crate::catalog::hydrate_os(&mut report);

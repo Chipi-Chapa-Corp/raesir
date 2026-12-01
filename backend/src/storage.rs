@@ -108,6 +108,7 @@ pub fn apply_owned(dir: &Path, owned: &OwnedLibrary, mut report: Report) -> Repo
     report
         .catalog
         .sort_by_cached_key(|g| (g.title.to_lowercase(), g.key.clone()));
+    steam::userdata::hydrate_play_history(&mut report);
     crate::catalog::hydrate_install_actions(&mut report);
     if let Err(error) = write_json(&dir.join("inventory.json"), &report) {
         report.warnings.push(error);

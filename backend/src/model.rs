@@ -166,6 +166,16 @@ pub struct LibraryGame {
     pub is_game: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mods: Option<crate::mods::Summary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_play_history: Option<SteamPlayHistory>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamPlayHistory {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_played: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes_played: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

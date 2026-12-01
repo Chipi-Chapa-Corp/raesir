@@ -32,7 +32,7 @@ mod profiles;
 mod providers;
 pub mod recipes;
 mod stardew;
-mod steam;
+pub(crate) mod steam;
 mod updates;
 mod workshop;
 pub use launch::LaunchTask;

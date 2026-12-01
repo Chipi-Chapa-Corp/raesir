@@ -5,6 +5,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(crate) mod userdata;
+
 pub fn read_text(path: &Path) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     crate::util::read_limited_text(file, 8 * 1024 * 1024)

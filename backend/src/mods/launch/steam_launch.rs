@@ -141,13 +141,7 @@ impl Manager {
                         value: Some(installed),
                     },
                 )?;
-                steam::call(
-                    &root,
-                    Request::Launch {
-                        appid,
-                        args: quote_arguments(&args)?,
-                    },
-                )?;
+                steam::launch_app(&root, appid, &args, None)?;
                 Ok::<_, String>(())
             })()
         } else {
@@ -257,10 +251,6 @@ fn wrap_options(original: &str, wrapper: &Path) -> Result<String, String> {
     } else {
         format!("{wrapper} %command% {original}")
     })
-}
-
-fn quote_arguments(args: &[String]) -> Result<String, String> {
-    shlex::try_join(args.iter().map(String::as_str)).map_err(|e| e.to_string())
 }
 
 fn write_wrapper(path: &Path) -> Result<(), String> {

@@ -3,7 +3,7 @@ use raesir_backend::{
     protondb::{SteamEdition, Tier},
 };
 use gpui::RenderImage;
-use std::{collections::HashMap, sync::Arc};
+use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompatibilityBadge {
@@ -305,6 +305,30 @@ pub(crate) fn sort_matches(
             !game.available_on_host(host),
         )
     });
+
+    // Reorder Steam titles within their slots so other stores keep their positions.
+    let is_steam = |index: usize| games[index].source.store == "steam";
+    let mut steam: Vec<_> = matches
+        .iter()
+        .copied()
+        .filter(|&index| is_steam(index))
+        .collect();
+    steam.sort_by_cached_key(|&index| {
+        let game = &games[index];
+        let history = game.source.steam_play_history.unwrap_or_default();
+        (
+            game.installed(0, host) == 0,
+            Reverse(history.last_played.unwrap_or_default()),
+            Reverse(history.minutes_played.unwrap_or_default()),
+        )
+    });
+    for (slot, game) in matches
+        .iter_mut()
+        .filter(|index| is_steam(**index))
+        .zip(steam)
+    {
+        *slot = game;
+    }
 }
 
 pub(crate) fn merge_visible_preserving_order(
@@ -383,7 +407,7 @@ mod tests {
     use super::*;
     use raesir_backend::{
         catalog,
-        model::FerestreTest,
+        model::{FerestreTest, SteamPlayHistory},
     };
 
     #[test]
@@ -560,7 +584,47 @@ mod tests {
         }
         let mut indices = [0, 1, 2, 3, 4, 5];
         sort_matches(&mut indices, &games, local, |game| game.title == "Verified");
-        assert_eq!(indices, [4, 5, 3, 2, 1, 0]);
+        assert_eq!(indices, [4, 5, 3, 2, 0, 1]);
+    }
+
+    #[test]
+    fn steam_sort_prioritizes_installation_then_recency_then_playtime() {
+        let local = Os::Linux;
+        let mut games = [
+            game(vec![local], vec![(local, "installed")]),
+            game(vec![local], vec![]),
+            game(vec![local], vec![(local, "installed")]),
+            game(vec![local], vec![(local, "installed")]),
+            game(vec![local], vec![(local, "installed")]),
+            game(vec![local], vec![(local, "installed")]),
+            game(vec![local], vec![(local, "installed")]),
+        ];
+        let mut epic = catalog::entry(
+            "epic",
+            "1",
+            "Epic game",
+            games[5].source.installations.clone(),
+            "fixture",
+        );
+        epic.in_library = true;
+        games[5] = Game::new(epic).unwrap();
+        for (index, last_played, minutes_played) in [
+            (0, Some(100), Some(9000)),
+            (1, Some(300), Some(10000)),
+            (2, Some(200), Some(60)),
+            (3, Some(200), Some(120)),
+            (6, None, Some(120)),
+        ] {
+            games[index].source.steam_play_history = Some(SteamPlayHistory {
+                last_played,
+                minutes_played,
+            });
+        }
+        let mut indices = [0, 1, 2, 3, 4, 5, 6];
+        sort_matches(&mut indices, &games, local, |game| {
+            std::ptr::eq(game, &games[0])
+        });
+        assert_eq!(indices, [3, 2, 0, 6, 5, 4, 1]);
     }
 
     #[test]

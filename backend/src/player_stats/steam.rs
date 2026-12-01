@@ -1,82 +1,23 @@
 use super::*;
-use crate::{model::Os, platform, vdf};
+use crate::{platform, steam::userdata};
 use serde_json::Value;
 use std::collections::BTreeSet;
 
 pub(super) fn cached(game: &LibraryGame, report: &Report) -> PlayerStats {
-    let mut roots = platform::local_sources();
-    roots.extend(report.libraries.clone());
-    roots.sort_by_key(|r| r.os != Os::host());
-    let mut seen = BTreeSet::new();
     let mut stats = PlayerStats::default();
-    for root in roots {
-        let mut root = PathBuf::from(root.path);
-        if root
-            .file_name()
-            .is_some_and(|s| s.eq_ignore_ascii_case("steamapps"))
-        {
-            root.pop();
-        }
-        if !seen.insert(root.canonicalize().unwrap_or(root.clone())) {
-            continue;
-        }
-        let Some(users) = crate::steam::read_text(&root.join("config/loginusers.vdf"))
-            .ok()
-            .and_then(|s| vdf::parse(&s).ok())
-        else {
-            continue;
-        };
-        let Some(users) = users.get("users").and_then(|v| v.entries()) else {
-            continue;
-        };
-        let selected = if let Some(id) = report.owned_account.as_deref() {
-            users.iter().find(|(key, _)| key == id)
-        } else {
-            users
-                .iter()
-                .find(|(_, v)| v.field("MostRecent") == Some("1"))
-        };
-        let Some((id, _)) = selected else {
-            continue;
-        };
-        let Some(uid) = id
-            .parse::<u64>()
-            .ok()
-            .and_then(|n| n.checked_sub(76561197960265728))
-        else {
-            continue;
-        };
-        if !stats.account.is_empty() && stats.account != *id {
-            continue;
-        }
-        stats.account = id.clone();
+    for (id, config) in userdata::account_configs(report) {
+        stats.account = id;
         stats.source = "Steam".into();
-        let config = root.join(format!("userdata/{uid}/config"));
-        if let Some(v) = crate::steam::read_text(&config.join("localconfig.vdf"))
-            .ok()
-            .and_then(|s| vdf::parse(&s).ok())
+        if let Some(value) = userdata::read_localconfig(&config)
+            && let Some(app) = userdata::apps(&value).and_then(|apps| apps.get(&game.id))
+            && let Some(minutes) = userdata::play_history(app).minutes_played
         {
-            let app = [
-                "UserLocalConfigStore",
-                "Software",
-                "Valve",
-                "Steam",
-                "apps",
-                &game.id,
-            ]
-            .into_iter()
-            .try_fold(&v, |v, k| v.get(k));
-            if let Some(minutes) = app
-                .and_then(|v| v.field("Playtime"))
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                stats.playtime_seconds = Some(
-                    stats
-                        .playtime_seconds
-                        .unwrap_or(0)
-                        .max(minutes.saturating_mul(60)),
-                );
-            }
+            stats.playtime_seconds = Some(
+                stats
+                    .playtime_seconds
+                    .unwrap_or(0)
+                    .max(minutes.saturating_mul(60)),
+            );
         }
         if let Some(v) = json(&config.join(format!("librarycache/{}.json", game.id))) {
             let found = parse_cache(&v);
@@ -308,6 +249,7 @@ fn parse_xml(text: &str) -> Option<Vec<Achievement>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::SteamPlayHistory;
     #[test]
     fn local_binary_schema_supplies_secret_flags_missing_from_community_xml() {
         let data = b"\x00root\x00\x00bits\x00\x001\x00\x01name\x00SECRET\x00\x00display\x00\x01hidden\x001\x00\x08\x08\x08\x08\x08";
@@ -328,7 +270,10 @@ mod tests {
         fs::create_dir_all(&config).unwrap();
         fs::write(
             config.join("localconfig.vdf"),
-            "UserLocalConfigStore { Software { Valve { Steam { apps { 1 { Playtime 90 } } } } } }",
+            "UserLocalConfigStore { Software { Valve { Steam { apps {
+                1 { Playtime 90 LastPlayed 1234567890 }
+                2 { Playtime 45 LastPlayed invalid }
+            } } } } }",
         )
         .unwrap();
         let mut report:Report=serde_json::from_value(serde_json::json!({"host_os":"linux","games":[],"libraries":[{"path":dir.path(),"os":"linux"}],"volumes":[],"warnings":[],"owned_account":id})).unwrap();
@@ -336,6 +281,25 @@ mod tests {
         let stats = cached(&game, &report);
         assert_eq!(stats.account, id);
         assert_eq!(stats.playtime_seconds, Some(5400));
+        report.catalog.push(game.clone());
+        report
+            .catalog
+            .push(crate::catalog::entry("steam", "2", "", vec![], ""));
+        userdata::hydrate_play_history(&mut report);
+        assert_eq!(
+            report.catalog[0].steam_play_history,
+            Some(SteamPlayHistory {
+                last_played: Some(1234567890),
+                minutes_played: Some(90),
+            })
+        );
+        assert_eq!(
+            report.catalog[1].steam_play_history,
+            Some(SteamPlayHistory {
+                last_played: None,
+                minutes_played: Some(45),
+            })
+        );
         let saved = PlayerStats {
             account: id.into(),
             updated: crate::util::unix_now(),
@@ -378,6 +342,13 @@ mod tests {
         let stats = cached(&game, &report);
         assert!(stats.account.is_empty());
         assert!(!stats.has_data());
+        userdata::hydrate_play_history(&mut report);
+        assert!(
+            report
+                .catalog
+                .iter()
+                .all(|game| game.steam_play_history.is_none())
+        );
     }
     #[test]
     fn global_percentages_match_steam_ids_regardless_of_case() {

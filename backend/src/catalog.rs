@@ -139,6 +139,7 @@ pub fn entry(
         source: source.into(),
         is_game: None,
         mods: None,
+        steam_play_history: None,
     }
 }
 
