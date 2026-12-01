@@ -87,13 +87,14 @@ impl Manager {
             return Err("Raesir has no installer for this game's Nexus mods yet".into());
         };
         let id = nexus::package_id(package)?;
-        let key = nexus_account::api_key()?;
+        let auth = nexus_account::auth()?;
         let api =
             crate::http::credentials().map_err(|_| "Could not prepare the Nexus Mods request")?;
         let request = |suffix: &str| {
-            nexus::nexus_headers(api.get(format!("{API}/games/{domain}/mods/{id}/{suffix}")))
-                .header("apikey", &key)
-                .timeout(Duration::from_secs(20))
+            auth.apply(nexus::nexus_headers(
+                api.get(format!("{API}/games/{domain}/mods/{id}/{suffix}")),
+            ))
+            .timeout(Duration::from_secs(20))
         };
         let file = match file {
             Some(file) if file > 0 => file,

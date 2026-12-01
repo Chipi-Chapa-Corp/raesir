@@ -35,7 +35,7 @@ if [[ -n "${RAESIR_FLATPAK_STATE_DIR:-}" ]]; then
   mkdir -p "$state_dir/cargo-target"
   cargo_target="$(realpath -- "$state_dir/cargo-target")"
 fi
-if [[ -n "$cargo_target" || -n "${RAESIR_NEXUS_APP_SLUG:-}" ]]; then
+if [[ -n "$cargo_target" || -n "${RAESIR_NEXUS_OAUTH_CLIENT_ID:-}" || -n "${RAESIR_NEXUS_OAUTH_REDIRECT_URI:-}" || -n "${RAESIR_NEXUS_OAUTH_SCOPE:-}" ]]; then
   # Flatpak Builder uses the manifest path to identify its module cache.
   cached_manifest="dist/${manifest##*/}"
   scratch_dirs+=("$cached_manifest")
@@ -51,8 +51,9 @@ if sys.argv[3]:
     target = "/run/raesir-cargo"
     env["CARGO_TARGET_DIR"] = target
     options.setdefault("build-args", []).append(f"--bind-mount={target}={sys.argv[3]}")
-if slug := os.environ.get("RAESIR_NEXUS_APP_SLUG"):
-    env["RAESIR_NEXUS_APP_SLUG"] = slug
+for key in ("RAESIR_NEXUS_OAUTH_CLIENT_ID", "RAESIR_NEXUS_OAUTH_REDIRECT_URI", "RAESIR_NEXUS_OAUTH_SCOPE"):
+    if value := os.environ.get(key):
+        env[key] = value
 destination.write_text(json.dumps(manifest))
 PY
   manifest="$cached_manifest"

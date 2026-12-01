@@ -70,14 +70,18 @@ The application ID is `com.chipichapa.raesir` on Linux, including the
 Flatpak manifest, desktop entry, AppStream metadata, and native window grouping.
 The executable and Cargo package are `raesir`.
 
-For Nexus Mods browser sign-in, set `RAESIR_NEXUS_APP_SLUG` to Raesir's registered
-application slug before building. Release CI reads the GitHub Actions repository
-variable of the same name. Nexus Mods issues the slug through its
-[application registration process](https://help.nexusmods.com/article/114-api-acceptable-use-policy).
-A local debug build can exercise the download flow before registration. Set
+For Nexus Mods browser sign-in (OAuth 2.0 with PKCE), set
+`RAESIR_NEXUS_OAUTH_CLIENT_ID` to Raesir's registered OAuth client ID before
+building (and optionally `RAESIR_NEXUS_OAUTH_REDIRECT_URI` /
+`RAESIR_NEXUS_OAUTH_SCOPE`; default callback URI is
+`http://127.0.0.1:41957/callback`). Release CI reads the GitHub Actions
+repository variables of the same names. Nexus Mods issues the client ID through
+its [application registration process](https://help.nexusmods.com/article/114-api-acceptable-use-policy).
+A local debug build (or a review build with `--features nexus-review`) can
+exercise the download flow before registration. Set
 `RAESIR_NEXUS_TEST_API_KEY_FILE` to a private file containing the tester's
 personal Nexus API key before launching that build. The key is read locally
-for Nexus API requests. Release builds use the registered sign-in flow.
+for Nexus API requests. Release builds use the registered OAuth 2.0 flow.
 Linux builds use Secret Service for the account credential and require the D-Bus
 development package (`libdbus-1-dev` on Debian/Ubuntu, `dbus-devel` on Fedora).
 

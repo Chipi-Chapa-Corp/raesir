@@ -8,6 +8,7 @@ publish = false
 [features]
 profile = ["gpui/profiler"]
 benchmark = ["profile"]
+nexus-review = ["raesir-backend/nexus-review"]
 
 [dependencies]
 gpui = { package = "gpui-ce", version = "=0.3.0", default-features = false }

@@ -13,7 +13,9 @@ permissions:
   contents: read
 
 env:
-  RAESIR_NEXUS_APP_SLUG: ${{ vars.RAESIR_NEXUS_APP_SLUG }}
+  RAESIR_NEXUS_OAUTH_CLIENT_ID: ${{ vars.RAESIR_NEXUS_OAUTH_CLIENT_ID }}
+  RAESIR_NEXUS_OAUTH_REDIRECT_URI: ${{ vars.RAESIR_NEXUS_OAUTH_REDIRECT_URI }}
+  RAESIR_NEXUS_OAUTH_SCOPE: ${{ vars.RAESIR_NEXUS_OAUTH_SCOPE }}
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
