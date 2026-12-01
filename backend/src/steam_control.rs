@@ -250,9 +250,11 @@ pub fn progress(root: &Path, appid: u32, operation: Operation) -> Progress {
 }
 
 pub fn installed_payload(root: &Path, appid: u32) -> bool {
-    let Some(library) = app_library(root, appid) else {
-        return false;
-    };
+    installed_app_dir(root, appid).is_some()
+}
+
+pub(crate) fn installed_app_dir(root: &Path, appid: u32) -> Option<PathBuf> {
+    let library = app_library(root, appid)?;
     steam::read_text(&library.join(format!("steamapps/appmanifest_{appid}.acf")))
         .ok()
         .and_then(|text| vdf::parse(&text).ok())
@@ -265,7 +267,8 @@ pub fn installed_payload(root: &Path, appid: u32) -> bool {
         .filter(|name| {
             !name.is_empty() && !name.contains(['/', '\\', ':']) && name != "." && name != ".."
         })
-        .is_some_and(|name| library.join("steamapps/common").join(name).is_dir())
+        .map(|name| library.join("steamapps/common").join(name))
+        .filter(|path| path.is_dir())
 }
 
 pub fn progress_in_library(library: &Path, appid: u32, operation: Operation) -> Progress {

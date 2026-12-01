@@ -381,11 +381,15 @@ fn read_game(
         launcher.and_then(|exe| action(location, exe, vec![], exe.parent()?))
     };
     if ready {
-        // The game's helper preserves WGC's update/authentication handoff.
-        game.launch = game.library.clone().map(|mut action| {
-            action.note = Some(format!("Select Play for {} in {CLIENT}.", game.title));
-            action
-        });
+        game.launch = executable
+            .filter(|_| id.starts_with("WOT."))
+            .and_then(|exe| runtime::steam_proton_game(location, &exe))
+            .or_else(|| {
+                game.library.clone().map(|mut action| {
+                    action.note = Some(format!("Select Play for {} in {CLIENT}.", game.title));
+                    action
+                })
+            });
         game.uninstall =
             if helper.is_file() && !game.library.as_ref().is_some_and(|a| a.client == "Lutris") {
                 action(location, &helper, vec!["--uninstall".into()], path)
@@ -786,6 +790,80 @@ mod tests {
         assert!(sandbox.title.contains("SANDBOX"));
         assert!(sandbox.cover.is_none());
         assert!(steam_app(&sandbox.id).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proton_play_uses_the_game_and_badge_uses_the_steam_shortcut() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let apps = root.join("steamapps");
+        let compat = apps.join("compatdata/3016445442");
+        let prefix = compat.join("pfx");
+        let path = prefix.join("drive_c/Games/World of Tanks");
+        game(&path, "WOT.EU.PRODUCTION", true, false);
+        write(&root.join("linux64/steamclient.so"), "");
+        write(&root.join("steam.sh"), "");
+        let shortcuts = root.join("userdata/123/config/shortcuts.vdf");
+        fs::create_dir_all(shortcuts.parent().unwrap()).unwrap();
+        let mut vdf = b"\x00shortcuts\x00\x000\x00\x02appid\x00".to_vec();
+        vdf.extend_from_slice(&3016445442_u32.to_le_bytes());
+        vdf.extend_from_slice(b"\x08\x08");
+        fs::write(shortcuts, vdf).unwrap();
+
+        let proton = apps.join("common/Proton - Experimental");
+        write(&proton.join("proton"), "");
+        write(
+            &proton.join("toolmanifest.vdf"),
+            r#""manifest" { "require_tool_appid" "4183110" }"#,
+        );
+        write(
+            &compat.join("config_info"),
+            &format!("{}/files/lib/\n", proton.display()),
+        );
+        write(
+            &apps.join("appmanifest_4183110.acf"),
+            r#""AppState" { "installdir" "SteamLinuxRuntime_4" }"#,
+        );
+        let runner = apps.join("common/SteamLinuxRuntime_4/run");
+        write(&runner, "");
+
+        let mut location = location(&prefix, Os::Linux, true);
+        location.client = "Proton".into();
+        let read = || read_game(&path, &location, None, root).unwrap().unwrap();
+        let game = read();
+        let exe = path.join("win64/WorldOfTanks.exe");
+        let ActionTarget::Command {
+            program,
+            args,
+            env,
+            cwd,
+        } = game.launch.unwrap().target
+        else {
+            panic!("expected a Proton command");
+        };
+        assert_eq!(program, runner.to_str().unwrap());
+        assert_eq!(
+            args,
+            [
+                "--",
+                proton.join("proton").to_str().unwrap(),
+                "runinprefix",
+                exe.to_str().unwrap(),
+            ]
+        );
+        assert_eq!(env["STEAM_COMPAT_DATA_PATH"], compat.to_str().unwrap());
+        assert_eq!(cwd.as_deref(), exe.parent().and_then(Path::to_str));
+        assert!(
+            matches!(game.library.unwrap().target, ActionTarget::Command { args, .. }
+            if args.last().is_some_and(|url| url == "steam://rungameid/12955534523591819264"))
+        );
+
+        fs::remove_file(runner).unwrap();
+        let fallback = read().launch.unwrap();
+        assert!(matches!(fallback.target, ActionTarget::Command { args, .. }
+            if args.last().is_some_and(|url| url == "steam://rungameid/12955534523591819264")));
+        assert!(fallback.note.unwrap().contains("Select Play"));
     }
 
     #[test]

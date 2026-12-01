@@ -149,6 +149,75 @@ pub(crate) fn steam_shortcut_action(prefix: &Location) -> Option<GameAction> {
     crate::client_control::shortcut_launch_action(&steam_root, game_id)
 }
 
+pub(crate) fn steam_proton_game(prefix: &Location, exe: &Path) -> Option<GameAction> {
+    if !prefix.local
+        || prefix.os != Os::host()
+        || prefix.client != "Proton"
+        || !prefix.path.is_dir()
+        || !exe.is_file()
+    {
+        return None;
+    }
+    let compat = prefix.path.parent()?;
+    let appid = compat.file_name()?.to_str()?.parse::<u32>().ok()?;
+    let apps = prefix.path.ancestors().find(|p| p.ends_with("steamapps"))?;
+    let root = steam_client_root(apps)?;
+    let proton = remembered_proton(&prefix.path)?;
+    let manifest = steam::read_text(&proton.parent()?.join("toolmanifest.vdf")).ok()?;
+    let runtime_id = crate::vdf::parse(&manifest)
+        .ok()?
+        .get("manifest")?
+        .field("require_tool_appid")?
+        .parse::<u32>()
+        .ok()?;
+    let runtime = crate::steam_control::installed_app_dir(&root, runtime_id)?.join("run");
+    if !runtime.is_file() {
+        return None;
+    }
+    let cwd = exe.parent()?.to_str()?.to_owned();
+    let env = [
+        ("STEAM_COMPAT_DATA_PATH", compat.to_str()?.to_owned()),
+        (
+            "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+            root.to_str()?.to_owned(),
+        ),
+        ("SteamAppId", appid.to_string()),
+    ];
+    // The existing prefix was initialized by Steam. Keep its configuration and drive mappings.
+    let args = ["--", proton.to_str()?, "runinprefix", exe.to_str()?].map(str::to_owned);
+    if root
+        .components()
+        .any(|part| part.as_os_str() == "com.valvesoftware.Steam")
+    {
+        // Environment passed as options reaches Steam even when Raesir's Flatpak
+        // invokes the host's flatpak command through its forwarding helper.
+        let mut command = vec![
+            "run".into(),
+            format!("--command={}", runtime.to_str()?),
+            format!("--cwd={cwd}"),
+        ];
+        command.extend(env.map(|(key, value)| format!("--env={key}={value}")));
+        command.push("com.valvesoftware.Steam".into());
+        command.extend(args);
+        return Some(catalog::command(
+            "Proton",
+            discovery::program("flatpak")?,
+            command,
+        ));
+    }
+    let mut action = catalog::command("Proton", runtime.to_str()?.to_owned(), args.into());
+    if let ActionTarget::Command {
+        env: vars,
+        cwd: working,
+        ..
+    } = &mut action.target
+    {
+        vars.extend(env.map(|(key, value)| (key.to_owned(), value)));
+        *working = Some(cwd);
+    }
+    Some(action)
+}
+
 fn steam_shortcut_exists(steam_root: &Path, appid: u32) -> bool {
     let target = appid.to_le_bytes();
     std::fs::read_dir(steam_root.join("userdata"))

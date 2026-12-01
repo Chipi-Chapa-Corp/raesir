@@ -37,7 +37,7 @@ Scrolling cancels obsolete HTTP requests; finished thumbnail writes
 run separately from first paint. Development builds optimize the image codecs and
 card processing so debug builds retain normal thumbnail performance.
 
-Wargaming support reads Game Center's registered installations on Windows, mounted Windows drives, and configured Wine/Proton prefixes (including Steam non-Steam shortcuts, Lutris, and Bottles). Play and the client badge open the game through Wargaming Game Center or its owning runner. Production games can show details and reviews from their matching Steam edition. Complete account libraries, historical playtime, and Wargaming achievements are not imported yet.
+Wargaming support reads Game Center's registered installations on Windows, mounted Windows drives, and configured Wine/Proton prefixes (including Steam non-Steam shortcuts, Lutris, and Bottles). Play starts World of Tanks directly when its Steam Proton runner and required runtime are available. Use the Wargaming client badge to open Game Center for updates or to play with automatic sign-in. Other runner configurations hand Play off to Game Center. Production games can show details and reviews from their matching Steam edition. Complete account libraries, historical playtime, and Wargaming achievements are not imported yet.
 
 ## Run
 

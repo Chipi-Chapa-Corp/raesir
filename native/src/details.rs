@@ -365,6 +365,8 @@ fn wrap_review_text(text: &str) -> String {
     }
     wrapped
 }
+const BUBBLE_HOVER_BACKGROUND: u32 = 0x303030b3;
+
 fn bubble() -> Div {
     pill()
         .min_h(rems(3.3))
@@ -1265,7 +1267,9 @@ impl DetailsPage {
         let platform = bubble()
             .id("details-client")
             .when(handoff, |platform| {
-                platform.cursor_pointer().hover(|s| s.bg(rgba(0x303030b3)))
+                platform
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
             })
             .child(icon(client_icon(client, &self.game.store)))
             .child(client.to_owned());
@@ -1329,7 +1333,7 @@ impl DetailsPage {
                 bubble()
                     .id("details-mods")
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0x303030b3)))
+                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
                     .child(icon("mods"))
                     .child("Mods")
                     .on_click(move |_, window, cx| {
@@ -1496,7 +1500,7 @@ impl DetailsPage {
                         )
                         .when(can_jump_to_reviews, |d| {
                             d.cursor_pointer()
-                                .hover(|s| s.bg(rgba(0xffffff18)))
+                                .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.scroll_to_reviews(window, cx);
                                 }))
