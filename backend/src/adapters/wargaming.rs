@@ -416,6 +416,11 @@ fn action(location: &Location, exe: &Path, args: Vec<String>, cwd: &Path) -> Opt
     }
     let mut action = if location.os == Os::Windows {
         catalog::command(CLIENT, exe.to_string_lossy().into(), args)
+    } else if location.client == "Proton"
+        && !args.iter().any(|s| s == "--uninstall")
+        && let Some(action) = runtime::steam_shortcut_action(location)
+    {
+        return Some(action);
     } else if location.client == "Lutris"
         && let Some(action) = lutris_client(location, &args)
     {

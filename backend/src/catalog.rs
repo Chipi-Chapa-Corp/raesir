@@ -492,9 +492,6 @@ pub fn hydrate_install_actions(report: &mut Report) {
         if !crate::actions::background_uninstall(game) {
             game.uninstall = None;
         }
-        if game.store == "wargaming" {
-            game.launch = None;
-        }
     }
 }
 

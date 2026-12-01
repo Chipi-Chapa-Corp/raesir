@@ -13,12 +13,14 @@ pub fn wine(prefix: &Location, exe: &Path, args: Vec<String>) -> Option<GameActi
     let mut program = discovery::program("wine");
     let mut proton = None;
     let mut steam_root = None;
+    let mut steam_apps = None;
     if prefix.client == "Proton"
         && let Some(apps) = prefix
             .path
             .ancestors()
             .find(|p| p.file_name().is_some_and(|s| s == "steamapps"))
     {
+        steam_apps = Some(apps.to_path_buf());
         steam_root = steam_client_root(apps);
         proton = remembered_proton(&prefix.path).or_else(|| {
             discovery::children(&apps.join("common"))
@@ -87,7 +89,17 @@ pub fn wine(prefix: &Location, exe: &Path, args: Vec<String>) -> Option<GameActi
             action
         } else if prefix.client == "Proton" {
             values.insert(0, "run".into());
-            let mut action = catalog::command("Proton", proton.to_string_lossy().into(), values);
+            let sniper = steam_apps
+                .as_deref()
+                .map(|apps| apps.join("common/SteamLinuxRuntime_sniper/run"))
+                .filter(|p| p.is_file());
+            let mut action = if let Some(sniper) = sniper {
+                let mut wrapped = vec!["--".into(), proton.to_string_lossy().into()];
+                wrapped.extend(values);
+                catalog::command("Proton", sniper.to_string_lossy().into(), wrapped)
+            } else {
+                catalog::command("Proton", proton.to_string_lossy().into(), values)
+            };
             if let ActionTarget::Command { env, .. } = &mut action.target {
                 env.insert(
                     "STEAM_COMPAT_DATA_PATH".into(),
@@ -112,6 +124,52 @@ pub fn wine(prefix: &Location, exe: &Path, args: Vec<String>) -> Option<GameActi
         env.insert("WINEPREFIX".into(), prefix.path.to_string_lossy().into());
     }
     Some(action)
+}
+
+pub(crate) fn steam_shortcut_action(prefix: &Location) -> Option<GameAction> {
+    if !prefix.local || prefix.os != Os::host() || prefix.client != "Proton" {
+        return None;
+    }
+    let appid = prefix
+        .path
+        .parent()?
+        .file_name()?
+        .to_str()?
+        .parse::<u32>()
+        .ok()?;
+    let apps = prefix
+        .path
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|s| s == "steamapps"))?;
+    let steam_root = steam_client_root(apps)?;
+    if !steam_shortcut_exists(&steam_root, appid) {
+        return None;
+    }
+    let game_id = ((appid as u64) << 32) | 0x0200_0000;
+    crate::client_control::shortcut_launch_action(&steam_root, game_id)
+}
+
+fn steam_shortcut_exists(steam_root: &Path, appid: u32) -> bool {
+    let target = appid.to_le_bytes();
+    std::fs::read_dir(steam_root.join("userdata"))
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .take(64)
+        .any(|entry| {
+            std::fs::read(entry.path().join("config/shortcuts.vdf"))
+                .ok()
+                .is_some_and(|bytes| shortcuts_vdf_has_appid(&bytes, target))
+        })
+}
+
+fn shortcuts_vdf_has_appid(bytes: &[u8], target: [u8; 4]) -> bool {
+    bytes.windows(11).any(|w| {
+        w[0] == 0x02
+            && w[1..6].eq_ignore_ascii_case(b"appid")
+            && w[6] == 0x00
+            && w[7..11] == target
+    })
 }
 
 pub(crate) fn steam_client_root(apps: &Path) -> Option<PathBuf> {
@@ -335,5 +393,66 @@ mod tests {
         );
         std::fs::remove_file(runner.join("proton")).unwrap();
         assert_eq!(remembered_proton(&compat.join("pfx")), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn steam_shortcut_action_uses_rungameid_and_proton_fallback_uses_sniper() {
+        let dir = tempfile::tempdir().unwrap();
+        let steam = dir.path().join("Steam");
+        let apps = steam.join("steamapps");
+        let appid: u32 = 3016445442;
+        let compat = apps.join(format!("compatdata/{appid}"));
+        let pfx = compat.join("pfx");
+        let exe = pfx.join("drive_c/Games/WoT/wgc_api.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::create_dir_all(steam.join("linux64")).unwrap();
+        std::fs::write(steam.join("linux64/steamclient.so"), b"").unwrap();
+        std::fs::write(steam.join("steam.sh"), b"").unwrap();
+
+        let proton = apps.join("common/Proton - Experimental/proton");
+        let sniper = apps.join("common/SteamLinuxRuntime_sniper/run");
+        std::fs::create_dir_all(proton.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(sniper.parent().unwrap()).unwrap();
+        std::fs::write(&proton, b"").unwrap();
+        std::fs::write(&sniper, b"").unwrap();
+
+        let location = Location {
+            path: pfx.clone(),
+            drive_c: Some(pfx.join("drive_c")),
+            os: Os::Linux,
+            local: true,
+            client: "Proton".into(),
+        };
+
+        // Without shortcuts.vdf, no shortcut action; wine() wraps proton via SteamLinuxRuntime_sniper.
+        assert!(steam_shortcut_action(&location).is_none());
+        let fallback = wine(&location, &exe, vec!["--open".into()]).unwrap();
+        let ActionTarget::Command { program, args, .. } = fallback.target else {
+            panic!("expected command");
+        };
+        if discovery::program("umu-run").is_none() {
+            assert_eq!(program, sniper.to_string_lossy());
+            assert_eq!(args[0], "--");
+            assert_eq!(args[1], proton.to_string_lossy());
+            assert_eq!(args[2], "run");
+        }
+
+        // With shortcuts.vdf entry, steam_shortcut_action emits steam://rungameid/<64-bit id>.
+        let shortcuts = steam.join("userdata/123/config/shortcuts.vdf");
+        std::fs::create_dir_all(shortcuts.parent().unwrap()).unwrap();
+        let mut vdf = b"\x00shortcuts\x00\x000\x00\x02appid\x00".to_vec();
+        vdf.extend_from_slice(&appid.to_le_bytes());
+        vdf.extend_from_slice(b"\x08\x08");
+        std::fs::write(&shortcuts, vdf).unwrap();
+        let shortcut = steam_shortcut_action(&location).unwrap();
+        let ActionTarget::Command { args, .. } = shortcut.target else {
+            panic!("expected command");
+        };
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("steam://rungameid/12955534523591819264")
+        );
     }
 }

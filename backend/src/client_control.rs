@@ -104,27 +104,40 @@ pub(crate) fn launch_target(
     appid: u32,
     args: &[String],
 ) -> Result<crate::model::ActionTarget, String> {
-    let root = root
-        .canonicalize()
-        .map_err(|_| "Could not find the owning Steam client")?;
-    let (program, mut argv) = match clients()
-        .into_iter()
-        .find(|client| Path::new(&client.root) == root)
-    {
-        Some(client) => (client.program, client.prefix),
-        None => {
-            let program = root.join(if cfg!(windows) { "steam.exe" } else { "steam.sh" });
-            if !program.is_file() {
-                return Err("Could not start this game's Steam client in the background".into());
-            }
-            (program, Vec::new())
-        }
-    };
+    let (program, mut argv) = steam_launcher(root)
+        .ok_or("Could not start this game's Steam client in the background")?;
     argv.extend(["-silent".into(), "-applaunch".into(), appid.to_string()]);
     argv.extend_from_slice(args);
     Ok(
         crate::catalog::command("Steam", program.to_string_lossy().into_owned(), argv).target,
     )
+}
+
+pub(crate) fn shortcut_launch_action(
+    root: &Path,
+    game_id: u64,
+) -> Option<crate::model::GameAction> {
+    let (program, mut argv) = steam_launcher(root)?;
+    argv.extend(["-silent".into(), format!("steam://rungameid/{game_id}")]);
+    Some(crate::catalog::command(
+        "Steam",
+        program.to_string_lossy().into_owned(),
+        argv,
+    ))
+}
+
+fn steam_launcher(root: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let root = root.canonicalize().ok()?;
+    match clients()
+        .into_iter()
+        .find(|client| Path::new(&client.root) == root)
+    {
+        Some(client) => Some((client.program, client.prefix)),
+        None => {
+            let program = root.join(if cfg!(windows) { "steam.exe" } else { "steam.sh" });
+            program.is_file().then_some((program, Vec::new()))
+        }
+    }
 }
 
 fn find_program(name: &str) -> Option<PathBuf> {

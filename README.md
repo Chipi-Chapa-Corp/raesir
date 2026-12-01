@@ -37,7 +37,7 @@ Scrolling cancels obsolete HTTP requests; finished thumbnail writes
 run separately from first paint. Development builds optimize the image codecs and
 card processing so debug builds retain normal thumbnail performance.
 
-Wargaming support reads Game Center's registered installations on Windows, mounted Windows drives, and configured Wine/Proton prefixes (including Lutris and Bottles). The client badge on the game's page opens the game in Game Center for play and installation management. Production games can show details and reviews from their matching Steam edition. Complete account libraries, historical playtime, and Wargaming achievements are not imported yet.
+Wargaming support reads Game Center's registered installations on Windows, mounted Windows drives, and configured Wine/Proton prefixes (including Steam non-Steam shortcuts, Lutris, and Bottles). Play and the client badge open the game through Wargaming Game Center or its owning runner. Production games can show details and reviews from their matching Steam edition. Complete account libraries, historical playtime, and Wargaming achievements are not imported yet.
 
 ## Run
 

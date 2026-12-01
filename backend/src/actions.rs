@@ -131,9 +131,6 @@ pub fn resolve(report: &Report, key: &str, kind: &str) -> Result<GameAction, Str
     if kind == "uninstall" && !background_uninstall(game) {
         return Err("Background removal is unavailable for this game".into());
     }
-    if kind == "launch" && game.store == "wargaming" {
-        return Err("Open this game in Wargaming Game Center to play".into());
-    }
     if let ActionTarget::Steam {
         appid, operation, ..
     } = &action.target
