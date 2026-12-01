@@ -1,3 +1,24 @@
 #!/bin/sh
 # Game clients live on the host. Preserve arguments, including paths with spaces.
-exec /usr/bin/flatpak-spawn --host "$(basename "$0")" "$@"
+# Restore desktop display variables from the user's systemd session when
+# flatpak-spawn --host inherits a session helper started without them.
+exec /usr/bin/flatpak-spawn --host sh -c '
+  if [ -z "${DISPLAY:-}" ] || [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    if command -v systemctl >/dev/null 2>&1; then
+      while IFS= read -r line; do
+        key=${line%%=*}
+        val=${line#*=}
+        case "$key" in
+          DISPLAY) [ -z "${DISPLAY:-}" ] && export DISPLAY="$val" ;;
+          WAYLAND_DISPLAY) [ -z "${WAYLAND_DISPLAY:-}" ] && export WAYLAND_DISPLAY="$val" ;;
+          XAUTHORITY) [ -z "${XAUTHORITY:-}" ] && export XAUTHORITY="$val" ;;
+          XDG_CURRENT_DESKTOP) [ -z "${XDG_CURRENT_DESKTOP:-}" ] && export XDG_CURRENT_DESKTOP="$val" ;;
+          XDG_SESSION_TYPE) [ -z "${XDG_SESSION_TYPE:-}" ] && export XDG_SESSION_TYPE="$val" ;;
+        esac
+      done <<EOF
+$(systemctl --user show-environment 2>/dev/null)
+EOF
+    fi
+  fi
+  exec "$@"
+' host-command "$(basename "$0")" "$@"
