@@ -619,8 +619,8 @@ mod install {
         time::Duration,
     };
 
-    const RELEASE_API: &str = "https://api.github.com/repos/icex/ferestre/releases/latest";
-    const RELEASE_KEY: &str = "RWQhHyR/MHoTJtPui/l2Xbhp3ETYauN4ErUGb6wYrjpw/rzt+874RvOb";
+    const RELEASE_API: &str = "https://api.github.com/repos/Chipi-Chapa-Corp/ferestre/releases/latest";
+    const RELEASE_KEY: &str = "RWTeiEdWAt82EZS1hXsQ1jqUdc1z5LHt1pN6jEWJ22spMJo5zyBZUa6N";
     const ARCHIVE_LIMIT: u64 = 128 * 1024 * 1024;
 
     pub(super) fn run(path: &Path, maintenance: bool) -> Result<(), String> {
@@ -659,7 +659,7 @@ mod install {
         }
         let package = format!("ferestre-{version}");
         let name = format!("{package}-x86_64.tar.zst");
-        let url = format!("https://github.com/icex/ferestre/releases/download/{tag}/{name}");
+        let url = format!("https://github.com/Chipi-Chapa-Corp/ferestre/releases/download/{tag}/{name}");
         let signature = read_text(http, &format!("{url}.minisig"), 4096)?;
         let signature = release_signature(&signature, &name, version)?;
         let response = download(http, &url)?;
