@@ -587,7 +587,7 @@ pub fn support(project: &str) -> Result<(), String> {
         return Err("Client actions are disabled in this diagnostic profile".into());
     }
     let url = match project {
-        "ferestre" => "https://github.com/icex/ferestre",
+        "ferestre" => "https://github.com/Chipi-Chapa-Corp/ferestre",
         "nexus" => "https://github.com/domsvoboda/xodus-nexus",
         _ => return Err("Unknown support project".into()),
     };
