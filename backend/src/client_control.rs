@@ -134,7 +134,7 @@ pub(crate) fn launch_app(
                 }
                 send(argv.clone())
             },
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         )?;
         if launched {
             return Ok(());

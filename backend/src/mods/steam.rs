@@ -262,8 +262,14 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
                     }
                 }
                 let manager = method::<Get>(engine, 43)(engine, session.user, session.pipe);
+                // The November 2026 client changed the wire IDs while retaining
+                // slot 2 and the LaunchApp(game_id, option, source, args) ABI.
+                const LAUNCH_PROFILES: [[u32; 2]; 2] =
+                    [[0x0f248f48, 0x11440057], [0x0f248f7f, 0x1141c985]];
                 if !identity(manager, b"20IClientAppManagerMap")
-                    || !signature(manager, 2, [0x0f248f48, 0x11440057])
+                    || !LAUNCH_PROFILES
+                        .into_iter()
+                        .any(|ids| signature(manager, 2, ids))
                 {
                     return Err(Error::Unavailable(
                         "Steam's launch interface changed".into(),
@@ -287,11 +293,30 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
             }
         };
         let config = method::<Get>(engine, 44)(engine, session.user, session.pipe);
+        // GetString, SetString, RemoveKey, and FlushToDisk. Require a full
+        // matching proxy profile across client versions.
+        const CONFIG_SLOTS: [usize; 4] = [5, 13, 16, 18];
+        const CONFIG_PROFILES: [[[u32; 2]; 4]; 2] = [
+            [
+                [0x51d86418, 0x5544d1ef],
+                [0xb94bf8da, 0xbcc085d2],
+                [0x92bb8526, 0x96348030],
+                [0x49640c54, 0x4cdfbc69],
+            ],
+            [
+                [0x51d86411, 0x55429adf],
+                [0xb94bf8d1, 0xbcbe4ec0],
+                [0x92bb8529, 0x9632492a],
+                [0x49640c6d, 0x4cdd8579],
+            ],
+        ];
         if !identity(config, b"21IClientConfigStoreMap")
-            || !signature(config, 5, [0x51d86418, 0x5544d1ef])
-            || !signature(config, 13, [0xb94bf8da, 0xbcc085d2])
-            || !signature(config, 16, [0x92bb8526, 0x96348030])
-            || !signature(config, 18, [0x49640c54, 0x4cdfbc69])
+            || !CONFIG_PROFILES.into_iter().any(|profile| {
+                CONFIG_SLOTS
+                    .into_iter()
+                    .zip(profile)
+                    .all(|(slot, ids)| signature(config, slot, ids))
+            })
         {
             return Err(Error::Unavailable(
                 "Steam's launch-options interface changed; no settings were modified".into(),
