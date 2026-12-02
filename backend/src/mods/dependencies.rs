@@ -9,6 +9,8 @@ const PREVIOUS_FILE: &str = "exposed-games-install-reasons.json";
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Reasons {
     automatic: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) hexium: BTreeSet<String>,
 }
 
 impl Reasons {
@@ -52,6 +54,31 @@ impl Reasons {
         }
         // Explicitly requesting a previously automatic dependency pins it.
         self.automatic.remove(requested);
+        self.hexium.retain(|id| after.iter().any(|m| &m.name == id));
+        self.hexium.remove(requested);
+    }
+
+    pub(super) fn record_hexium_install(
+        &mut self,
+        before: &[modlist::ProfileMod],
+        after: &[modlist::ProfileMod],
+        requested: &str,
+        hexium_index: &PackageIndex,
+    ) {
+        let previous: HashSet<_> = before.iter().map(|m| m.name.as_str()).collect();
+        self.automatic
+            .retain(|id| after.iter().any(|m| &m.name == id));
+        self.hexium.retain(|id| after.iter().any(|m| &m.name == id));
+        for m in after {
+            if m.online_source && m.name != requested && !previous.contains(m.name.as_str()) {
+                self.automatic.insert(m.name.clone());
+                if hexium_index.find_index_by_full_name(&m.name).is_some() {
+                    self.hexium.insert(m.name.clone());
+                }
+            }
+        }
+        self.automatic.remove(requested);
+        self.hexium.insert(requested.to_owned());
     }
 
     pub(super) fn record_update(
@@ -65,6 +92,7 @@ impl Reasons {
             .collect::<HashSet<_>>();
         self.automatic
             .retain(|id| after.iter().any(|m| &m.name == id));
+        self.hexium.retain(|id| after.iter().any(|m| &m.name == id));
         for entry in after {
             if entry.online_source && !old.contains(entry.name.as_str()) {
                 self.automatic.insert(entry.name.clone());
@@ -75,6 +103,7 @@ impl Reasons {
     pub(super) fn forget(&mut self, mods: &[InstalledMod]) {
         for m in mods {
             self.automatic.remove(&m.id);
+            self.hexium.remove(&m.id);
         }
     }
 
@@ -82,6 +111,7 @@ impl Reasons {
         mods.into_iter()
             .map(|m| InstalledMod {
                 automatic: m.online_source && self.automatic.contains(&m.name),
+                hexium: m.online_source && self.hexium.contains(&m.name),
                 id: m.name,
                 name: m.display_name,
                 owner: m.author_name,
@@ -106,6 +136,7 @@ impl Profile {
     /// The requested mod and automatic dependencies no remaining user mod needs.
     /// Disabled mods still retain their dependencies, as do unknown/local mods.
     pub fn removal_plan(&self, package: &str) -> Result<Vec<InstalledMod>, String> {
+        let package = hexium::canonical_id(package);
         let requested = self
             .installed
             .iter()
@@ -196,6 +227,7 @@ mod tests {
     fn profile(entries: Vec<modlist::ProfileMod>, automatic: &[&str]) -> Profile {
         let reasons = Reasons {
             automatic: automatic.iter().map(|id| format!("Owner-{id}")).collect(),
+            hexium: BTreeSet::new(),
         };
         Profile {
             id: "test".into(),
@@ -233,6 +265,81 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         reasons.write(dir.path()).unwrap();
         assert!(Reasons::read(dir.path()).unwrap().automatic.is_empty());
+    }
+
+    #[test]
+    fn tracks_hexium_sources_and_resolves_prefixed_removal_plans() {
+        let hx_dep = entry("HxDep", &[]);
+        let ts_dep = entry("TsDep", &[]);
+        let root = entry("Root", &["Owner-HxDep-1.0.0", "Owner-TsDep-1.0.0"]);
+        let after = vec![hx_dep, ts_dep, root];
+        let hx_index = PackageIndex::from(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "Root",
+                "full_name": "Owner-Root",
+                "owner": "Owner",
+                "date_created": "2026-12-01T00:00:00Z",
+                "date_updated": "2026-12-01T00:00:00Z",
+                "categories": [],
+                "versions": []
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "name": "HxDep",
+                "full_name": "Owner-HxDep",
+                "owner": "Owner",
+                "date_created": "2026-12-01T00:00:00Z",
+                "date_updated": "2026-12-01T00:00:00Z",
+                "categories": [],
+                "versions": []
+            }))
+            .unwrap(),
+        ]);
+        let mut reasons = Reasons::default();
+        reasons.record_hexium_install(&[], &after, "Owner-Root", &hx_index);
+        assert_eq!(
+            reasons.hexium,
+            BTreeSet::from(["Owner-Root".into(), "Owner-HxDep".into()])
+        );
+        assert_eq!(
+            reasons.automatic,
+            BTreeSet::from(["Owner-HxDep".into(), "Owner-TsDep".into()])
+        );
+        let dir = tempfile::tempdir().unwrap();
+        reasons.write(dir.path()).unwrap();
+        let reloaded = Reasons::read(dir.path()).unwrap();
+        assert_eq!(reloaded.hexium, reasons.hexium);
+
+        let prof = Profile {
+            id: "test".into(),
+            name: "Test".into(),
+            source: "Raesir".into(),
+            path: PathBuf::new(),
+            active: true,
+            installed: reloaded.installed(after),
+        };
+        assert!(
+            prof.installed
+                .iter()
+                .find(|m| m.id == "Owner-Root")
+                .unwrap()
+                .hexium
+        );
+        assert!(
+            !prof
+                .installed
+                .iter()
+                .find(|m| m.id == "Owner-TsDep")
+                .unwrap()
+                .hexium
+        );
+        let removed: Vec<_> = prof
+            .removal_plan("hexium:Owner-Root")
+            .unwrap()
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert_eq!(removed, vec!["Owner-Root", "Owner-HxDep", "Owner-TsDep"]);
     }
 
     #[test]

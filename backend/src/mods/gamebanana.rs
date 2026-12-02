@@ -377,6 +377,7 @@ impl Manager {
             local: false,
             dependencies: Vec::new(),
             automatic: false,
+            hexium: false,
         };
         Ok((package, archive))
     }

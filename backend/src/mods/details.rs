@@ -6,6 +6,9 @@ impl Manager {
         if id.starts_with("gamebanana:") {
             return self.gamebanana_details(id);
         }
+        if id.starts_with("hexium:") {
+            return self.hexium_details(game, id);
+        }
         if id.starts_with("workshop:") {
             return self.workshop_details(game, id);
         }
@@ -29,14 +32,28 @@ impl Manager {
         let package = index
             .get_package_by_full_name(id)
             .ok_or("This mod is no longer listed on Thunderstore")?;
+        let (owner, name) = id.split_once('-').ok_or("Invalid mod identifier")?;
+        let page = format!("https://thunderstore.io/c/{slug}/p/{owner}/{name}/");
+        self.thunderstore_like_details(game, slug, id, id, "https://thunderstore.io", page, &package)
+    }
+
+    pub(super) fn thunderstore_like_details(
+        &self,
+        game: &LibraryGame,
+        slug: &str,
+        key_id: &str,
+        full_name: &str,
+        host: &str,
+        page: String,
+        package: &thunderstore_engine::models::Package,
+    ) -> Result<Details, String> {
         let version = package
             .latest_version()
             .ok_or("This mod has no available version")?;
-        let (owner, name) = id.split_once('-').ok_or("Invalid mod identifier")?;
+        let (owner, name) = full_name.split_once('-').ok_or("Invalid mod identifier")?;
         let number = version.version_number.clone().unwrap_or_default();
-        let page = format!("https://thunderstore.io/c/{slug}/p/{owner}/{name}/");
         let url = format!(
-            "https://thunderstore.io/api/experimental/package/{}/{}/{}/readme/",
+            "{host}/api/experimental/package/{}/{}/{}/readme/",
             crate::catalog::encode(owner),
             crate::catalog::encode(name),
             crate::catalog::encode(&number)
@@ -112,7 +129,7 @@ impl Manager {
             .filter_map(|version| version.downloads.map(u64::from))
             .reduce(|total, count| total.saturating_add(count));
         Ok(Details {
-            key: format!("{}:{id}", game.key),
+            key: format!("{}:{key_id}", game.key),
             title: name.replace('_', " "),
             store_url: Some(page.clone()),
             description: summary,

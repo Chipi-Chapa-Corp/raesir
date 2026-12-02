@@ -12,6 +12,7 @@ pub fn assets() -> AssetRegistry {
     }
     [
         asset!("source-gamebanana", "mod-sources/gamebanana.png"),
+        asset!("source-hexium", "mod-sources/hexium.png"),
         asset!("source-nexus", "mod-sources/nexus.png"),
         asset!("source-thunderstore", "mod-sources/thunderstore.png"),
         asset!("source-modworkshop", "mod-sources/modworkshop.png"),
@@ -123,6 +124,7 @@ pub fn icon(name: &'static str) -> Svg {
 pub fn mod_source_icon(source: &str) -> AnyElement {
     let asset = match source {
         "GameBanana" => "source-gamebanana",
+        "Hexium" => "source-hexium",
         "Nexus Mods" => "source-nexus",
         "Thunderstore" => "source-thunderstore",
         "ModWorkshop" => "source-modworkshop",

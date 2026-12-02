@@ -139,6 +139,7 @@ impl Target {
                 local: false,
                 dependencies: Vec::new(),
                 automatic: false,
+                hexium: false,
             },
             complete: false,
             files: package_files.iter().map(|(file, _)| file.clone()).collect(),

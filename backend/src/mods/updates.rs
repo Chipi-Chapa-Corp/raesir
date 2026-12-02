@@ -352,9 +352,37 @@ impl Manager {
             if !before.iter().any(|m| m.online_source) {
                 return Ok((Vec::new(), Vec::new()));
             }
-            let key = format!("thunderstore:{slug}");
-            let (index, _) = self.catalog(slug, !refreshed.contains(&key))?;
-            refreshed.insert(key);
+            let reasons = dependencies::Reasons::read(source)?;
+            let has_hexium = before
+                .iter()
+                .any(|m| m.online_source && reasons.hexium.contains(&m.name));
+            let has_thunderstore = before
+                .iter()
+                .any(|m| m.online_source && !reasons.hexium.contains(&m.name));
+            let ts_index = if has_thunderstore {
+                let key = format!("thunderstore:{slug}");
+                let (index, _) = self.catalog(slug, !refreshed.contains(&key))?;
+                refreshed.insert(key);
+                Some(index)
+            } else {
+                self.catalog(slug, false).ok().map(|(index, _)| index)
+            };
+            let hx_index = if has_hexium {
+                let key = format!("hexium:{slug}");
+                let (index, _) = self.hexium_catalog(slug, !refreshed.contains(&key))?;
+                refreshed.insert(key);
+                Some(index)
+            } else {
+                None
+            };
+            let index = Arc::new(
+                hexium::merge_for_sources(
+                    &reasons.hexium,
+                    ts_index.as_deref(),
+                    hx_index.as_deref(),
+                )
+                .ok_or("No mod catalog available for updates")?,
+            );
             let desired = thunderstore_updates(&before, &index);
             if desired.is_empty() {
                 return Ok((Vec::new(), Vec::new()));

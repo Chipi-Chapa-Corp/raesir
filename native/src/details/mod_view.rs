@@ -55,7 +55,7 @@ impl DetailsPage {
         if let Some(meta) = meta {
             let likes = match source.as_str() {
                 "Nexus Mods" => "Endorsements",
-                "Thunderstore" => "Rating score",
+                "Thunderstore" | "Hexium" => "Rating score",
                 _ => "Likes",
             };
             for (glyph, label, count) in [

@@ -124,8 +124,9 @@ the budget can temporarily be exceeded. Preview maintenance with
 
 Open **Mods** from a PC game's details page to browse and search the available
 catalogs together. Results include their source. Raesir checks Nexus Mods,
-GameBanana, ModWorkshop, Steam Workshop for Steam games, and Thunderstore where
-its registry lists the game. Open a card for details and a link to the source.
+GameBanana, ModWorkshop, Steam Workshop for Steam games, Thunderstore, and
+Hexium where their registries list the game. Open a card for details and a link
+to the source.
 
 For **Deadlock**, Raesir installs supported GameBanana VPK packages into the
 selected profile. Use **Import VPK or archive** for local packages. **Launch modded**

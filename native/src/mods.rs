@@ -29,6 +29,7 @@ struct Row {
     owner: String,
     description: String,
     version: String,
+    available_version: String,
     page: Option<String>,
     installed: bool,
     search: String,
@@ -271,6 +272,7 @@ impl ModBrowser {
     fn can_manage_mod(&self, id: &str) -> bool {
         match id.split_once(':') {
             Some(("gamebanana", _)) => raesir_backend::mods::can_install_gamebanana(&self.game),
+            Some(("hexium", rest)) => !rest.contains(':') && self.manages_profiles(),
             Some(("workshop", _)) => false,
             Some(("modworkshop", _)) => raesir_backend::mods::has_managed_nexus(&self.game),
             Some(("nexus", _)) => self.can_install_nexus(),
@@ -549,7 +551,14 @@ impl ModBrowser {
         .collect::<Vec<_>>();
         let versions = installed
             .iter()
-            .map(|m| (m.id.as_str(), m.version.as_str()))
+            .map(|m| {
+                let id = if m.hexium {
+                    format!("hexium:{}", m.id)
+                } else {
+                    m.id.clone()
+                };
+                (id, m.version.as_str())
+            })
             .collect::<HashMap<_, _>>();
         let mut local = self
             .snapshot
@@ -596,69 +605,82 @@ impl ModBrowser {
                     .copied()
                     .unwrap_or(&p.version)
                     .to_owned(),
+                available_version: p.version.clone(),
                 page: Some(p.page.clone()).filter(|page| !page.is_empty()),
                 installed: versions.contains_key(p.id.as_str()),
                 source: p.source.clone(),
             })
             .collect::<Vec<_>>();
         let community = self.snapshot.as_ref().map_or("", |s| s.community.as_str());
-        rows.extend(
-            installed
-                .into_iter()
-                .filter(|m| !listed.contains(m.id.as_str()))
-                .map(|m| {
-                    let (source, page) = if let Some(id) = m.id.strip_prefix("nexus:") {
-                        (
-                            "Nexus Mods",
-                            self.nexus_url().map(|url| format!("{url}{id}")),
-                        )
-                    } else if let Some(id) = m.id.strip_prefix("modworkshop:") {
-                        (
-                            "ModWorkshop",
-                            Some(format!("https://modworkshop.net/mod/{id}")),
-                        )
-                    } else if let Some((kind, id)) =
-                        m.id.strip_prefix("gamebanana:")
-                            .and_then(|id| id.split_once(':'))
-                    {
-                        (
-                            "GameBanana",
-                            Some(format!("https://gamebanana.com/{kind}/{id}")),
-                        )
-                    } else if m.id.starts_with("recipe:") {
-                        ("Raesir catalog", None)
-                    } else if m.local {
-                        ("Local", None)
-                    } else {
-                        (
-                            "Thunderstore",
-                            Some(format!(
-                                "https://thunderstore.io/c/{community}/p/{}/",
-                                m.id.replace('-', "/")
-                            )),
-                        )
-                    };
-                    Row {
-                        search: String::new(),
-                        remote: false,
-                        local_tail: false,
-                        icon: String::new(),
-                        id: m.id.clone(),
-                        title: m.name.replace('_', " "),
-                        owner: m.owner.clone(),
-                        description: if m.local {
-                            "Local mod"
-                        } else {
-                            "Installed mod"
-                        }
-                        .into(),
-                        version: m.version.clone(),
-                        page,
-                        installed: true,
-                        source: source.into(),
-                    }
-                }),
-        );
+        rows.extend(installed.into_iter().filter_map(|m| {
+            let row_id = if m.hexium {
+                format!("hexium:{}", m.id)
+            } else {
+                m.id.clone()
+            };
+            if listed.contains(row_id.as_str()) {
+                return None;
+            }
+            let (source, page) = if let Some(id) = m.id.strip_prefix("nexus:") {
+                (
+                    "Nexus Mods",
+                    self.nexus_url().map(|url| format!("{url}{id}")),
+                )
+            } else if let Some(id) = m.id.strip_prefix("modworkshop:") {
+                (
+                    "ModWorkshop",
+                    Some(format!("https://modworkshop.net/mod/{id}")),
+                )
+            } else if let Some((kind, id)) = m
+                .id
+                .strip_prefix("gamebanana:")
+                .and_then(|id| id.split_once(':'))
+            {
+                (
+                    "GameBanana",
+                    Some(format!("https://gamebanana.com/{kind}/{id}")),
+                )
+            } else if m.id.starts_with("recipe:") {
+                ("Raesir catalog", None)
+            } else if m.local {
+                ("Local", None)
+            } else if m.hexium {
+                (
+                    "Hexium",
+                    m.id.split_once('-').map(|(owner, name)| {
+                        format!("https://{community}.hexium.gg/mods/{owner}/{name}")
+                    }),
+                )
+            } else {
+                (
+                    "Thunderstore",
+                    Some(format!(
+                        "https://thunderstore.io/c/{community}/p/{}/",
+                        m.id.replace('-', "/")
+                    )),
+                )
+            };
+            Some(Row {
+                search: String::new(),
+                remote: false,
+                local_tail: false,
+                icon: String::new(),
+                id: row_id,
+                title: m.name.replace('_', " "),
+                owner: m.owner.clone(),
+                description: if m.local {
+                    "Local mod"
+                } else {
+                    "Installed mod"
+                }
+                .into(),
+                version: m.version.clone(),
+                available_version: m.version.clone(),
+                page,
+                installed: true,
+                source: source.into(),
+            })
+        }));
         for row in &mut rows {
             row.search = format!("{} {} {} {}", row.id, row.title, row.description, row.owner)
                 .to_lowercase();
@@ -676,13 +698,12 @@ impl ModBrowser {
             && self.query.is_empty()
             && !self.discovery.packages.is_empty()
             && self.discovery.has_more();
-        self.rows = self
+        let matched = self
             .all_rows
             .iter()
             .enumerate()
             .filter(|(_, r)| {
-                !(defer_local_tail && r.local_tail)
-                    && self.source_filter.is_none_or(|source| r.source == source)
+                self.source_filter.is_none_or(|source| r.source == source)
                     && (self.filter == 0
                         || self.filter == 1 && r.installed
                         || self.filter == 2 && !r.installed && self.can_manage_mod(&r.id))
@@ -691,7 +712,12 @@ impl ModBrowser {
                         || r.search.contains(&self.query))
             })
             .map(|(i, _)| i)
-            .collect();
+            .collect::<Vec<_>>();
+        self.rows = if self.source_filter.is_none() {
+            dedupe_indices(&self.all_rows, matched, defer_local_tail)
+        } else {
+            matched
+        };
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -887,9 +913,9 @@ impl ModBrowser {
 
     fn compact_profile_header(&self, viewport: f32) -> bool {
         let threshold = if self.shows_installation_filter() {
-            84.
+            87.
         } else {
-            80.
+            83.
         };
         viewport / self.zoom < threshold
     }
@@ -1011,11 +1037,12 @@ impl ModBrowser {
     }
 
     fn source_filters(&self, cx: &mut Context<Self>) -> Div {
-        const SOURCES: [&str; 5] = [
+        const SOURCES: [&str; 6] = [
             "Nexus Mods",
             "GameBanana",
             "Steam Workshop",
             "Thunderstore",
+            "Hexium",
             "ModWorkshop",
         ];
         pill()
@@ -1418,5 +1445,265 @@ impl Render for ModBrowser {
             })
             .when(self.dialog.is_some(), |d| d.child(self.profile_dialog(cx)))
             .into_any_element()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedVersion {
+    numbers: Vec<u64>,
+    stable: bool,
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.numbers
+            .cmp(&other.numbers)
+            .then_with(|| self.stable.cmp(&other.stable))
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn dedupe_key(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core = trimmed.split('+').next().unwrap_or(trimmed);
+    let (numeric, pre) = match core.split_once('-') {
+        Some((n, p)) => (n, Some(p)),
+        None => (core, None),
+    };
+    let mut numbers = Vec::new();
+    let mut has_suffix = pre.is_some_and(|p| !p.is_empty());
+    for part in numeric.split('.') {
+        if part.is_empty() {
+            return None;
+        }
+        let digits_end = part
+            .bytes()
+            .position(|b| !b.is_ascii_digit())
+            .unwrap_or(part.len());
+        if digits_end == 0 {
+            return None;
+        }
+        if digits_end < part.len() {
+            has_suffix = true;
+        }
+        numbers.push(part[..digits_end].parse::<u64>().ok()?);
+    }
+    if numbers.is_empty() {
+        return None;
+    }
+    while numbers.len() > 1 && numbers.last() == Some(&0) {
+        numbers.pop();
+    }
+    Some(ParsedVersion {
+        numbers,
+        stable: !has_suffix,
+    })
+}
+
+fn provider_priority(source: &str) -> u8 {
+    match source {
+        "Thunderstore" => 6,
+        "Steam Workshop" => 5,
+        "Hexium" => 4,
+        "ModWorkshop" => 3,
+        "GameBanana" => 2,
+        "Nexus Mods" => 1,
+        _ => 0,
+    }
+}
+
+fn row_rank(row: &Row) -> (Option<ParsedVersion>, u8) {
+    (
+        parse_version(&row.available_version),
+        provider_priority(&row.source),
+    )
+}
+
+fn dedupe_indices(rows: &[Row], indices: Vec<usize>, defer_local_tail: bool) -> Vec<usize> {
+    struct Group {
+        best_idx: usize,
+        best_rank: (Option<ParsedVersion>, u8),
+        multiple_providers: bool,
+        has_non_tail: bool,
+        emitted: bool,
+    }
+
+    let keys: Vec<String> = indices
+        .iter()
+        .map(|&idx| dedupe_key(&rows[idx].title))
+        .collect();
+    let mut groups: HashMap<&str, Group> = HashMap::new();
+    for (&idx, key) in indices.iter().zip(&keys) {
+        if key.is_empty() {
+            continue;
+        }
+        let row = &rows[idx];
+        let rank = row_rank(row);
+        groups
+            .entry(key.as_str())
+            .and_modify(|group| {
+                if rows[group.best_idx].source != row.source {
+                    group.multiple_providers = true;
+                }
+                if !row.local_tail {
+                    group.has_non_tail = true;
+                }
+                if rank > group.best_rank {
+                    group.best_idx = idx;
+                    group.best_rank = rank.clone();
+                }
+            })
+            .or_insert(Group {
+                best_idx: idx,
+                best_rank: rank,
+                multiple_providers: false,
+                has_non_tail: !row.local_tail,
+                emitted: false,
+            });
+    }
+
+    let mut result = Vec::with_capacity(indices.len());
+    for (&idx, key) in indices.iter().zip(&keys) {
+        let row = &rows[idx];
+        let Some(group) = (!key.is_empty())
+            .then(|| groups.get_mut(key.as_str()))
+            .flatten()
+        else {
+            if !(defer_local_tail && row.local_tail) {
+                result.push(idx);
+            }
+            continue;
+        };
+        if !group.multiple_providers {
+            if !(defer_local_tail && row.local_tail) {
+                result.push(idx);
+            }
+            continue;
+        }
+        if defer_local_tail && !group.has_non_tail {
+            continue;
+        }
+        if !group.emitted {
+            group.emitted = true;
+            result.push(group.best_idx);
+        } else if idx != group.best_idx
+            && row.source == rows[group.best_idx].source
+            && !(defer_local_tail && row.local_tail)
+        {
+            result.push(idx);
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Row, dedupe_indices};
+
+    fn row(id: &str, title: &str, source: &str, version: &str) -> Row {
+        Row {
+            id: id.into(),
+            title: title.into(),
+            owner: "Author".into(),
+            description: String::new(),
+            version: version.into(),
+            available_version: version.into(),
+            page: None,
+            installed: false,
+            search: String::new(),
+            remote: false,
+            local_tail: false,
+            icon: String::new(),
+            source: source.into(),
+        }
+    }
+
+    #[test]
+    fn dedupe_picks_higher_available_version_across_providers() {
+        let rows = vec![
+            row("Owner-Mod", "Azu Crafty Boxes", "Thunderstore", "1.5.0"),
+            row("hexium:Owner-Mod", "AzuCraftyBoxes", "Hexium", "1.8.0"),
+            row("nexus:12", "Azu Crafty Boxes", "Nexus Mods", "2.0.0"),
+        ];
+        let out = dedupe_indices(&rows, vec![0, 1, 2], false);
+        assert_eq!(out, vec![2]);
+    }
+
+    #[test]
+    fn dedupe_breaks_equal_version_ties_in_provider_priority_order() {
+        let sources = [
+            "Nexus Mods",
+            "GameBanana",
+            "ModWorkshop",
+            "Hexium",
+            "Steam Workshop",
+            "Thunderstore",
+        ];
+        // Pairwise check every adjacent tier in the priority order.
+        for pair in sources.windows(2) {
+            let rows = vec![
+                row("low", "Shared Mod", pair[0], "1.2.0"),
+                row("high", "Shared_Mod", pair[1], "v1.2"),
+            ];
+            let out = dedupe_indices(&rows, vec![0, 1], false);
+            assert_eq!(out, vec![1], "{} should beat {}", pair[1], pair[0]);
+        }
+    }
+
+    #[test]
+    fn dedupe_handles_prereleases_and_missing_versions() {
+        let rows = vec![
+            row("hx", "Cool Mod", "Hexium", "1.0.0-beta.1"),
+            row("nx", "Cool Mod", "Nexus Mods", "1.0.0"),
+        ];
+        assert_eq!(dedupe_indices(&rows, vec![0, 1], false), vec![1]);
+
+        let unversioned = vec![
+            row("gb", "No Version", "GameBanana", ""),
+            row("ws", "No Version", "Steam Workshop", ""),
+            row("mw", "No Version", "ModWorkshop", "Latest file"),
+        ];
+        assert_eq!(dedupe_indices(&unversioned, vec![0, 1, 2], false), vec![1]);
+    }
+
+    #[test]
+    fn dedupe_never_collapses_same_provider_entries_and_uses_available_version() {
+        let mut ts = row("ts", "My Mod", "Thunderstore", "1.0.0");
+        ts.installed = true;
+        ts.available_version = "2.0.0".into();
+        let hx = row("hexium:ts", "My Mod", "Hexium", "1.5.0");
+        let same_a = row("nx1", "Reshade", "Nexus Mods", "1.0.0");
+        let same_b = row("nx2", "Reshade", "Nexus Mods", "2.0.0");
+        let rows = vec![ts, hx, same_a, same_b];
+        assert_eq!(dedupe_indices(&rows, vec![0, 1, 2, 3], false), vec![0, 2, 3]);
+    }
+
+    #[test]
+    fn dedupe_places_winner_at_first_slot_even_if_from_local_tail() {
+        let mut nx = row("nexus:1", "Valheim Plus", "Nexus Mods", "1.0.0");
+        nx.remote = true;
+        let mut ts = row("Grantapher-ValheimPlus", "Valheim Plus", "Thunderstore", "1.2.0");
+        ts.local_tail = true;
+        let mut tail_only = row("Only-Tail", "Tail Mod", "Thunderstore", "1.0.0");
+        tail_only.local_tail = true;
+        let rows = vec![nx, tail_only, ts];
+        assert_eq!(dedupe_indices(&rows, vec![0, 1, 2], true), vec![2]);
     }
 }

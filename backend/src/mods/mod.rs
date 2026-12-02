@@ -17,6 +17,7 @@ mod deadlock;
 mod dependencies;
 mod details;
 mod gamebanana;
+mod hexium;
 mod install;
 mod launch;
 mod modde;
@@ -132,6 +133,8 @@ pub struct InstalledMod {
     pub dependencies: Vec<String>,
     #[serde(default)]
     pub automatic: bool,
+    #[serde(default)]
+    pub hexium: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -539,23 +542,74 @@ impl Manager {
             (self.stardew_profile_packages()?, Vec::new(), None)
         } else if deadlock::matches(game) {
             (Arc::default(), Vec::new(), None)
-        } else if let Some(packages) = self.cached_thunderstore_packages(community, refresh) {
-            (packages, Vec::new(), None)
         } else {
-            match self.catalog(community, refresh) {
-                Ok((_, packages)) => (packages, Vec::new(), None),
-                Err(error) => {
-                    let stale = fs::read(self.thunderstore_cache_path(community))
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice::<Vec<Package>>(&bytes).ok())
-                        .map(Arc::new);
-                    (
-                        stale.unwrap_or_default(),
-                        vec![format!("Thunderstore could not load: {error}")],
-                        None,
-                    )
+            let (ts_packages, mut warnings) =
+                if let Some(packages) = self.cached_thunderstore_packages(community, refresh) {
+                    (packages, Vec::new())
+                } else {
+                    match self.catalog(community, refresh) {
+                        Ok((_, packages)) => (packages, Vec::new()),
+                        Err(error) => {
+                            let stale = fs::read(self.thunderstore_cache_path(community))
+                                .ok()
+                                .and_then(|bytes| serde_json::from_slice::<Vec<Package>>(&bytes).ok())
+                                .map(Arc::new);
+                            (
+                                stale.unwrap_or_default(),
+                                vec![format!("Thunderstore could not load: {error}")],
+                            )
+                        }
+                    }
+                };
+            let hexium_packages = if let Some(packages) =
+                self.cached_hexium_packages(community, refresh)
+            {
+                Some(packages)
+            } else if self.hexium_has_community(community, refresh).unwrap_or(false) {
+                match self.hexium_catalog(community, refresh) {
+                    Ok((_, packages)) => Some(packages),
+                    Err(error) => {
+                        let stale = fs::read(self.hexium_cache_path(community))
+                            .ok()
+                            .and_then(|bytes| serde_json::from_slice::<Vec<Package>>(&bytes).ok())
+                            .map(Arc::new);
+                        warnings.push(format!("Hexium could not load: {error}"));
+                        stale
+                    }
                 }
-            }
+            } else {
+                None
+            };
+            let packages = match hexium_packages {
+                Some(hx) if !hx.is_empty() && !ts_packages.is_empty() => {
+                    let mut combined = Vec::with_capacity(ts_packages.len() + hx.len());
+                    let mut ts = ts_packages.iter();
+                    let mut hx = hx.iter();
+                    loop {
+                        match (ts.next(), hx.next()) {
+                            (Some(a), Some(b)) => {
+                                combined.push(a.clone());
+                                combined.push(b.clone());
+                            }
+                            (Some(a), None) => {
+                                combined.push(a.clone());
+                                combined.extend(ts.cloned());
+                                break;
+                            }
+                            (None, Some(b)) => {
+                                combined.push(b.clone());
+                                combined.extend(hx.cloned());
+                                break;
+                            }
+                            (None, None) => break,
+                        }
+                    }
+                    Arc::new(combined)
+                }
+                Some(hx) if !hx.is_empty() => hx,
+                _ => ts_packages,
+            };
+            (packages, warnings, None)
         };
         warnings.extend(self.update_warnings(game));
         let profiles = self.profiles(community);

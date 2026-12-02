@@ -75,6 +75,7 @@ impl Manager {
             local: true,
             dependencies: Vec::new(),
             automatic: false,
+            hexium: false,
         };
         self.install_deadlock_archive(game, &selected, archive, package, || false)
     }

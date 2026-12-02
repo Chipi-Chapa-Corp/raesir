@@ -66,6 +66,7 @@ pub(super) fn installed(profile: &Path) -> Result<Vec<InstalledMod>, String> {
             local: false,
             dependencies: Vec::new(),
             automatic: false,
+            hexium: false,
         })
         .collect())
 }

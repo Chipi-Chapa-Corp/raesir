@@ -1110,6 +1110,28 @@ impl Backend {
             .modworkshop_page(game, query, page, order, refresh)
     }
 
+    pub fn hexium_game(
+        &self,
+        game: &LibraryGame,
+        refresh: bool,
+    ) -> Result<Option<String>, String> {
+        self.ready()?;
+        self.mod_manager.hexium_game(game, refresh)
+    }
+
+    pub fn hexium_page(
+        &self,
+        slug: &str,
+        query: &str,
+        page: u32,
+        order: raesir_backend::mods::CatalogOrder,
+        refresh: bool,
+    ) -> Result<raesir_backend::mods::CatalogPage, String> {
+        self.ready()?;
+        self.mod_manager
+            .hexium_page(slug, query, page, order, refresh)
+    }
+
     pub fn workshop_page(
         &self,
         game: &LibraryGame,

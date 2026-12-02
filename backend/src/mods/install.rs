@@ -69,15 +69,33 @@ impl Manager {
         if stardew::matches(game) {
             return Err("Download the archive from Nexus and use Install Mod".into());
         }
+        if package.starts_with("hexium:") && !hexium::is_managed_id(package) {
+            return Err("In-app installation is unavailable for this game".into());
+        }
         changes_allowed()?;
         let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let _profile_lease =
             self.profile_lease(community(game).ok_or("Unsupported mod community")?)?;
         let slug = community(game).ok_or("Thunderstore does not list this game")?;
-        let (index, _) = self.catalog(slug, false)?;
-        if index.find_index_by_full_name(package).is_none() {
-            return Err("This mod is not in the game's Thunderstore community".into());
-        }
+        let from_hexium = hexium::is_managed_id(package);
+        let canonical = hexium::canonical_id(package);
+        let (index, hexium_index) = if from_hexium {
+            let (hx, _) = self.hexium_catalog(slug, false)?;
+            if hx.find_index_by_full_name(canonical).is_none() {
+                return Err("This mod is not in the game's Hexium community".into());
+            }
+            let merged = match self.catalog(slug, false) {
+                Ok((ts, _)) => Arc::new(hexium::merge_indexes(&hx, &ts)),
+                Err(_) => hx.clone(),
+            };
+            (merged, Some(hx))
+        } else {
+            let (ts, _) = self.catalog(slug, false)?;
+            if ts.find_index_by_full_name(canonical).is_none() {
+                return Err("This mod is not in the game's Thunderstore community".into());
+            }
+            (ts, None)
+        };
         let profiles = self.profiles(slug);
         let selected = self.selected(slug, &profiles);
         let root = self.profile_root(slug, &self.selected_id(slug));
@@ -103,15 +121,19 @@ impl Manager {
                 &index,
                 &client,
                 slug,
-                package,
+                canonical,
                 modlist::now_millis(),
             ))
             .map_err(|e| format!("Could not install mod: {e}"))?;
         let installed = modlist::read(pending.path()).map_err(|e| e.to_string())?;
-        if !installed.iter().any(|m| m.name == package && m.enabled) {
+        if !installed.iter().any(|m| m.name == canonical && m.enabled) {
             return Err("The mod installer did not produce an enabled install record".into());
         }
-        reasons.record_install(&before, &installed, package);
+        if let Some(hx) = &hexium_index {
+            reasons.record_hexium_install(&before, &installed, canonical, hx);
+        } else {
+            reasons.record_install(&before, &installed, canonical);
+        }
         reasons.write(pending.path())?;
         commit(&root, pending)?;
         self.prune_revisions(slug);

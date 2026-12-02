@@ -5,6 +5,7 @@ use raesir_backend::mods::{CatalogPage, Package};
 pub(super) struct Pages {
     nexus: Option<u32>,
     gamebanana: Option<u32>,
+    hexium: Option<u32>,
     modworkshop: Option<u32>,
     workshop: Option<u32>,
 }
@@ -13,6 +14,7 @@ pub(super) struct Pages {
 pub(super) struct Discovery {
     pub(super) nexus: Option<Option<Snapshot>>,
     gamebanana: Option<Option<u64>>,
+    hexium: Option<Option<String>>,
     modworkshop: Option<Option<u64>>,
     pub(super) packages: Vec<Package>,
     pub(super) query: String,
@@ -46,6 +48,7 @@ impl ModBrowser {
         let pages = continuation.unwrap_or(Pages {
             nexus: Some(0),
             gamebanana: (!installed_only).then_some(1),
+            hexium: (!installed_only).then_some(1),
             modworkshop: (!installed_only).then_some(1),
             workshop: (!installed_only && self.game.store == "steam").then_some(1),
         });
@@ -60,6 +63,7 @@ impl ModBrowser {
         let nexus = self.discovery.nexus.clone();
         let nexus_revision = self.nexus_revision;
         let gamebanana = self.discovery.gamebanana;
+        let hexium = self.discovery.hexium.clone();
         let modworkshop = self.discovery.modworkshop;
         let query = self.query.clone();
         let request_query = query.clone();
@@ -70,6 +74,7 @@ impl ModBrowser {
             enum ProviderReply {
                 Nexus(SearchResult<Snapshot>),
                 GameBanana(SearchResult<u64>),
+                Hexium(SearchResult<String>),
                 ModWorkshop(SearchResult<u64>),
                 Workshop(Result<CatalogPage, String>),
             }
@@ -119,6 +124,22 @@ impl ModBrowser {
                             |id, page| backend.gamebanana_page(*id, &query, page, order, refresh),
                         );
                         let _ = tx.unbounded_send(ProviderReply::GameBanana(reply));
+                    })
+                    .detach();
+            }
+            if pages.hexium.is_some() {
+                let (tx, backend, game, query) =
+                    (tx.clone(), backend.clone(), game.clone(), query.clone());
+                executor
+                    .spawn(async move {
+                        let reply = fetch(
+                            hexium,
+                            pages.hexium,
+                            refresh,
+                            || backend.hexium_game(&game, refresh),
+                            |slug, page| backend.hexium_page(slug, &query, page, order, refresh),
+                        );
+                        let _ = tx.unbounded_send(ProviderReply::Hexium(reply));
                     })
                     .detach();
             }
@@ -184,6 +205,12 @@ impl ModBrowser {
                                 page.next,
                                 discovery.next.gamebanana,
                             );
+                            page
+                        }
+                        ProviderReply::Hexium(reply) => {
+                            let page = reply.apply(&mut discovery.hexium, "Hexium", warnings);
+                            discovery.next.hexium =
+                                next_page(pages.hexium, page.next, discovery.next.hexium);
                             page
                         }
                         ProviderReply::ModWorkshop(reply) => {
@@ -277,6 +304,7 @@ impl ModBrowser {
         Pages {
             nexus: next.nexus.filter(|_| source == "Nexus Mods"),
             gamebanana: next.gamebanana.filter(|_| source == "GameBanana"),
+            hexium: next.hexium.filter(|_| source == "Hexium"),
             modworkshop: next.modworkshop.filter(|_| source == "ModWorkshop"),
             workshop: next.workshop.filter(|_| source == "Steam Workshop"),
         }
