@@ -695,12 +695,17 @@ impl Launcher {
                 })
                 .when(show_modded, |d| {
                     d.child(
-                        action_button(("launch-modded", i), "mods", "Launch modded")
-                            .size(rems(header::BUTTON_WIDTH))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.action(modded_key.to_string(), "launch-modded", cx);
-                            })),
+                        game_action_button(
+                            ("launch-modded", i),
+                            None,
+                            None,
+                            "mods",
+                            Some("Launch modded".into()),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.action(modded_key.to_string(), "launch-modded", cx);
+                        })),
                     )
                 })
                 .when(has_primary, |d| {

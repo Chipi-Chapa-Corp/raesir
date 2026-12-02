@@ -1429,9 +1429,8 @@ impl DetailsPage {
             )
         });
         let game_folder = raesir_backend::mods::local_game_folder(&self.game);
-        let show_folder = game_folder.is_some();
         if let Some(path) = game_folder {
-            actions = actions.child(
+            title = title.child(
                 action_button(
                     "details-game-folder",
                     "document-open-symbolic",
@@ -1448,20 +1447,27 @@ impl DetailsPage {
                 }),
             );
         }
-        if play_button.is_none()
+        let show_modded = play_button.is_none()
             && working.is_none()
-            && self.game.mods.as_ref().is_some_and(|m| m.launchable)
-        {
+            && self.game.mods.as_ref().is_some_and(|m| m.launchable);
+        if show_modded {
             let owner = self.owner.clone();
             let key = self.game.key.clone();
-            title = title.child(
-                action_button("details-launch-modded", "mods", "Launch modded")
-                    .size(rems(3.3))
-                    .on_click(move |_, _, cx| {
-                        owner
-                            .update(cx, |this, cx| this.action(key.clone(), "launch-modded", cx))
-                            .ok();
-                    }),
+            actions = actions.child(
+                game_action_button(
+                    "details-launch-modded",
+                    None,
+                    None,
+                    "mods",
+                    Some("Launch modded".into()),
+                )
+                .h(rems(3.3))
+                .min_w(rems(3.3))
+                .on_click(move |_, _, cx| {
+                    owner
+                        .update(cx, |this, cx| this.action(key.clone(), "launch-modded", cx))
+                        .ok();
+                }),
             );
         }
         let action_error = self.download_progress.as_ref().and_then(|p| {
@@ -1517,7 +1523,7 @@ impl DetailsPage {
         }
         meta = meta
             .child(title)
-            .when(show_mods || show_primary || show_folder, |d| {
+            .when(show_mods || show_primary || show_modded, |d| {
                 d.child(actions)
             })
             .when_some(action_error, |d, error| {
