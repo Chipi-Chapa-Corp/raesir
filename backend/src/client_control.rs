@@ -396,6 +396,45 @@ impl Drop for Lease {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeState {
+    Running,
+    PreStart,
+    Started,
+}
+
+fn wait_for_control_ready(
+    mut probe: impl FnMut() -> Result<steam_control::Status, steam_control::Error>,
+    closing: impl Fn() -> bool,
+    startup_timeout: Duration,
+    license_grace: Duration,
+    interval: Duration,
+) -> Result<(), steam_control::Error> {
+    use steam_control::Error;
+    let deadline = Instant::now() + startup_timeout;
+    let mut license_deadline: Option<Instant> = None;
+    loop {
+        match probe() {
+            Ok(_) => return Ok(()),
+            Err(Error::SignedOut | Error::Network) if Instant::now() < deadline && !closing() => {
+                thread::sleep(interval);
+            }
+            Err(Error::NotOwned) if !closing() => {
+                // Steam can report BLoggedOn() slightly before ClientLicenseList
+                // finishes populating app subscriptions after a fresh start.
+                let limit = *license_deadline
+                    .get_or_insert_with(|| (Instant::now() + license_grace).min(deadline));
+                if Instant::now() < limit {
+                    thread::sleep(interval);
+                } else {
+                    return Err(Error::NotOwned);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Manager {
     lease: Mutex<Option<Lease>>,
@@ -450,6 +489,17 @@ impl Manager {
         keep_running: bool,
         mut probe: impl FnMut(&str, bool) -> Result<T, String>,
     ) -> Result<T, String> {
+        self.read_client_with_state(client, allow_start, keep_running, |root, state| {
+            probe(root, state == ProbeState::Started)
+        })
+    }
+    fn read_client_with_state<T>(
+        &self,
+        client: Client,
+        allow_start: bool,
+        keep_running: bool,
+        mut probe: impl FnMut(&str, ProbeState) -> Result<T, String>,
+    ) -> Result<T, String> {
         let mut lock = self
             .lease
             .lock()
@@ -474,12 +524,17 @@ impl Manager {
                 // Borrow the running session without creating a lease. Neither
                 // Stop nor app exit may send shutdown or signals to this client,
                 // even when the lookup fails or the external client exits.
-                return probe(&client.root, false);
+                return probe(&client.root, ProbeState::Running);
             }
             // A sandbox's PID namespace can hide an already-running Steam.
             // A successful IPC lookup is stronger evidence than an empty process
             // snapshot. Borrow that session without starting or owning a client.
-            match probe(&client.root, false) {
+            let initial_state = if allow_start {
+                ProbeState::PreStart
+            } else {
+                ProbeState::Running
+            };
+            match probe(&client.root, initial_state) {
                 Ok(value) => return Ok(value),
                 Err(error) if !allow_start => return Err(error),
                 Err(_) => {}
@@ -521,7 +576,12 @@ impl Manager {
         // Protect the client before sending a mutation: shutdown may race the
         // reply, and an accepted Steam operation must survive that race.
         lease.keep_running |= keep_running;
-        let result = probe(&lease.client.root, started);
+        let state = if started {
+            ProbeState::Started
+        } else {
+            ProbeState::Running
+        };
+        let result = probe(&lease.client.root, state);
         lease.capture(&snapshot());
         result
     }
@@ -584,30 +644,30 @@ impl Manager {
             .ok_or(Error::Unavailable)?;
         let changes_installation =
             matches!(operation, "install" | "uninstall" | "pause" | "resume");
-        self.read_client(
+        let needs_license = matches!(operation, "install" | "resume");
+        self.read_client_with_state(
             client,
             allow_start && changes_installation,
             changes_installation,
-            |root, started| {
-                if started {
-                    // Retry the read-only readiness check while Steam signs in.
-                    // Submit the actual mutation once.
-                    let deadline = Instant::now() + Duration::from_secs(8);
-                    loop {
-                        match self.control_helper(root, 0, "probe") {
-                            Ok(_) => break,
-                            Err(Error::SignedOut)
-                                if Instant::now() < deadline
-                                    && !self.closing.load(Ordering::SeqCst) =>
-                            {
-                                thread::sleep(Duration::from_millis(250));
-                            }
-                            Err(error) => return Ok(Err(error)),
-                        }
+            |root, state| {
+                if state == ProbeState::Started {
+                    // Retry the read-only readiness check while Steam signs in
+                    // and loads licenses. Submit the actual mutation once.
+                    let probe_appid = if needs_license { appid } else { 0 };
+                    if let Err(error) = wait_for_control_ready(
+                        || self.control_helper(root, probe_appid, "probe"),
+                        || self.closing.load(Ordering::SeqCst),
+                        Duration::from_secs(45),
+                        Duration::from_secs(5),
+                        Duration::from_millis(250),
+                    ) {
+                        return Ok(Err(error));
                     }
                 }
                 match self.control_helper(root, appid, operation) {
-                    Err(Error::Unavailable | Error::SignedOut) if allow_start && !started => {
+                    Err(Error::Unavailable | Error::SignedOut)
+                        if state == ProbeState::PreStart =>
+                    {
                         Err("Steam's control interface is not ready".into())
                     }
                     result => Ok(result),
@@ -669,6 +729,75 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn control_startup_waits_for_logon_and_license_sync() {
+        use steam_control::{Error, Status};
+
+        let ok = || {
+            Ok(Status {
+                state: 0,
+                library: 0,
+                download_total: None,
+                downloaded: None,
+            })
+        };
+        let mut sequence = [
+            Err(Error::SignedOut),
+            Err(Error::Network),
+            Err(Error::Network),
+            Err(Error::NotOwned),
+            ok(),
+        ]
+        .into_iter();
+        let mut calls = 0;
+        assert_eq!(
+            wait_for_control_ready(
+                || {
+                    calls += 1;
+                    sequence.next().expect("unexpected extra probe")
+                },
+                || false,
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                Duration::from_millis(1),
+            ),
+            Ok(())
+        );
+        assert_eq!(calls, 5);
+
+        // Unowned apps fail once the short post-logon license grace elapses,
+        // without waiting for the full startup timeout.
+        let started = Instant::now();
+        assert_eq!(
+            wait_for_control_ready(
+                || Err(Error::NotOwned),
+                || false,
+                Duration::from_secs(5),
+                Duration::from_millis(15),
+                Duration::from_millis(1),
+            ),
+            Err(Error::NotOwned)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Incompatible IPC fails immediately without retrying.
+        let mut unavailable_calls = 0;
+        assert_eq!(
+            wait_for_control_ready(
+                || {
+                    unavailable_calls += 1;
+                    Err(Error::Unavailable)
+                },
+                || false,
+                Duration::from_secs(5),
+                Duration::from_secs(1),
+                Duration::from_millis(1),
+            ),
+            Err(Error::Unavailable)
+        );
+        assert_eq!(unavailable_calls, 1);
+    }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]

@@ -556,6 +556,7 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
         if steam_id == 0 {
             return Err(Error::SignedOut);
         }
+        let logged_on = method::<unsafe extern "C" fn(Object) -> bool>(user, 1)(user);
         let manager = method::<Get>(engine, 43)(
             engine,
             session.user,
@@ -609,6 +610,17 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
             return Err(Error::Unavailable);
         }
         if operation == "probe" {
+            // Startup probes for install/resume pass the target appid so we wait
+            // for Steam to finish logging on and populating subscriptions rather
+            // than racing cached local SteamID state during startup.
+            if appid != 0 {
+                if !logged_on {
+                    return Err(Error::Network);
+                }
+                if !method::<unsafe extern "C" fn(Object, u32) -> bool>(apps, 6)(apps, appid) {
+                    return Err(Error::NotOwned);
+                }
+            }
             return Ok(Status {
                 state: 0,
                 library: 0,
@@ -644,14 +656,15 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
         if state & 8192 != 0 {
             return Err(Error::Running);
         }
-        if matches!(operation, "install" | "resume")
-            && !method::<unsafe extern "C" fn(Object, u32) -> bool>(apps, 6)(apps, appid)
-        {
-            return Err(Error::NotOwned);
-        }
-        if operation == "install" && !method::<unsafe extern "C" fn(Object) -> bool>(user, 1)(user)
-        {
-            return Err(Error::Network);
+        // Check logon before subscription: while Steam is offline or still signing
+        // in with a cached SteamID, BIsSubscribedApp can return false for owned games.
+        if matches!(operation, "install" | "resume") {
+            if !logged_on {
+                return Err(Error::Network);
+            }
+            if !method::<unsafe extern "C" fn(Object, u32) -> bool>(apps, 6)(apps, appid) {
+                return Err(Error::NotOwned);
+            }
         }
         if matches!(operation, "pause" | "resume") {
             // These are the placements used by Steam's own Downloads.PauseAppUpdate
@@ -890,11 +903,37 @@ mod tests {
             let library = libloading::Library::new(path).unwrap();
             let set_state: libloading::Symbol<unsafe extern "C" fn(u32)> =
                 library.get(b"fixture_state\0").unwrap();
+            let set_logged_on: libloading::Symbol<unsafe extern "C" fn(bool)> =
+                library.get(b"fixture_logged_on\0").unwrap();
             let incompatible: libloading::Symbol<unsafe extern "C" fn()> =
                 library.get(b"fixture_incompatible\0").unwrap();
             let mutations: libloading::Symbol<unsafe extern "C" fn() -> u32> =
                 library.get(b"fixture_mutations\0").unwrap();
             assert!(request(dir.path(), 0, "probe").is_ok());
+            assert!(request(dir.path(), 42, "probe").is_ok());
+            assert_eq!(
+                request(dir.path(), 43, "probe").unwrap_err(),
+                Error::NotOwned
+            );
+            set_logged_on(false);
+            assert!(request(dir.path(), 0, "probe").is_ok());
+            assert_eq!(
+                request(dir.path(), 42, "probe").unwrap_err(),
+                Error::Network
+            );
+            assert_eq!(
+                request(dir.path(), 43, "probe").unwrap_err(),
+                Error::Network
+            );
+            assert_eq!(
+                request(dir.path(), 43, "install").unwrap_err(),
+                Error::Network
+            );
+            assert_eq!(
+                request(dir.path(), 43, "resume").unwrap_err(),
+                Error::Network
+            );
+            set_logged_on(true);
             assert_eq!(request(dir.path(), 42, "status").unwrap().state, 4);
             assert_eq!(mutations(), 0);
             assert_eq!(request(dir.path(), 42, "uninstall").unwrap().state, 1);

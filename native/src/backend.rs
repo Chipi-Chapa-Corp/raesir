@@ -674,9 +674,18 @@ impl Backend {
             }
             // Adopt downloads already in progress, including after restarting
             // Raesir. A missing payload by itself is not a download operation.
+            if jobs.get(&game.key).is_some_and(|job| {
+                job.progress.phase == Phase::Failed
+                    && job.progress.operation == Operation::Uninstall
+                    && !local
+            }) {
+                jobs.remove(&game.key);
+            }
             if !jobs.contains_key(&game.key)
                 || jobs.get(&game.key).is_some_and(|job| {
                     job.progress.phase == Phase::Available
+                        || (job.progress.phase == Phase::Failed
+                            && job.progress.operation == Operation::Install)
                         || (!job.progress.controllable
                             && job.progress.operation == Operation::Update)
                 })

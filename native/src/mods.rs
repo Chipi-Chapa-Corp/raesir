@@ -886,7 +886,12 @@ impl ModBrowser {
     }
 
     fn compact_profile_header(&self, viewport: f32) -> bool {
-        viewport / self.zoom < 80.
+        let threshold = if self.shows_installation_filter() {
+            84.
+        } else {
+            80.
+        };
+        viewport / self.zoom < threshold
     }
 
     fn profile_controls(&self, viewport: f32, cx: &mut Context<Self>) -> Div {
@@ -943,54 +948,64 @@ impl ModBrowser {
             )
     }
 
-    fn filters(&self, cx: &mut Context<Self>) -> Div {
-        let installation = self.manages_profiles() || self.can_install_nexus();
+    fn shows_installation_filter(&self) -> bool {
+        self.manages_profiles() || self.can_install_nexus()
+    }
+
+    fn order_filters(&self, cx: &mut Context<Self>) -> Div {
         let online = raesir_backend::mods::can_discover_mods(&self.game);
         pill().children(
             [
-                ("all", "All mods", 0, CatalogOrder::All, true),
-                ("trending", "Trending", 0, CatalogOrder::Trending, online),
-                (
-                    "install",
-                    "Most downloaded",
-                    0,
-                    CatalogOrder::Downloads,
-                    true,
-                ),
-                ("installed", "Installed", 1, CatalogOrder::All, installation),
-                (
-                    "not-installed",
-                    "Not installed",
-                    2,
-                    CatalogOrder::All,
-                    installation,
-                ),
+                ("all", "Default order", CatalogOrder::All, true),
+                ("trending", "Trending", CatalogOrder::Trending, online),
+                ("install", "Most downloaded", CatalogOrder::Downloads, true),
             ]
             .into_iter()
             .enumerate()
-            .filter(|(_, (_, _, _, _, show))| *show)
-            .map(|(i, (name, label, filter, order, _))| {
-                filter_button(
-                    ("mod-order", i),
-                    name,
-                    self.filter == filter && self.order == order,
-                    label,
+            .filter(|(_, (_, _, _, show))| *show)
+            .map(|(i, (name, label, order, _))| {
+                filter_button(("mod-order", i), name, self.order == order, label).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if this.order == order {
+                            return;
+                        }
+                        this.order = order;
+                        this.rebuild_rows(cx);
+                        if this.filter != 1 {
+                            this.load_discovery(None, false, false, cx);
+                        }
+                    }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.filter == filter && this.order == order {
-                        return;
-                    }
-                    let reload = this.order != order || this.filter == 1;
-                    this.filter = filter;
-                    this.order = order;
-                    if filter == 1 {
-                        this.catalog_task = None;
-                    }
-                    if reload && filter != 1 {
-                        this.load_discovery(None, false, false, cx);
-                    }
-                    this.filter_rows(cx);
-                }))
+            }),
+        )
+    }
+
+    fn installation_filters(&self, cx: &mut Context<Self>) -> Div {
+        pill().children(
+            [
+                ("all", "All mods"),
+                ("installed", "Installed"),
+                ("not-installed", "Not installed"),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, label))| {
+                let filter = i as u8;
+                filter_button(("mod-filter", i), name, self.filter == filter, label).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if this.filter == filter {
+                            return;
+                        }
+                        let was_installed = this.filter == 1;
+                        this.filter = filter;
+                        if filter == 1 {
+                            this.catalog_task = None;
+                        } else if was_installed {
+                            this.load_discovery(None, false, false, cx);
+                        }
+                        this.filter_rows(cx);
+                    }),
+                )
             }),
         )
     }
@@ -1131,7 +1146,11 @@ impl ModBrowser {
                         )
                     })
                     .when(!self.compact_profile_header(viewport), |d| {
-                        d.child(self.filters(cx)).child(self.source_filters(cx))
+                        d.child(self.order_filters(cx))
+                            .when(self.shows_installation_filter(), |d| {
+                                d.child(self.installation_filters(cx))
+                            })
+                            .child(self.source_filters(cx))
                     })
                     .child(
                         pill()
@@ -1320,7 +1339,11 @@ impl Render for ModBrowser {
                             d.child(self.profile_controls(viewport, cx))
                         })
                         .when(compact, |d| {
-                            d.child(self.filters(cx)).child(self.source_filters(cx))
+                            d.child(self.order_filters(cx))
+                                .when(self.shows_installation_filter(), |d| {
+                                    d.child(self.installation_filters(cx))
+                                })
+                                .child(self.source_filters(cx))
                         })
                         .when(import, |d| d.child(self.nexus_import_button(cx)))
                         .when(import_deadlock, |d| {

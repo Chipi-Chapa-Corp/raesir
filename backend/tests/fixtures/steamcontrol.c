@@ -82,6 +82,7 @@ static void *get_manager(void *self, int user, int pipe, const char *version) {
     return &manager;
 }
 void fixture_state(uint32_t value) { state = value; }
+void fixture_logged_on(bool value) { online = value; }
 void fixture_incompatible(void) {
 #ifdef _WIN32
     manager_info.name[0] = '!';
