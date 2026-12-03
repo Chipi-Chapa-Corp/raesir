@@ -19,6 +19,7 @@ use std::{
 
 mod discovery;
 mod nexus_ui;
+mod options_ui;
 mod profile_ui;
 mod thumbnails;
 
@@ -1060,7 +1061,7 @@ impl ModBrowser {
                     this.installing = None;
                     match result {
                         Ok(profile) => this.apply_modde_profile(profile, cx),
-                        Err(e) => this.error = Some(e),
+                        Err(e) => this.install_failed(e, cx),
                     }
                     cx.notify();
                 })

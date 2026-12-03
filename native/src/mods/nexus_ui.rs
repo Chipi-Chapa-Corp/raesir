@@ -77,7 +77,7 @@ impl ModBrowser {
                         this.error =
                             Some("Nexus requires a browser download for this file.".into());
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => this.install_failed(error, cx),
                 }
                 cx.notify();
             })
@@ -314,7 +314,7 @@ impl ModBrowser {
                             this.apply_modde_profile(profile, cx);
                             this.dialog = None;
                         }
-                        Err(error) => this.error = Some(error),
+                        Err(error) => this.install_failed(error, cx),
                     }
                     cx.notify();
                 })
@@ -341,7 +341,7 @@ impl ModBrowser {
                         this.apply_nexus_snapshot(snapshot, cx);
                         this.dialog = None;
                     }
-                    Err(error) => this.error = Some(error),
+                    Err(error) => this.install_failed(error, cx),
                 }
                 cx.notify();
             })

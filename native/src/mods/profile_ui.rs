@@ -24,6 +24,13 @@ pub(super) enum Dialog {
         name: String,
         dependencies: Vec<String>,
     },
+    /// FOMOD or BAIN choices for an archive waiting to install.
+    Options {
+        session: String,
+        wizard: raesir_backend::mods::fomod::Wizard,
+        step: usize,
+        focus: Option<(usize, usize)>,
+    },
 }
 
 impl ModBrowser {
@@ -177,6 +184,10 @@ impl ModBrowser {
                 return;
             }
             Dialog::Files { .. } => return,
+            Dialog::Options { .. } => {
+                self.submit_options(cx);
+                return;
+            }
             Dialog::Uninstall { id, .. } => {
                 self.dialog = None;
                 self.change_mod(id, true, cx);
@@ -229,9 +240,12 @@ impl ModBrowser {
         if let Dialog::Files { id, files } = mode {
             return self.provider_files_dialog(id, files, cx);
         }
+        if matches!(mode, Dialog::Options { .. }) {
+            return self.options_dialog(cx);
+        }
         let (heading, note, action, editing, destructive) = match mode {
             Dialog::Nexus { .. } => unreachable!(),
-            Dialog::Files { .. } => unreachable!(),
+            Dialog::Files { .. } | Dialog::Options { .. } => unreachable!(),
             Dialog::Create => (
                 "New profile".to_owned(),
                 String::new(),

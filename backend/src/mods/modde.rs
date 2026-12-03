@@ -1,5 +1,5 @@
 use super::*;
-use super::activation;
+use super::{activation, fomod};
 use crate::model::Os;
 use modde_core::installer::{self, InstallMethod};
 use modde_games::GameRegistration;
@@ -24,6 +24,15 @@ pub(super) fn registration(game: &LibraryGame) -> Option<&'static GameRegistrati
     });
     let entry = matches.next()?;
     matches.next().is_none().then_some(entry)
+}
+
+/// How to handle a FOMOD or BAIN archive's install options.
+pub(super) enum Options<'a> {
+    /// Ask the user when the installer offers choices.
+    Ask,
+    Chosen(&'a fomod::Choices),
+    /// Reuse the choices from the previous install, for updates.
+    Keep(Option<&'a fomod::Choices>),
 }
 
 pub(super) struct Target {
@@ -209,11 +218,46 @@ impl Target {
         source: &Path,
         cancelled: impl Fn() -> bool,
     ) -> Result<(), String> {
+        self.install_package_with(
+            manager,
+            package,
+            source_file_id,
+            source_revision,
+            source,
+            Options::Ask,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn install_package_with(
+        &self,
+        manager: &Manager,
+        package: InstalledMod,
+        source_file_id: Option<u64>,
+        source_revision: Option<String>,
+        source: &Path,
+        options: Options,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let extracted = temp.path().join("archive");
         archive::extract(source, &extracted)?;
         let staged = temp.path().join(Self::stage_dir_name(&package.id));
-        let package_files = self.stage(&package.id, source, &extracted, &staged)?;
+        let (package_files, chosen) =
+            match self.stage(&package.id, source, &extracted, &staged, options) {
+                Err(error) if error == fomod::ASK => {
+                    let session = manager.park_for_options(
+                        self,
+                        package,
+                        source_file_id,
+                        source_revision,
+                        source,
+                    )?;
+                    return Err(fomod::pending_error(&session));
+                }
+                result => result?,
+            };
         let _lease = manager.game_lease(&self.install)?;
         if cancelled() || launch::game_running(&self.install) {
             return Err("Close the game before installing its mods".into());
@@ -244,6 +288,7 @@ impl Target {
             files: package_files.iter().map(|(file, _)| file.clone()).collect(),
             source_file_id,
             source_revision,
+            options: chosen,
         };
         crate::storage::write_json(&path, &receipt)?;
         let mut published = 0;
@@ -277,11 +322,19 @@ impl Target {
         source: &Path,
         cancelled: impl Fn() -> bool,
     ) -> Result<(), String> {
+        let saved = Receipt::read(&self.receipt_path(manager, &package.id)?)?
+            .and_then(|receipt| receipt.options);
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let extracted = temp.path().join("archive");
         archive::extract(source, &extracted)?;
         let staged = temp.path().join(Self::stage_dir_name(&package.id));
-        let package_files = self.stage(&package.id, source, &extracted, &staged)?;
+        let (package_files, chosen) = self.stage(
+            &package.id,
+            source,
+            &extracted,
+            &staged,
+            Options::Keep(saved.as_ref()),
+        )?;
         let _lease = manager.game_lease(&self.install)?;
         if cancelled() || launch::game_running(&self.install) {
             return Err("Close the game before updating its mods".into());
@@ -312,6 +365,7 @@ impl Target {
             files: package_files.iter().map(|(file, _)| file.clone()).collect(),
             source_file_id,
             source_revision,
+            options: chosen,
         };
         crate::storage::write_json(&path, &receipt)?;
         let mut published = 0;
@@ -343,7 +397,8 @@ impl Target {
         source: &Path,
         extracted: &Path,
         staged: &Path,
-    ) -> Result<Vec<(InstalledFile, PathBuf)>, String> {
+        options: Options,
+    ) -> Result<(Vec<(InstalledFile, PathBuf)>, Option<fomod::Choices>), String> {
         let plugin = self.rule.plugin;
         let source_hash = installer::xxh64_file_hex(source).map_err(|e| e.to_string())?;
         let mut plan = installer::analyze(extracted, &modde_games::game_probe(plugin), source_hash)
@@ -351,6 +406,29 @@ impl Target {
         // Unwrap ScriptMerge to its underlying base install method when ready.
         if let InstallMethod::ScriptMerge { base, .. } = plan.method {
             plan.method = *base;
+        }
+        let content = plan
+            .strip_prefix
+            .as_ref()
+            .map_or_else(|| extracted.to_owned(), |p| extracted.join(p));
+        if let Some(mut wizard) =
+            fomod::Wizard::open(&content, &plan.method, &self.root.join(&self.mod_root))?
+        {
+            match options {
+                Options::Chosen(choices) => wizard.apply(choices),
+                Options::Keep(Some(saved)) => {
+                    wizard.apply(saved);
+                    if !wizard.keeps(saved) {
+                        return Err(fomod::CHANGED.into());
+                    }
+                }
+                Options::Keep(None) if wizard.needs_input() => return Err(fomod::CHANGED.into()),
+                Options::Ask if wizard.needs_input() => return Err(fomod::ASK.into()),
+                Options::Keep(None) | Options::Ask => {}
+            }
+            let sources = wizard.stage(staged)?;
+            let files = self.collect(staged, &self.mod_root, sources, false)?;
+            return Ok((files, Some(wizard.choices())));
         }
         if !plan.method.is_ready() {
             return Err(match plan.method {
@@ -416,16 +494,33 @@ impl Target {
         let dll_overlay = matches!(&plan.method, InstallMethod::DllOverlay { .. });
         let is_redmod = matches!(&plan.method, InstallMethod::REDmod { .. });
         installer::execute(&mut plan, extracted, staged).map_err(|e| e.to_string())?;
+        // `modde-core` stages REDmod under `staged/mods/<dir>/<rel>` with
+        // `origin_rel_path` holding `mods/<dir>/<rel>` and `rel_path` holding `<rel>`.
+        let sources = plan
+            .staged_files
+            .into_iter()
+            .map(|file| {
+                PathBuf::from(if is_redmod {
+                    file.origin_rel_path
+                } else {
+                    file.rel_path
+                })
+            })
+            .collect();
+        Ok((self.collect(staged, &base, sources, dll_overlay)?, None))
+    }
+
+    /// Staged files with their destinations relative to [`Target::root`].
+    fn collect(
+        &self,
+        staged: &Path,
+        base: &Path,
+        sources: Vec<PathBuf>,
+        dll_overlay: bool,
+    ) -> Result<Vec<(InstalledFile, PathBuf)>, String> {
         let mut destinations = HashSet::new();
         let mut files = Vec::new();
-        for file in plan.staged_files {
-            // `modde-core` stages REDmod under `staged/mods/<dir>/<rel>` with
-            // `origin_rel_path` holding `mods/<dir>/<rel>` and `rel_path` holding `<rel>`.
-            let source = if is_redmod {
-                PathBuf::from(file.origin_rel_path)
-            } else {
-                PathBuf::from(file.rel_path)
-            };
+        for source in sources {
             let file_path = archive::destination(staged, &source)?;
             let payload = if dll_overlay {
                 source
@@ -759,6 +854,9 @@ pub(super) struct Receipt {
     pub(super) source_file_id: Option<u64>,
     #[serde(default)]
     pub(super) source_revision: Option<String>,
+    /// FOMOD or BAIN choices, reused when the mod updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    options: Option<fomod::Choices>,
 }
 
 impl Receipt {
@@ -942,6 +1040,58 @@ mod tests {
         let user = apps.join(format!("compatdata/{appid}/pfx/drive_c/users/steamuser"));
         fs::create_dir_all(&user).unwrap();
         (root, user)
+    }
+
+    #[test]
+    fn fomod_archives_ask_for_options_and_updates_reuse_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        let (root, user) = steam_layout(workspace, "489830", "Skyrim Special Edition");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        let list_dir = user.join("AppData/Local/Skyrim Special Edition");
+        fs::create_dir_all(&list_dir).unwrap();
+        let skyrim = game("steam", "489830", &root);
+        let source = workspace.join("source/Fixture Textures");
+        fomod::tests::fixture(&source);
+        let archive = workspace.join("fixture.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        let mut pending = vec![source.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    pending.push(entry.path());
+                    continue;
+                }
+                let name = entry.path().strip_prefix(source.parent().unwrap()).unwrap().to_string_lossy().into_owned();
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(&fs::read(entry.path()).unwrap()).unwrap();
+            }
+        }
+        zip.finish().unwrap();
+
+        let error = manager.import_local_modde(&skyrim, &archive).unwrap_err();
+        let session = fomod::pending(&error).expect("install options").to_owned();
+        assert!(manager.modde_profile(&skyrim).unwrap().unwrap().installed.is_empty());
+        let mut wizard = manager.install_options(&skyrim, &session).unwrap();
+        assert_eq!(wizard.title, "Fixture Textures");
+        wizard.toggle(0, 0, 0);
+        let profile = manager
+            .install_with_options(&skyrim, &session, &wizard.choices())
+            .unwrap();
+        assert_eq!(fs::read_to_string(root.join("Data/textures/rock.dds")).unwrap(), "1k");
+        assert_eq!(fs::read_to_string(root.join("Data/Plugin.esp")).unwrap(), "core");
+        assert!(!root.join("Data/Loader.esp").exists());
+        assert_eq!(fs::read_to_string(list_dir.join("Plugins.txt")).unwrap(), "*Plugin.esp\n");
+        assert!(manager.install_with_options(&skyrim, &session, &wizard.choices()).is_err());
+
+        // An update installs with the same choices instead of asking again.
+        let target = Target::resolve(&skyrim).unwrap();
+        target
+            .replace_package(&manager, profile.installed[0].clone(), None, None, &archive, || false)
+            .unwrap();
+        assert_eq!(fs::read_to_string(root.join("Data/textures/rock.dds")).unwrap(), "1k");
     }
 
     #[test]

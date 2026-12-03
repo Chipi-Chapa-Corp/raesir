@@ -1344,6 +1344,33 @@ impl Backend {
         self.mod_manager.uninstall_modde(game, package)
     }
 
+    /// Choices offered by a FOMOD or BAIN archive waiting to install.
+    pub fn install_options(
+        &self,
+        game: &LibraryGame,
+        session: &str,
+    ) -> Result<raesir_backend::mods::fomod::Wizard, String> {
+        self.ready()?;
+        self.mod_manager.install_options(game, session)
+    }
+
+    pub fn install_with_options(
+        &self,
+        game: &LibraryGame,
+        session: &str,
+        choices: &raesir_backend::mods::fomod::Choices,
+    ) -> Result<raesir_backend::mods::Profile, String> {
+        self.ready()?;
+        if self.fixture.is_some() && std::env::var_os("RAESIR_MODS_TEST_INSTALL").is_none() {
+            return Err("Mod installation is disabled in this fixture profile".into());
+        }
+        self.mod_manager.install_with_options(game, session, choices)
+    }
+
+    pub fn discard_install_options(&self, session: &str) {
+        self.mod_manager.discard_install_options(session);
+    }
+
     pub fn import_local_modde(
         &self,
         game: &LibraryGame,

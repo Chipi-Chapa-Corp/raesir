@@ -17,6 +17,7 @@ mod archive;
 mod deadlock;
 mod dependencies;
 mod details;
+pub mod fomod;
 mod gamebanana;
 mod hexium;
 mod install;

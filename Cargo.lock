@@ -5762,6 +5762,7 @@ dependencies = [
  "base64 0.22.1",
  "bbscope",
  "chrono",
+ "fomod-oxide",
  "keyring",
  "libc",
  "libloading",
