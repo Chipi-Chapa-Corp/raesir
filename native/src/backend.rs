@@ -179,6 +179,8 @@ impl Backend {
         }
         for game in &mut report.catalog {
             game.mods = self.mod_manager.summary(game);
+            game.modded_launch =
+                game.mods.is_none() && raesir_backend::mods::modded_launch_available(game);
         }
         let mut current = self.report.write().unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = current.as_ref() {
@@ -448,6 +450,8 @@ impl Backend {
                 return Ok("Sent to modded game".into());
             }
             self.mod_manager.restore_for_game(game)?;
+            // Keep plugin lists in step even when the game starts without a loader.
+            self.mod_manager.activate_modde(game);
             if game.store == "steam" {
                 let args = self.mod_manager.vanilla_args(game)?;
                 if !args.is_empty() {
@@ -1306,6 +1310,67 @@ impl Backend {
     ) -> Result<Vec<raesir_backend::mods::ModFile>, String> {
         self.ready()?;
         self.mod_manager.mod_files(game, id)
+    }
+
+    pub fn modde_profile(
+        &self,
+        game: &LibraryGame,
+    ) -> Result<Option<raesir_backend::mods::Profile>, String> {
+        self.ready()?;
+        self.mod_manager.modde_profile(game)
+    }
+
+    pub fn install_modde_mod(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+    ) -> Result<raesir_backend::mods::Profile, String> {
+        self.ready()?;
+        if self.fixture.is_some() && std::env::var_os("RAESIR_MODS_TEST_INSTALL").is_none() {
+            return Err("Mod installation is disabled in this fixture profile".into());
+        }
+        self.mod_manager.install_modde(game, package)
+    }
+
+    pub fn uninstall_modde_mod(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+    ) -> Result<raesir_backend::mods::Profile, String> {
+        self.ready()?;
+        if self.fixture.is_some() && std::env::var_os("RAESIR_MODS_TEST_INSTALL").is_none() {
+            return Err("Mod changes are disabled in this fixture profile".into());
+        }
+        self.mod_manager.uninstall_modde(game, package)
+    }
+
+    pub fn import_local_modde(
+        &self,
+        game: &LibraryGame,
+        archive: &Path,
+    ) -> Result<raesir_backend::mods::Profile, String> {
+        self.ready()?;
+        if self.fixture.is_some() && std::env::var_os("RAESIR_MODS_TEST_INSTALL").is_none() {
+            return Err("Mod changes are disabled in this fixture profile".into());
+        }
+        self.mod_manager.import_local_modde(game, archive)
+    }
+
+    pub fn workshop_installed(&self, game: &LibraryGame) -> Vec<u64> {
+        self.mod_manager.workshop_installed(game)
+    }
+
+    pub fn workshop_change(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+        subscribe: bool,
+    ) -> Result<Vec<u64>, String> {
+        self.ready()?;
+        if self.fixture.is_some() && std::env::var_os("RAESIR_MODS_TEST_INSTALL").is_none() {
+            return Err("Mod changes are disabled in this fixture profile".into());
+        }
+        self.mod_manager.workshop_change(game, package, subscribe)
     }
 
     pub fn edit_mod_profile(

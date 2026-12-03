@@ -32,11 +32,30 @@ struct Row {
     available_version: String,
     page: Option<String>,
     installed: bool,
+    dependency: bool,
     search: String,
     remote: bool,
     local_tail: bool,
     icon: String,
     source: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModKindFilter {
+    All,
+    #[default]
+    Mods,
+    Dependencies,
+}
+
+impl ModKindFilter {
+    fn matches(self, dependency: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Mods => !dependency,
+            Self::Dependencies => dependency,
+        }
+    }
 }
 
 impl Row {
@@ -95,12 +114,15 @@ pub struct ModBrowser {
     hover_task: Option<Task<()>>,
     catalog_task: Option<Task<()>>,
     snapshot: Option<Snapshot>,
+    modde_profile: Option<Profile>,
+    workshop_installed: HashSet<u64>,
     search: Entity<EditableTextState>,
     _search_changed: Subscription,
     _search_focus_subscriptions: [Subscription; 2],
     search_size: SearchSize,
     query: String,
     filter: u8,
+    kind_filter: ModKindFilter,
     all_rows: Vec<Row>,
     rows: Vec<usize>,
     scroll: UniformListScrollHandle,
@@ -169,12 +191,15 @@ impl Launcher {
                 hover_task: None,
                 catalog_task: None,
                 snapshot: None,
+                modde_profile: None,
+                workshop_installed: HashSet::new(),
                 search,
                 _search_changed: subscription,
                 _search_focus_subscriptions: focus_subscriptions,
                 search_size: SearchSize::Full,
                 query: String::new(),
                 filter: 0,
+                kind_filter: ModKindFilter::default(),
                 all_rows: Vec::new(),
                 rows: Vec::new(),
                 scroll: UniformListScrollHandle::new(),
@@ -255,8 +280,40 @@ impl ModBrowser {
             .map(|r| r.version.clone())
     }
 
+    pub(crate) fn resolve_related_mod(&self, id: &str) -> Option<(String, bool)> {
+        let canonical = id
+            .strip_prefix("hexium:")
+            .filter(|rest| !rest.contains(':'));
+        let mut exact = None;
+        let mut fallback = None;
+        let mut installed = false;
+        for row in &self.all_rows {
+            if row.id == id {
+                exact = Some(row.id.clone());
+                installed |= row.installed;
+            } else if canonical.is_some_and(|c| row.id == c) {
+                fallback = Some(row.id.clone());
+                installed |= row.installed;
+            }
+        }
+        if let Some(wid) = id
+            .strip_prefix("workshop:")
+            .and_then(|rest| rest.parse::<u64>().ok())
+        {
+            installed |= self.workshop_installed.contains(&wid);
+        }
+        exact
+            .or(fallback)
+            .map(|open_id| (open_id, installed))
+            .or_else(|| installed.then(|| (id.to_owned(), true)))
+    }
+
     pub(crate) fn mod_action(&self, id: &str, installed: bool, cx: &App) -> Option<ModAction> {
         if installed {
+            if id.starts_with("workshop:") && !raesir_backend::mods::can_manage_workshop(&self.game)
+            {
+                return None;
+            }
             Some(ModAction::Uninstall)
         } else if !self.can_manage_mod(id) {
             None
@@ -269,13 +326,48 @@ impl ModBrowser {
         }
     }
 
+    fn can_install_modde(&self) -> bool {
+        self.modde_profile.is_some() || raesir_backend::mods::can_install_modde(&self.game)
+    }
+
+    fn uses_modde(&self, id: &str) -> bool {
+        if !self.can_install_modde() {
+            return false;
+        }
+        if id.starts_with("local:") {
+            return true;
+        }
+        if id.starts_with("nexus:") {
+            return !raesir_backend::mods::has_managed_nexus(&self.game);
+        }
+        if id.starts_with("gamebanana:") {
+            return !raesir_backend::mods::can_install_gamebanana(&self.game);
+        }
+        if id.starts_with("modworkshop:") {
+            return !raesir_backend::mods::has_managed_nexus(&self.game);
+        }
+        if let Some(rest) = id.strip_prefix("hexium:") {
+            return rest.contains(':');
+        }
+        false
+    }
+
     fn can_manage_mod(&self, id: &str) -> bool {
         match id.split_once(':') {
-            Some(("gamebanana", _)) => raesir_backend::mods::can_install_gamebanana(&self.game),
-            Some(("hexium", rest)) => !rest.contains(':') && self.manages_profiles(),
-            Some(("workshop", _)) => false,
-            Some(("modworkshop", _)) => raesir_backend::mods::has_managed_nexus(&self.game),
+            Some(("gamebanana", _)) => {
+                raesir_backend::mods::can_install_gamebanana(&self.game)
+                    || self.can_install_modde()
+            }
+            Some(("hexium", rest)) => {
+                (!rest.contains(':') && self.manages_profiles())
+                    || (rest.contains(':') && self.can_install_modde())
+            }
+            Some(("workshop", _)) => raesir_backend::mods::can_manage_workshop(&self.game),
+            Some(("modworkshop", _)) => {
+                raesir_backend::mods::has_managed_nexus(&self.game) || self.can_install_modde()
+            }
             Some(("nexus", _)) => self.can_install_nexus(),
+            Some(("local", _)) => self.can_install_modde(),
             _ => true,
         }
     }
@@ -296,23 +388,26 @@ impl ModBrowser {
             return;
         }
         if installed {
-            let plan = self
-                .installed_profile(&id)
-                .ok_or_else(|| "Select a mod profile first".to_owned())
-                .and_then(|p| p.removal_plan(&id));
-            let removed = match plan {
-                Ok(removed) => removed,
-                Err(error) => {
-                    self.error = Some(error);
-                    cx.notify();
-                    return;
+            let dependencies = if id.starts_with("workshop:") {
+                Vec::new()
+            } else {
+                let plan = self
+                    .installed_profile(&id)
+                    .ok_or_else(|| "Select a mod profile first".to_owned())
+                    .and_then(|p| p.removal_plan(&id));
+                match plan {
+                    Ok(removed) => removed
+                        .into_iter()
+                        .skip(1)
+                        .map(|m| m.name.replace('_', " "))
+                        .collect(),
+                    Err(error) => {
+                        self.error = Some(error);
+                        cx.notify();
+                        return;
+                    }
                 }
             };
-            let dependencies = removed
-                .into_iter()
-                .skip(1)
-                .map(|m| m.name.replace('_', " "))
-                .collect();
             let name = self
                 .all_rows
                 .iter()
@@ -350,10 +445,64 @@ impl ModBrowser {
         }
     }
 
-    fn open_mod(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_mod(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.all_rows.iter().find(|row| row.id == id).cloned() else {
             return;
         };
+        self.open_mod_row(row, window, cx);
+    }
+
+    pub(crate) fn open_related_mod(
+        &mut self,
+        id: &str,
+        name: &str,
+        url: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((open_id, _)) = self.resolve_related_mod(id)
+            && let Some(row) = self.all_rows.iter().find(|r| r.id == open_id).cloned()
+        {
+            self.open_mod_row(row, window, cx);
+            return;
+        }
+        let source = if id.starts_with("nexus:") {
+            "Nexus Mods"
+        } else if id.starts_with("workshop:") {
+            "Steam Workshop"
+        } else if id.starts_with("modworkshop:") {
+            "ModWorkshop"
+        } else if id.starts_with("gamebanana:") {
+            "GameBanana"
+        } else if id.starts_with("hexium:") {
+            "Hexium"
+        } else {
+            "Thunderstore"
+        };
+        let row = Row {
+            id: id.to_owned(),
+            title: if name.is_empty() {
+                id.replace('_', " ")
+            } else {
+                name.to_owned()
+            },
+            owner: String::new(),
+            description: String::new(),
+            version: String::new(),
+            available_version: String::new(),
+            page: url,
+            installed: false,
+            dependency: false,
+            search: String::new(),
+            remote: true,
+            local_tail: false,
+            icon: String::new(),
+            source: source.into(),
+        };
+        self.open_mod_row(row, window, cx);
+    }
+
+    fn open_mod_row(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         self.hovered_art = None;
         self.hover_task = None;
         let domain = row
@@ -403,7 +552,7 @@ impl ModBrowser {
             )
         });
         let details_available = match row.id.split_once(':') {
-            Some(("deadlock-local", _)) => false,
+            Some(("deadlock-local" | "local", _)) => false,
             Some(("nexus", _)) => domain.is_some(),
             _ => true,
         };
@@ -429,6 +578,28 @@ impl ModBrowser {
 
     fn load(&mut self, refresh: bool, cx: &mut Context<Self>) {
         self.load_discovery(None, refresh, false, cx);
+        if self.game.store == "steam" || raesir_backend::mods::can_install_modde(&self.game) {
+            let backend = self.backend.clone();
+            let game = self.game.clone();
+            cx.spawn(async move |this, cx| {
+                let (modde, workshop) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        (
+                            backend.modde_profile(&game).ok().flatten(),
+                            backend.workshop_installed(&game),
+                        )
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.modde_profile = modde;
+                    this.workshop_installed = workshop.into_iter().collect();
+                    this.rebuild_rows(cx);
+                })
+                .ok();
+            })
+            .detach();
+        }
         if !self.manages_profiles() {
             return;
         }
@@ -475,6 +646,13 @@ impl ModBrowser {
     }
 
     fn installed_profile(&self, id: &str) -> Option<&Profile> {
+        if self.uses_modde(id) {
+            return self.modde_profile.as_ref().or_else(|| {
+                self.discovery
+                    .nexus()
+                    .and_then(|s| s.profiles.iter().find(|p| p.id == s.selected))
+            });
+        }
         let snapshot =
             if id.starts_with("nexus:") && !raesir_backend::mods::has_managed_nexus(&self.game) {
                 self.discovery.nexus()
@@ -489,10 +667,25 @@ impl ModBrowser {
         self.rebuild_rows(cx);
     }
 
+    pub(super) fn apply_modde_profile(&mut self, profile: Profile, cx: &mut Context<Self>) {
+        if let Some(Some(snapshot)) = self.discovery.nexus.as_mut()
+            && snapshot.selected == "modde"
+        {
+            snapshot.profiles = vec![profile.clone()];
+        }
+        self.modde_profile = Some(profile);
+        self.rebuild_rows(cx);
+    }
+
     fn apply_nexus_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         if raesir_backend::mods::has_managed_nexus(&self.game) {
             self.apply_snapshot(snapshot, cx);
         } else {
+            if snapshot.selected == "modde"
+                && let Some(profile) = snapshot.profiles.iter().find(|p| p.id == "modde").cloned()
+            {
+                self.modde_profile = Some(profile);
+            }
             self.nexus_revision += 1;
             self.discovery.nexus = Some(Some(snapshot));
             self.rebuild_rows(cx);
@@ -539,25 +732,29 @@ impl ModBrowser {
 
     fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
         let direct_nexus = !raesir_backend::mods::has_managed_nexus(&self.game);
-        let installed = [
-            self.installed_profile(""),
+        let modde_installed = self.modde_profile.as_ref().or_else(|| {
             direct_nexus
-                .then(|| self.installed_profile("nexus:"))
-                .flatten(),
-        ]
-        .into_iter()
-        .flatten()
-        .flat_map(|profile| &profile.installed)
-        .collect::<Vec<_>>();
-        let versions = installed
+                .then(|| {
+                    self.discovery
+                        .nexus()
+                        .and_then(|s| s.profiles.iter().find(|p| p.id == s.selected))
+                })
+                .flatten()
+        });
+        let installed = [self.installed_profile(""), modde_installed]
+            .into_iter()
+            .flatten()
+            .flat_map(|profile| &profile.installed)
+            .collect::<Vec<_>>();
+        let installed_map = installed
             .iter()
             .map(|m| {
-                let id = if m.hexium {
+                let id = if m.hexium && !m.id.starts_with("hexium:") {
                     format!("hexium:{}", m.id)
                 } else {
                     m.id.clone()
                 };
-                (id, m.version.as_str())
+                (id, (m.version.as_str(), m.automatic))
             })
             .collect::<HashMap<_, _>>();
         let mut local = self
@@ -591,29 +788,36 @@ impl ModBrowser {
                 (*remote || !remote_ids.contains(package.id.as_str()))
                     && listed.insert(package.id.as_str())
             })
-            .map(|(p, remote, local_tail)| Row {
-                search: String::new(),
-                remote,
-                local_tail,
-                icon: p.icon.clone(),
-                id: p.id.clone(),
-                title: p.name.replace('_', " "),
-                owner: p.owner.clone(),
-                description: p.description.clone(),
-                version: versions
-                    .get(p.id.as_str())
-                    .copied()
-                    .unwrap_or(&p.version)
-                    .to_owned(),
-                available_version: p.version.clone(),
-                page: Some(p.page.clone()).filter(|page| !page.is_empty()),
-                installed: versions.contains_key(p.id.as_str()),
-                source: p.source.clone(),
+            .map(|(p, remote, local_tail)| {
+                let installed_entry = installed_map.get(p.id.as_str()).copied();
+                let workshop_sub = p
+                    .id
+                    .strip_prefix("workshop:")
+                    .and_then(|id| id.parse::<u64>().ok())
+                    .is_some_and(|wid| self.workshop_installed.contains(&wid));
+                Row {
+                    search: String::new(),
+                    remote,
+                    local_tail,
+                    icon: p.icon.clone(),
+                    id: p.id.clone(),
+                    title: p.name.replace('_', " "),
+                    owner: p.owner.clone(),
+                    description: p.description.clone(),
+                    version: installed_entry
+                        .map_or(p.version.as_str(), |(version, _)| version)
+                        .to_owned(),
+                    available_version: p.version.clone(),
+                    page: Some(p.page.clone()).filter(|page| !page.is_empty()),
+                    installed: installed_entry.is_some() || workshop_sub,
+                    dependency: installed_entry.is_some_and(|(_, automatic)| automatic),
+                    source: p.source.clone(),
+                }
             })
             .collect::<Vec<_>>();
         let community = self.snapshot.as_ref().map_or("", |s| s.community.as_str());
         rows.extend(installed.into_iter().filter_map(|m| {
-            let row_id = if m.hexium {
+            let row_id = if m.hexium && !m.id.starts_with("hexium:") {
                 format!("hexium:{}", m.id)
             } else {
                 m.id.clone()
@@ -644,6 +848,16 @@ impl ModBrowser {
                 ("Raesir catalog", None)
             } else if m.local {
                 ("Local", None)
+            } else if let Some(rest) = m.id.strip_prefix("hexium:") {
+                let (slug, pkg) = rest
+                    .split_once(':')
+                    .map_or((community, rest), |(s, p)| (s, p));
+                (
+                    "Hexium",
+                    pkg.split_once('-').map(|(owner, name)| {
+                        format!("https://{slug}.hexium.gg/mods/{owner}/{name}")
+                    }),
+                )
             } else if m.hexium {
                 (
                     "Hexium",
@@ -678,9 +892,38 @@ impl ModBrowser {
                 available_version: m.version.clone(),
                 page,
                 installed: true,
+                dependency: m.automatic,
                 source: source.into(),
             })
         }));
+        let mut extra_workshop: Vec<u64> = self
+            .workshop_installed
+            .iter()
+            .copied()
+            .filter(|wid| !listed.contains(format!("workshop:{wid}").as_str()))
+            .collect();
+        extra_workshop.sort_unstable();
+        for wid in extra_workshop {
+            let id = format!("workshop:{wid}");
+            rows.push(Row {
+                search: String::new(),
+                remote: false,
+                local_tail: false,
+                icon: String::new(),
+                id,
+                title: format!("Workshop item {wid}"),
+                owner: String::new(),
+                description: "Subscribed Steam Workshop item".into(),
+                version: String::new(),
+                available_version: String::new(),
+                page: Some(format!(
+                    "https://steamcommunity.com/sharedfiles/filedetails/?id={wid}"
+                )),
+                installed: true,
+                dependency: false,
+                source: "Steam Workshop".into(),
+            });
+        }
         for row in &mut rows {
             row.search = format!("{} {} {} {}", row.id, row.title, row.description, row.owner)
                 .to_lowercase();
@@ -695,6 +938,7 @@ impl ModBrowser {
         // between already-visible local rows.
         let defer_local_tail = self.source_filter.is_none()
             && self.filter == 0
+            && self.kind_filter != ModKindFilter::Dependencies
             && self.query.is_empty()
             && !self.discovery.packages.is_empty()
             && self.discovery.has_more();
@@ -713,11 +957,12 @@ impl ModBrowser {
             })
             .map(|(i, _)| i)
             .collect::<Vec<_>>();
-        self.rows = if self.source_filter.is_none() {
+        let deduped = if self.source_filter.is_none() {
             dedupe_indices(&self.all_rows, matched, defer_local_tail)
         } else {
             matched
         };
+        self.rows = filter_by_kind(&self.all_rows, deduped, self.kind_filter);
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -776,6 +1021,55 @@ impl ModBrowser {
         let backend = self.backend.clone();
         let game = self.game.clone();
         let owner = self.owner.clone();
+        if id.starts_with("workshop:") {
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { backend.workshop_change(&game, &id, !uninstall) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.installing = None;
+                    match result {
+                        Ok(ids) => {
+                            this.workshop_installed = ids.into_iter().collect();
+                            this.rebuild_rows(cx);
+                        }
+                        Err(e) => this.error = Some(e),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        if self.uses_modde(package) {
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        if uninstall {
+                            backend.uninstall_modde_mod(&game, &id)
+                        } else {
+                            backend.install_modde_mod(&game, &id)
+                        }
+                    })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.installing = None;
+                    match result {
+                        Ok(profile) => this.apply_modde_profile(profile, cx),
+                        Err(e) => this.error = Some(e),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         let nexus = id.starts_with("nexus:");
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -896,15 +1190,38 @@ impl ModBrowser {
                     })),
             )
         });
+        let badges = row.dependency.then(|| {
+            div()
+                .absolute()
+                .top(rems(0.5))
+                .left(rems(0.5))
+                .flex()
+                .items_center()
+                .gap(rems(0.3))
+                .child(
+                    div()
+                        .id(format!("mod-dependency-{id}"))
+                        .size(rems(1.9))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x101010b3))
+                        .child(icon("cogged-wheel-system-symbolic").size(rems(1.25)))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| crate::header::Tooltip("Installed as a dependency".into()))
+                                .into()
+                        }),
+                )
+        });
         ArtworkCard {
             width,
             ratio: self.card_ratio(),
             title: row.title.clone(),
             cover,
             dimmed: !installed && self.mod_action(&row.id, installed, cx).is_some(),
-            installed,
         }
-        .render(format!("mod-poster-{id}"), None, actions, self.zoom)
+        .render(format!("mod-poster-{id}"), badges, actions, self.zoom)
         .id(format!("mod-card-{id}"))
         .on_hover(cx.listener(move |this, entered, _, cx| this.hover_art(&artwork, *entered, cx)))
         .on_click(cx.listener(move |this, _, window, cx| this.open_mod(&id, window, cx)))
@@ -912,7 +1229,9 @@ impl ModBrowser {
     }
 
     fn compact_profile_header(&self, viewport: f32) -> bool {
-        let threshold = if self.shows_installation_filter() {
+        let threshold = if self.manages_profiles() {
+            97.
+        } else if self.shows_installation_filter() {
             87.
         } else {
             83.
@@ -975,7 +1294,11 @@ impl ModBrowser {
     }
 
     fn shows_installation_filter(&self) -> bool {
-        self.manages_profiles() || self.can_install_nexus()
+        self.manages_profiles()
+            || self.can_install_nexus()
+            || self.can_install_modde()
+            || !self.workshop_installed.is_empty()
+            || raesir_backend::mods::can_manage_workshop(&self.game)
     }
 
     fn order_filters(&self, cx: &mut Context<Self>) -> Div {
@@ -1029,6 +1352,33 @@ impl ModBrowser {
                         } else if was_installed {
                             this.load_discovery(None, false, false, cx);
                         }
+                        this.filter_rows(cx);
+                    }),
+                )
+            }),
+        )
+    }
+
+    fn kind_filters(&self, cx: &mut Context<Self>) -> Div {
+        pill().children(
+            [
+                ("all", "All", ModKindFilter::All),
+                ("mods", "Mods", ModKindFilter::Mods),
+                (
+                    "cogged-wheel-system-symbolic",
+                    "Dependencies",
+                    ModKindFilter::Dependencies,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, label, kind))| {
+                filter_button(("mod-kind", i), name, self.kind_filter == kind, label).on_click(
+                    cx.listener(move |this, _, _, cx| {
+                        if this.kind_filter == kind {
+                            return;
+                        }
+                        this.kind_filter = kind;
                         this.filter_rows(cx);
                     }),
                 )
@@ -1177,6 +1527,7 @@ impl ModBrowser {
                             .when(self.shows_installation_filter(), |d| {
                                 d.child(self.installation_filters(cx))
                             })
+                            .when(self.manages_profiles(), |d| d.child(self.kind_filters(cx)))
                             .child(self.source_filters(cx))
                     })
                     .child(
@@ -1319,7 +1670,9 @@ impl Render for ModBrowser {
         let profile_bounds = self.profile_bounds.get();
         let compact = self.compact_profile_header(viewport);
         let import_deadlock = raesir_backend::mods::can_install_gamebanana(&self.game);
-        let import = self.can_install_nexus() && self.nexus_url().is_some() && !add_card;
+        let import = ((self.can_install_nexus() && self.nexus_url().is_some())
+            || self.can_install_modde())
+            && !add_card;
         let warnings = self
             .snapshot
             .iter()
@@ -1370,6 +1723,7 @@ impl Render for ModBrowser {
                                 .when(self.shows_installation_filter(), |d| {
                                     d.child(self.installation_filters(cx))
                                 })
+                                .when(self.manages_profiles(), |d| d.child(self.kind_filters(cx)))
                                 .child(self.source_filters(cx))
                         })
                         .when(import, |d| d.child(self.nexus_import_button(cx)))
@@ -1613,9 +1967,16 @@ fn dedupe_indices(rows: &[Row], indices: Vec<usize>, defer_local_tail: bool) -> 
     result
 }
 
+fn filter_by_kind(rows: &[Row], indices: Vec<usize>, kind: ModKindFilter) -> Vec<usize> {
+    indices
+        .into_iter()
+        .filter(|&i| kind.matches(rows[i].dependency))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Row, dedupe_indices};
+    use super::{ModKindFilter, Row, dedupe_indices, filter_by_kind};
 
     fn row(id: &str, title: &str, source: &str, version: &str) -> Row {
         Row {
@@ -1627,6 +1988,7 @@ mod tests {
             available_version: version.into(),
             page: None,
             installed: false,
+            dependency: false,
             search: String::new(),
             remote: false,
             local_tail: false,
@@ -1705,5 +2067,29 @@ mod tests {
         tail_only.local_tail = true;
         let rows = vec![nx, tail_only, ts];
         assert_eq!(dedupe_indices(&rows, vec![0, 1, 2], true), vec![2]);
+    }
+
+    #[test]
+    fn kind_filter_defaults_to_mods_and_separates_dependencies() {
+        assert_eq!(ModKindFilter::default(), ModKindFilter::Mods);
+        let mut user_mod = row("Owner-Main", "Main Mod", "Thunderstore", "1.0.0");
+        user_mod.installed = true;
+        let mut dep_ts = row("Owner-Lib", "Shared Lib", "Thunderstore", "2.0.0");
+        dep_ts.installed = true;
+        dep_ts.dependency = true;
+        let dep_hx = row("hexium:Owner-Lib", "Shared Lib", "Hexium", "2.0.0");
+        let rows = vec![user_mod, dep_ts, dep_hx];
+
+        let deduped = dedupe_indices(&rows, vec![0, 1, 2], false);
+        assert_eq!(deduped, vec![0, 1]);
+        assert_eq!(filter_by_kind(&rows, deduped.clone(), ModKindFilter::Mods), vec![0]);
+        assert_eq!(
+            filter_by_kind(&rows, deduped.clone(), ModKindFilter::Dependencies),
+            vec![1]
+        );
+        assert_eq!(
+            filter_by_kind(&rows, deduped, ModKindFilter::All),
+            vec![0, 1]
+        );
     }
 }

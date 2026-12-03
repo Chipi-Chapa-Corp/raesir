@@ -8,6 +8,9 @@ Additional filter icons:
 - `adwaita/cloud-deploy-symbolic.svg`: [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit/-/blob/main/icons/cloud-deploy.svg),
   by Jakub Steiner, CC0-1.0, used for the Not installed filter. Stroke color
   adjusted to match the existing symbolic icons.
+- `adwaita/cogged-wheel-system-symbolic.svg`: [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit/-/blob/main/icons/cogged-wheel-system.svg),
+  by Jakub Steiner, CC0-1.0, used for the Dependencies filter and dependency card badge. Stroke color
+  adjusted to match the existing symbolic icons.
 - `adwaita/emote-sick.svg`: [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit/-/blob/main/icons/emote-sick.svg),
   by Jakub Steiner, CC0-1.0, used for untested Xbox titles without a Steam match.
 - `../../build/icon.svg`: original Raesir `æ` application artwork,

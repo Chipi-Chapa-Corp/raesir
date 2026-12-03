@@ -128,6 +128,7 @@ impl Manager {
             .iter()
             .filter_map(|version| version.downloads.map(u64::from))
             .reduce(|total, count| total.saturating_add(count));
+        let compatibility = thunderstore_compatibility(slug, host, package);
         Ok(Details {
             key: format!("{}:{key_id}", game.key),
             title: name.replace('_', " "),
@@ -141,6 +142,7 @@ impl Manager {
             mod_metadata: Some(ModMetadata {
                 version: number,
                 last_updated: display_date(&package.date_updated.date().to_string()),
+                compatibility,
                 likes: package.rating_score.map(u64::from),
                 downloads,
                 changelog,
@@ -149,5 +151,98 @@ impl Manager {
             updated: crate::util::unix_now(),
             ..Default::default()
         })
+    }
+}
+
+fn thunderstore_compatibility(
+    slug: &str,
+    host: &str,
+    package: &thunderstore_engine::models::Package,
+) -> Vec<crate::details::ModCompatibilityGroup> {
+    use crate::details::{ModCompatibilityGroup, ModCompatibilityItem, ModCompatibilityKind};
+    let Some(version) = package.latest_version() else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for dep in &version.dependencies {
+        let Some((owner, rest)) = dep.split_once('-') else {
+            continue;
+        };
+        let Some((name, dep_ver)) = rest.split_once('-') else {
+            continue;
+        };
+        let full_name = format!("{owner}-{name}");
+        if package.full_name.as_deref() == Some(full_name.as_str()) {
+            continue;
+        }
+        let url = if host.contains("hexium.gg") {
+            Some(hexium::page_url(slug, &full_name))
+        } else {
+            Some(format!(
+                "{host}/c/{slug}/p/{}/{}/",
+                crate::catalog::encode(owner),
+                crate::catalog::encode(name)
+            ))
+        };
+        items.push(ModCompatibilityItem {
+            name: name.replace('_', " "),
+            author: owner.into(),
+            version: dep_ver.into(),
+            notes: String::new(),
+            url,
+            mod_id: Some(full_name),
+        });
+    }
+    if items.is_empty() {
+        Vec::new()
+    } else {
+        vec![ModCompatibilityGroup {
+            kind: ModCompatibilityKind::Required,
+            title: "Required".into(),
+            note: "Installed automatically when installing this mod.".into(),
+            items,
+        }]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thunderstore_compatibility_maps_dependencies_and_skips_self() {
+        let pkg: thunderstore_engine::models::Package = serde_json::from_value(serde_json::json!({
+            "name": "CoolMod",
+            "full_name": "Author-CoolMod",
+            "owner": "Author",
+            "categories": [],
+            "date_created": "2026-01-01T00:00:00Z",
+            "date_updated": "2026-01-02T00:00:00Z",
+            "versions": [{
+                "name": "CoolMod",
+                "version_number": "1.0.0",
+                "dependencies": [
+                    "Author-CoolMod-1.0.0",
+                    "denikson-BepInExPack_Valheim-5.4.2202",
+                    "Jotunn-Jotunn-2.20.0"
+                ],
+                "date_created": "2026-01-01T00:00:00Z"
+            }]
+        }))
+        .unwrap();
+        let groups = thunderstore_compatibility("valheim", "https://thunderstore.io", &pkg);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(
+            groups[0].items[0].mod_id.as_deref(),
+            Some("denikson-BepInExPack_Valheim")
+        );
+        assert_eq!(groups[0].items[1].name, "Jotunn");
+        assert_eq!(groups[0].items[1].author, "Jotunn");
+        assert_eq!(groups[0].items[1].version, "2.20.0");
+        assert_eq!(
+            groups[0].items[1].url.as_deref(),
+            Some("https://thunderstore.io/c/valheim/p/Jotunn/Jotunn/")
+        );
     }
 }

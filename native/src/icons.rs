@@ -70,6 +70,10 @@ pub fn assets() -> AssetRegistry {
         asset!("game-pass", "game-pass.svg"),
         asset!("installed", "adwaita/document-save-symbolic.svg"),
         asset!("not-installed", "adwaita/cloud-deploy-symbolic.svg"),
+        asset!(
+            "cogged-wheel-system-symbolic",
+            "adwaita/cogged-wheel-system-symbolic.svg"
+        ),
         asset!("gamepad", "adwaita/input-gaming-symbolic.svg"),
         asset!("install", "adwaita/folder-download-symbolic.svg"),
         asset!(

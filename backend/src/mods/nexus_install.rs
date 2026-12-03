@@ -81,8 +81,8 @@ impl Manager {
             .flatten();
         let domain = if let Some(recipe) = recipe {
             &recipe.nexus_domain
-        } else if let Some(target) = &target {
-            target.domain()
+        } else if let Some(domain) = target.as_ref().and_then(|t| t.nexus_domain()) {
+            domain
         } else {
             return Err("Raesir has no installer for this game's Nexus mods yet".into());
         };
@@ -96,8 +96,8 @@ impl Manager {
             ))
             .timeout(Duration::from_secs(20))
         };
-        let file = match file {
-            Some(file) if file > 0 => file,
+        let (file, file_version) = match file {
+            Some(file) if file > 0 => (file, None),
             Some(_) => return Err("Invalid Nexus file identifier".into()),
             None => {
                 #[derive(Deserialize)]
@@ -112,7 +112,7 @@ impl Manager {
                 if files.is_empty() {
                     return Err("Nexus Mods lists no installable files for this mod".into());
                 }
-                let Some(file) = default_file(&files) else {
+                let Some(file_id) = default_file(&files) else {
                     return Ok(NexusInstall::ChooseFile(
                         files
                             .into_iter()
@@ -126,7 +126,12 @@ impl Manager {
                             .collect(),
                     ));
                 };
-                file
+                let ver = files
+                    .into_iter()
+                    .find(|f| f.file_id == file_id)
+                    .and_then(|f| f.version)
+                    .filter(|v| !v.is_empty());
+                (file_id, ver)
             }
         };
         let mut response = request(&format!("files/{file}/download_link.json"))
@@ -215,8 +220,16 @@ impl Manager {
             return Err("Nexus Mods returned an empty archive".into());
         }
         if let Some(target) = target {
-            self.import_modde_nexus(game, &target, id, archive.path(), name, cancelled)
-                .map(NexusInstall::Installed)
+            self.import_modde_nexus(
+                game,
+                &target,
+                id,
+                archive.path(),
+                name,
+                file_version.as_deref(),
+                cancelled,
+            )
+            .map(NexusInstall::Installed)
         } else {
             let page = nexus::mod_url(domain, id);
             self.import_nexus(game, &page, archive.path(), "")

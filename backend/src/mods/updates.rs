@@ -281,6 +281,72 @@ impl Manager {
                 );
             }
         }
+        for game in games {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let Some(target) = modde::Target::resolve(game) else {
+                continue;
+            };
+            let Ok(receipts) = target.receipts(self) else {
+                continue;
+            };
+            if receipts.is_empty() {
+                continue;
+            }
+            let community = format!("modde:{}", game.key);
+            let key = format!("{community}/modde");
+            valid_profiles.insert(key.clone());
+            let marker = PathBuf::from(&community);
+            if !startup
+                && state
+                    .profiles
+                    .get(&key)
+                    .is_some_and(|s| s.revision == marker && s.next_check > timestamp)
+            {
+                continue;
+            }
+            result.checked_profiles += 1;
+            state
+                .report
+                .issues
+                .retain(|i| i.profile != "modde" || i.game != game.key);
+            let (delay, issues) = match self.update_modde_game(game, &target, cancel) {
+                Ok(packages) => {
+                    result
+                        .updated
+                        .extend(packages.into_iter().map(|package| UpdatedMod {
+                            game: game.key.clone(),
+                            profile: "modde".into(),
+                            package,
+                        }));
+                    (INTERVAL, Vec::new())
+                }
+                Err(error) => {
+                    let deferred = error.starts_with("Deferred:");
+                    (
+                        if deferred { 60 } else { RETRY },
+                        vec![UpdateIssue {
+                            game: game.key.clone(),
+                            community: community.clone(),
+                            profile: "modde".into(),
+                            package: None,
+                            kind: if deferred { "deferred" } else { "failed" }.into(),
+                            message: error.trim_start_matches("Deferred: ").into(),
+                        }],
+                    )
+                }
+            };
+            result.issues.extend(issues.clone());
+            state.report.issues.extend(issues);
+            state.profiles.insert(
+                key,
+                Checked {
+                    revision: marker,
+                    next_check: timestamp + delay,
+                },
+            );
+        }
         if !cancel.load(Ordering::Relaxed) {
             state.profiles.retain(|key, _| valid_profiles.contains(key));
             state.report.issues.retain(|issue| {

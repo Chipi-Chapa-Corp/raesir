@@ -230,8 +230,20 @@ impl Manager {
     }
 
     pub fn mod_files(&self, game: &LibraryGame, id: &str) -> Result<Vec<ModFile>, String> {
-        if deadlock::matches(game) && id.starts_with("gamebanana:") {
-            return self.deadlock_files(id);
+        if id.starts_with("gamebanana:") {
+            if deadlock::matches(game) {
+                return self.deadlock_files(id);
+            }
+            if modde::can_install(game) {
+                return self.gamebanana_files_for_game(game, id);
+            }
+            return Err("In-app GameBanana installation is unavailable for this game".into());
+        }
+        if id.starts_with("modworkshop:") && recipes::for_game(game).is_none() {
+            if modde::can_install(game) {
+                return self.modworkshop_files_for_game(game, id);
+            }
+            return Err("In-app ModWorkshop installation is unavailable for this game".into());
         }
         let definition = recipes::for_game(game).ok_or("This game does not use ModWorkshop")?;
         let id = id

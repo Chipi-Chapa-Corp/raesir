@@ -301,6 +301,29 @@ impl ModBrowser {
         let owner = self.owner.clone();
         self.loading = true;
         self.error = None;
+        if url.is_empty() && !raesir_backend::mods::has_managed_nexus(&self.game) && self.can_install_modde() {
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { backend.import_local_modde(&game, &archive) })
+                    .await;
+                this.update(cx, |this, cx| {
+                    this.loading = false;
+                    match result {
+                        Ok(profile) => {
+                            this.apply_modde_profile(profile, cx);
+                            this.dialog = None;
+                        }
+                        Err(error) => this.error = Some(error),
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -346,7 +369,12 @@ impl ModBrowser {
         let description = if managed_profile {
             "Download the mod from Nexus, then choose its archive to install it in the selected profile."
         } else {
-            "Download the mod from Nexus, then choose its archive to install it into this game."
+            "Choose any local mod archive to install into this game, or include its Nexus URL to link it."
+        };
+        let url_placeholder = if managed_profile {
+            "Nexus mod page URL"
+        } else {
+            "Nexus mod page URL (optional for local archive)"
         };
         let archive = self
             .nexus_archive
@@ -358,18 +386,20 @@ impl ModBrowser {
             panel
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Install Mod"))
                 .child(div().whitespace_normal().child(description))
-                .child(
-                    text_button("browse-nexus", browse).on_click(move |_, _, cx| {
-                        if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
-                            cx.open_url(&url);
-                        }
-                    }),
-                )
+                .when(!url.is_empty(), |panel| {
+                    panel.child(
+                        text_button("browse-nexus", browse).on_click(move |_, _, cx| {
+                            if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
+                                cx.open_url(&url);
+                            }
+                        }),
+                    )
+                })
                 .child(
                     pill().rounded(rems(0.8)).px(rems(0.8)).child(
                         text_input("nexus-page-url")
                             .state(self.nexus_url.downgrade())
-                            .placeholder("Nexus mod page URL")
+                            .placeholder(url_placeholder)
                             .flex_1()
                             .min_w_0()
                             .py(rems(0.6))

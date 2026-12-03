@@ -12,6 +12,7 @@ use thunderstore_engine::{
     client::ThunderstoreClient, ecosystem::Ecosystem, models::PackageIndex, profile::modlist,
 };
 
+mod activation;
 mod archive;
 mod deadlock;
 mod dependencies;
@@ -37,7 +38,10 @@ pub(crate) mod steam;
 mod updates;
 mod workshop;
 pub use launch::LaunchTask;
+pub use launch::direct::available as modded_launch_available;
+pub use modde::can_install as can_install_modde;
 pub use nexus::has_managed_nexus;
+pub use workshop::can_manage as can_manage_workshop;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use nexus_install::NexusInstall;
 pub use steam::helper as steam_helper;

@@ -9,6 +9,7 @@ use std::{
 use thunderstore_engine::profile::launch::{
     self, HostOs, LaunchContext, LaunchMode, LaunchPlan, Runtime, StorePlatform,
 };
+pub(super) mod direct;
 pub(super) mod steam_launch;
 
 fn loader_plan(profile: &Path, slug: &str, context: &LaunchContext) -> Result<LaunchPlan, String> {
@@ -308,6 +309,11 @@ impl Manager {
         }
         if stardew::matches(game) {
             return self.launch_smapi(game, extra_args);
+        }
+        if community(game).is_none()
+            && let Some(target) = super::modde::Target::resolve(game)
+        {
+            return self.launch_direct(report, game, target, extra_args);
         }
         self.launch_game(report, game, extra_args, LaunchMode::Modded)
     }

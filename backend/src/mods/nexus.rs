@@ -1,4 +1,5 @@
 use super::*;
+use super::activation;
 use serde_json::{Value, json};
 
 const WEBSITE: &str = "https://www.nexusmods.com";
@@ -130,6 +131,7 @@ impl Manager {
             };
             domain
         };
+        let mut warnings = Vec::new();
         let (profiles, selected) = match recipe {
             Some(recipe) => {
                 self.registry(&recipe.id)?;
@@ -141,6 +143,7 @@ impl Manager {
                 Some(target) => {
                     let profile = target.profile(self)?;
                     let selected = profile.id.clone();
+                    warnings = activation::warnings(&target, self);
                     (vec![profile], selected)
                 }
                 None => (Vec::new(), String::new()),
@@ -152,7 +155,7 @@ impl Manager {
             selected,
             profiles,
             packages: Arc::default(),
-            warnings: Vec::new(),
+            warnings,
         }))
     }
 
@@ -211,9 +214,12 @@ impl Manager {
             return self.import_noita_nexus(game, id, url, archive, folder);
         }
         let target = modde::Target::resolve(game).ok_or("No supported local game installation")?;
-        let id = mod_id(url, target.domain())?;
+        let domain = target
+            .nexus_domain()
+            .ok_or("This game has no Nexus Mods mapping")?;
+        let id = mod_id(url, domain)?;
         let fallback = archive.file_stem().and_then(|name| name.to_str());
-        self.import_modde_nexus(game, &target, id, archive, fallback, || false)
+        self.import_modde_nexus(game, &target, id, archive, fallback, None, || false)
     }
 
     pub(super) fn import_modde_nexus(
@@ -223,13 +229,15 @@ impl Manager {
         id: u64,
         archive: &Path,
         fallback: Option<&str>,
+        version: Option<&str>,
         cancelled: impl Fn() -> bool,
     ) -> Result<Snapshot, String> {
         let name = fallback
             .filter(|name| !name.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("Nexus mod {id}"));
-        target.install(self, id, archive, name, cancelled)?;
+        let version = version.unwrap_or_default().to_owned();
+        target.install(self, id, archive, name, version, cancelled)?;
         self.nexus_snapshot(game, false)?
             .ok_or_else(|| "No Nexus listing for this installation".into())
     }

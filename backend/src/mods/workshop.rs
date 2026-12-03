@@ -4,7 +4,118 @@ use serde_json::Value;
 
 const SOURCE: &str = "Steam Workshop";
 
+pub fn can_manage(game: &LibraryGame) -> bool {
+    cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && game.store == "steam"
+        && game.id.parse::<u32>().is_ok()
+        && steam_root_for_game(game).is_some()
+}
+
+fn steam_root_for_game(game: &LibraryGame) -> Option<PathBuf> {
+    game.installations
+        .iter()
+        .filter(|i| {
+            i.os == crate::model::Os::host() && matches!(i.state.as_str(), "installed" | "external")
+        })
+        .find_map(|i| crate::runtime::steam_client_root(Path::new(&i.library)))
+}
+
+fn steamapps_dir(library: &Path) -> PathBuf {
+    if library
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("steamapps"))
+    {
+        library.to_path_buf()
+    } else {
+        library.join("steamapps")
+    }
+}
+
+fn parse_appworkshop_acf(text: &str) -> Vec<u64> {
+    let Ok(root) = crate::vdf::parse(text) else {
+        return Vec::new();
+    };
+    let app = root.get("AppWorkshop").unwrap_or(&root);
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(installed) = app.get("WorkshopItemsInstalled").and_then(|v| v.entries()) {
+        for (key, _) in installed {
+            if let Ok(id) = key.parse::<u64>()
+                && id > 0
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    if let Some(details) = app.get("WorkshopItemDetails").and_then(|v| v.entries()) {
+        for (key, entry) in details {
+            if let Ok(id) = key.parse::<u64>()
+                && id > 0
+                && entry
+                    .field("subscribedby")
+                    .is_some_and(|s| !s.is_empty() && s != "0")
+            {
+                ids.insert(id);
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
 impl Manager {
+    pub fn workshop_installed(&self, game: &LibraryGame) -> Vec<u64> {
+        let Some(appid) = game
+            .id
+            .parse::<u32>()
+            .ok()
+            .filter(|_| game.store == "steam")
+        else {
+            return Vec::new();
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        for install in game.installations.iter().filter(|i| {
+            i.os == crate::model::Os::host() && matches!(i.state.as_str(), "installed" | "external")
+        }) {
+            let acf = steamapps_dir(Path::new(&install.library))
+                .join("workshop")
+                .join(format!("appworkshop_{appid}.acf"));
+            if let Ok(text) = fs::read_to_string(&acf) {
+                ids.extend(parse_appworkshop_acf(&text));
+            }
+        }
+        ids.into_iter().collect()
+    }
+
+    pub fn workshop_change(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+        subscribe: bool,
+    ) -> Result<Vec<u64>, String> {
+        install::changes_allowed()?;
+        let appid = game
+            .id
+            .parse::<u32>()
+            .ok()
+            .filter(|_| game.store == "steam")
+            .ok_or("Steam Workshop is available for Steam games")?;
+        let item = package
+            .strip_prefix("workshop:")
+            .and_then(|id| id.parse::<u64>().ok())
+            .filter(|&id| id > 0)
+            .ok_or("Invalid Steam Workshop item")?;
+        let root = steam_root_for_game(game)
+            .ok_or("Install this game in Steam to subscribe to Workshop items")?;
+        steam::workshop_subscribe(&root, appid, item, subscribe).map_err(String::from)?;
+        let mut ids: std::collections::BTreeSet<u64> =
+            self.workshop_installed(game).into_iter().collect();
+        if subscribe {
+            ids.insert(item);
+        } else {
+            ids.remove(&item);
+        }
+        Ok(ids.into_iter().collect())
+    }
     pub fn workshop_page(
         &self,
         game: &LibraryGame,
@@ -144,6 +255,19 @@ fn package(row: &Value, app: u64) -> Option<Package> {
                 )
         })
         .map_or_else(String::new, |url| url.to_string());
+    let categories = row["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            entry["display_name"]
+                .as_str()
+                .or_else(|| entry["tag"].as_str())
+                .map(str::trim)
+                .filter(|tag| !tag.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
     Some(Package {
         id: format!("workshop:{id}"),
         name: row["title"].as_str()?.into(),
@@ -154,7 +278,7 @@ fn package(row: &Value, app: u64) -> Option<Package> {
         icon,
         downloads: row["subscriptions"].as_u64().unwrap_or_default(),
         deprecated: false,
-        categories: Vec::new(),
+        categories,
         source: SOURCE.into(),
     })
 }
@@ -267,14 +391,38 @@ fn workshop_detail_page(
         .map(element_text)
         .zip(doc.select(&values).map(element_text))
         .collect::<HashMap<_, _>>();
-    let views = doc.select(&selector(".stats_table tr")).find_map(|row| {
-        let cells = selector("td");
+    let mut views = None;
+    let mut downloads = None;
+    let mut likes = None;
+    let cells = selector("td");
+    for row in doc.select(&selector(".stats_table tr")) {
         let mut cells = row.select(&cells).map(element_text);
-        let count = cells.next()?;
-        (cells.next()?.eq_ignore_ascii_case("unique visitors"))
-            .then(|| count.replace(',', "").parse::<u64>().ok())
-            .flatten()
-    });
+        let Some(count) = cells.next() else {
+            continue;
+        };
+        let Some(label) = cells.next() else {
+            continue;
+        };
+        let Some(parsed) = count.replace(',', "").parse::<u64>().ok() else {
+            continue;
+        };
+        if label.eq_ignore_ascii_case("unique visitors") {
+            views = Some(parsed);
+        } else if label.eq_ignore_ascii_case("current subscribers") {
+            downloads = Some(parsed);
+        } else if label.eq_ignore_ascii_case("current favorites") {
+            likes = Some(parsed);
+        }
+    }
+    let mut genres = Vec::new();
+    let mut seen_genres = std::collections::HashSet::new();
+    for node in doc.select(&selector(".workshopTags a")) {
+        let tag = element_text(node);
+        if !tag.is_empty() && seen_genres.insert(tag.to_lowercase()) {
+            genres.push(tag);
+        }
+    }
+    let compatibility = workshop_required_items(&doc);
     let screenshots = selector(".highlight_strip_screenshot img, meta[property='og:image']");
     let mut visible = std::collections::HashSet::new();
     let media = doc
@@ -334,10 +482,14 @@ fn workshop_detail_page(
         description: providers::plain_text(&markup).chars().take(600).collect(),
         description_blocks: rich::parse(&markup, page),
         developers: (!author.is_empty()).then_some(author).into_iter().collect(),
+        genres,
         released: dates.get("Posted").cloned().unwrap_or_default(),
         media,
         mod_metadata: Some(ModMetadata {
             last_updated: dates.get("Updated").cloned().unwrap_or_default(),
+            compatibility,
+            likes,
+            downloads,
             views,
             comments,
             ..Default::default()
@@ -345,6 +497,55 @@ fn workshop_detail_page(
         sources: vec![SOURCE.into()],
         ..Default::default()
     })
+}
+
+fn workshop_required_items(doc: &Html) -> Vec<crate::details::ModCompatibilityGroup> {
+    use crate::details::{ModCompatibilityGroup, ModCompatibilityItem, ModCompatibilityKind};
+    let mut items = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for link in doc.select(&selector("#RequiredItems a[href]")) {
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Ok(url) = reqwest::Url::parse(href) else {
+            continue;
+        };
+        if !matches!(url.host_str(), Some("steamcommunity.com")) {
+            continue;
+        }
+        let req_id = url
+            .query_pairs()
+            .find_map(|(k, v)| (k == "id").then(|| v.parse::<u64>().ok()).flatten())
+            .filter(|&id| id > 0);
+        let name = element_text(link);
+        if name.is_empty() {
+            continue;
+        }
+        let canonical_url = req_id
+            .map(|id| format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"))
+            .unwrap_or_else(|| href.to_owned());
+        if !seen.insert(canonical_url.clone()) {
+            continue;
+        }
+        items.push(ModCompatibilityItem {
+            name,
+            author: String::new(),
+            version: String::new(),
+            notes: String::new(),
+            url: Some(canonical_url),
+            mod_id: req_id.map(|id| format!("workshop:{id}")),
+        });
+    }
+    if items.is_empty() {
+        Vec::new()
+    } else {
+        vec![ModCompatibilityGroup {
+            kind: ModCompatibilityKind::Required,
+            title: "Required items".into(),
+            note: "Subscribe to these Workshop items so this mod works.".into(),
+            items,
+        }]
+    }
 }
 
 fn workshop_changelog(html: &str) -> Vec<crate::details::ModPost> {
@@ -411,7 +612,7 @@ mod tests {
             "queries": [{"state": {"data": {
                 "current_page": 2, "total_pages": 3,
                 "results": [
-                    {"consumer_appid": 730, "publishedfileid": "90", "title": "Test map"},
+                    {"consumer_appid": 730, "publishedfileid": "90", "title": "Test map", "tags": [{"display_name": "Map"}, {"tag": "Co-op"}]},
                     {"consumer_appid": 570, "publishedfileid": "91", "title": "Other game"}
                 ]
             }}}]
@@ -426,11 +627,45 @@ mod tests {
             .filter_map(|row| package(row, 730))
             .collect::<Vec<_>>();
         assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].categories, ["Map", "Co-op"]);
         assert_eq!(
             packages[0].page,
             "https://steamcommunity.com/sharedfiles/filedetails/?id=90"
         );
         assert!(workshop_results(&html, 1).is_err());
+    }
+
+    #[test]
+    fn parses_appworkshop_acf_installed_and_subscribed_items() {
+        let acf = r#"
+        "AppWorkshop"
+        {
+            "appid" "881100"
+            "WorkshopItemsInstalled"
+            {
+                "2442641701"
+                {
+                    "size" "2101"
+                }
+            }
+            "WorkshopItemDetails"
+            {
+                "2442641701"
+                {
+                    "subscribedby" "914272618"
+                }
+                "999999"
+                {
+                    "subscribedby" "914272618"
+                }
+                "888888"
+                {
+                    "subscribedby" "0"
+                }
+            }
+        }
+        "#;
+        assert_eq!(parse_appworkshop_acf(acf), vec![999999, 2442641701]);
     }
 
     #[test]
@@ -446,7 +681,12 @@ mod tests {
             <table class="stats_table">
                 <tr><td>1,234</td><td>Unique Visitors</td></tr>
                 <tr><td>42</td><td>Current Subscribers</td></tr>
+                <tr><td>9</td><td>Current Favorites</td></tr>
             </table>
+            <div class="workshopTags"><a href="/tag/map">Map</a><a href="/tag/coop">Co-op</a></div>
+            <div id="RequiredItems">
+                <a href="https://steamcommunity.com/sharedfiles/filedetails/?id=12345">Core Library</a>
+            </div>
             <div class="highlight_strip_screenshot"><img src="https://images.steamusercontent.com/example?w=64"></div>
             <div class="commentthread_comment">
                 <a class="commentthread_author_link">A player</a>
@@ -457,6 +697,7 @@ mod tests {
         let details = workshop_detail_page(html, page, 730, 90).unwrap();
         assert_eq!(details.description, "Map description");
         assert_eq!(details.developers, ["Creator"]);
+        assert_eq!(details.genres, ["Map", "Co-op"]);
         assert_eq!(details.media.len(), 1);
         assert_eq!(
             details.media[0].url,
@@ -465,7 +706,14 @@ mod tests {
         let metadata = details.mod_metadata.unwrap();
         assert_eq!(metadata.last_updated, "Aug 13");
         assert_eq!(metadata.views, Some(1234));
-        assert_eq!(metadata.downloads, None);
+        assert_eq!(metadata.downloads, Some(42));
+        assert_eq!(metadata.likes, Some(9));
+        assert_eq!(metadata.compatibility.len(), 1);
+        assert_eq!(metadata.compatibility[0].items[0].name, "Core Library");
+        assert_eq!(
+            metadata.compatibility[0].items[0].mod_id.as_deref(),
+            Some("workshop:12345")
+        );
         assert_eq!(metadata.comments[0].author, "A player");
         let comment = &metadata.comments[0];
         assert_eq!(comment.text, "Nice map! See this guide.");

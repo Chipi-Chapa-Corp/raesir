@@ -1,8 +1,13 @@
 use super::*;
+use super::activation;
 use crate::model::Os;
 use modde_core::installer::{self, InstallMethod};
 use modde_games::GameRegistration;
 use std::{collections::HashSet, io};
+
+pub fn can_install(game: &LibraryGame) -> bool {
+    Target::resolve(game).is_some()
+}
 
 pub(super) fn registration(game: &LibraryGame) -> Option<&'static GameRegistration> {
     if !can_discover_mods(game) {
@@ -15,16 +20,22 @@ pub(super) fn registration(game: &LibraryGame) -> Option<&'static GameRegistrati
             "gog" => entry.launcher.heroic_gog_app_id,
             _ => None,
         };
-        id == Some(&game.id) && entry.nexus_domain.is_some()
+        id == Some(&game.id)
     });
     let entry = matches.next()?;
     matches.next().is_none().then_some(entry)
 }
 
 pub(super) struct Target {
-    rule: &'static GameRegistration,
-    root: PathBuf,
-    mod_root: PathBuf,
+    pub(super) rule: &'static GameRegistration,
+    /// The game's installation folder.
+    pub(super) install: PathBuf,
+    /// Folder that receipts are relative to. It is the installation folder,
+    /// except for games that load mods from their Wine prefix (Baldur's Gate 3).
+    pub(super) root: PathBuf,
+    pub(super) mod_root: PathBuf,
+    pub(super) prefix: Option<PathBuf>,
+    pub(super) store: String,
 }
 
 impl Target {
@@ -38,34 +49,98 @@ impl Target {
             .filter(|p| p.is_absolute())
             .filter_map(|p| p.canonicalize().ok())
             .filter(|p| p.is_dir());
-        let root = paths.next()?;
-        if paths.any(|other| other != root) {
+        let install = paths.next()?;
+        if paths.any(|other| other != install) {
             return None;
         }
-        let mod_root = rule.plugin.mod_root_at(&root, None).ok()?;
-        let mod_root = mod_root.strip_prefix(&root).ok()?.to_owned();
+        let prefix = activation::prefix(game, &install);
+        let mod_root = rule.plugin.mod_root_at(&install, prefix.as_deref()).ok()?;
+        let (root, mod_root) = match mod_root.strip_prefix(&install) {
+            Ok(relative) => (install.clone(), relative.to_owned()),
+            // Only accept an outside mod folder that lives in this game's own prefix.
+            Err(_) => {
+                let prefix = prefix.as_ref()?;
+                if !mod_root.starts_with(prefix) {
+                    return None;
+                }
+                (
+                    mod_root.parent()?.to_owned(),
+                    PathBuf::from(mod_root.file_name()?),
+                )
+            }
+        };
         Some(Self {
             rule,
+            install,
             root,
             mod_root,
+            prefix,
+            store: game.store.clone(),
         })
     }
 
+    pub(super) fn nexus_domain(&self) -> Option<&'static str> {
+        self.rule.nexus_domain
+    }
+
+    #[cfg(test)]
     pub(super) fn domain(&self) -> &'static str {
         self.rule.nexus_domain.expect("Nexus registration")
     }
 
-    fn receipt_dir(&self, manager: &Manager) -> PathBuf {
+    pub(super) fn receipt_dir(&self, manager: &Manager) -> PathBuf {
         manager
             .data
             .join("modde")
             .join(self.rule.game_id)
-            .join(launch::hash(self.root.to_string_lossy().as_bytes()))
+            .join(launch::hash(self.install.to_string_lossy().as_bytes()))
     }
 
-    pub(super) fn profile(&self, manager: &Manager) -> Result<Profile, String> {
+    fn receipt_path(&self, manager: &Manager, id: &str) -> Result<PathBuf, String> {
+        if id.is_empty() {
+            return Err("Invalid mod identifier".into());
+        }
+        let file = if let Some(digits) = id
+            .strip_prefix("nexus:")
+            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            format!("{digits}.json")
+        } else {
+            let safe = !id.contains("..")
+                && id.len() <= 80
+                && id.bytes().all(|b| {
+                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.')
+                });
+            if safe {
+                format!("{}.json", id.replace(':', "-"))
+            } else {
+                format!("pkg-{}.json", launch::hash(id.as_bytes()))
+            }
+        };
+        Ok(self.receipt_dir(manager).join(file))
+    }
+
+    fn stage_dir_name(id: &str) -> String {
+        let cleaned: String = id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        if cleaned.is_empty() || cleaned.len() > 64 {
+            format!("mod-{}", launch::hash(id.as_bytes()))
+        } else {
+            cleaned
+        }
+    }
+
+    pub(super) fn receipts(&self, manager: &Manager) -> Result<Vec<Receipt>, String> {
         let path = self.receipt_dir(manager);
-        let mut installed = Vec::new();
+        let mut receipts = Vec::new();
         match fs::read_dir(&path) {
             Ok(entries) => {
                 for entry in entries {
@@ -74,14 +149,24 @@ impl Target {
                         && let Some(receipt) = Receipt::read(&path)?
                         && receipt.complete
                     {
-                        installed.push(receipt.package);
+                        receipts.push(receipt);
                     }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.to_string()),
         }
-        installed.sort_by(|a, b| a.name.cmp(&b.name));
+        receipts.sort_by(|a, b| a.package.name.cmp(&b.package.name));
+        Ok(receipts)
+    }
+
+    pub(super) fn profile(&self, manager: &Manager) -> Result<Profile, String> {
+        let path = self.receipt_dir(manager);
+        let installed = self
+            .receipts(manager)?
+            .into_iter()
+            .map(|r| r.package)
+            .collect();
         Ok(Profile {
             id: "modde".into(),
             name: "Installed on this copy".into(),
@@ -98,18 +183,42 @@ impl Target {
         id: u64,
         source: &Path,
         name: String,
+        version: String,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let package = InstalledMod {
+            id: format!("nexus:{id}"),
+            name,
+            owner: String::new(),
+            version,
+            enabled: true,
+            local: false,
+            dependencies: Vec::new(),
+            automatic: false,
+            hexium: false,
+        };
+        self.install_package(manager, package, None, None, source, cancelled)
+    }
+
+    pub(super) fn install_package(
+        &self,
+        manager: &Manager,
+        package: InstalledMod,
+        source_file_id: Option<u64>,
+        source_revision: Option<String>,
+        source: &Path,
         cancelled: impl Fn() -> bool,
     ) -> Result<(), String> {
         let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let extracted = temp.path().join("archive");
         archive::extract(source, &extracted)?;
-        let staged = temp.path().join(format!("nexus-{id}"));
-        let package_files = self.stage(id, source, &extracted, &staged)?;
-        let _lease = manager.game_lease(&self.root)?;
-        if cancelled() || launch::game_running(&self.root) {
+        let staged = temp.path().join(Self::stage_dir_name(&package.id));
+        let package_files = self.stage(&package.id, source, &extracted, &staged)?;
+        let _lease = manager.game_lease(&self.install)?;
+        if cancelled() || launch::game_running(&self.install) {
             return Err("Close the game before installing its mods".into());
         }
-        let path = self.receipt_dir(manager).join(format!("{id}.json"));
+        let path = self.receipt_path(manager, &package.id)?;
         if let Some(previous) = Receipt::read(&path)? {
             if previous.complete {
                 return Err(
@@ -130,19 +239,11 @@ impl Target {
             }
         }
         let mut receipt = Receipt {
-            package: InstalledMod {
-                id: format!("nexus:{id}"),
-                name,
-                owner: String::new(),
-                version: String::new(),
-                enabled: true,
-                local: false,
-                dependencies: Vec::new(),
-                automatic: false,
-                hexium: false,
-            },
+            package,
             complete: false,
             files: package_files.iter().map(|(file, _)| file.clone()).collect(),
+            source_file_id,
+            source_revision,
         };
         crate::storage::write_json(&path, &receipt)?;
         let mut published = 0;
@@ -163,12 +264,82 @@ impl Target {
             fs::remove_file(path).map_err(|e| e.to_string())?;
             return Err(error);
         }
+        activation::refresh(self, manager);
+        Ok(())
+    }
+
+    pub(super) fn replace_package(
+        &self,
+        manager: &Manager,
+        package: InstalledMod,
+        source_file_id: Option<u64>,
+        source_revision: Option<String>,
+        source: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(), String> {
+        let temp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let extracted = temp.path().join("archive");
+        archive::extract(source, &extracted)?;
+        let staged = temp.path().join(Self::stage_dir_name(&package.id));
+        let package_files = self.stage(&package.id, source, &extracted, &staged)?;
+        let _lease = manager.game_lease(&self.install)?;
+        if cancelled() || launch::game_running(&self.install) {
+            return Err("Close the game before updating its mods".into());
+        }
+        let path = self.receipt_path(manager, &package.id)?;
+        let previous = Receipt::read(&path)?.ok_or("This mod has no Raesir install receipt")?;
+        let owned: HashSet<PathBuf> = previous
+            .files
+            .iter()
+            .map(|f| f.relative.clone())
+            .collect();
+        for (file, _) in &package_files {
+            if owned.contains(&file.relative) {
+                continue;
+            }
+            let target = archive::destination(&self.root, &file.relative)?;
+            if target.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "The game already has {}. No files were replaced.",
+                    file.relative.display()
+                ));
+            }
+        }
+        previous.remove_files(&self.root)?;
+        let mut receipt = Receipt {
+            package,
+            complete: false,
+            files: package_files.iter().map(|(file, _)| file.clone()).collect(),
+            source_file_id,
+            source_revision,
+        };
+        crate::storage::write_json(&path, &receipt)?;
+        let mut published = 0;
+        let result = (|| {
+            for (file, source) in &package_files {
+                let target = archive::destination(&self.root, &file.relative)?;
+                publish_file(&staged.join(source), &target)?;
+                published += 1;
+            }
+            receipt.complete = true;
+            crate::storage::write_json(&path, &receipt)
+        })();
+        if let Err(error) = result {
+            receipt.complete = false;
+            receipt.files.truncate(published);
+            let _ = crate::storage::write_json(&path, &receipt);
+            let _ = receipt.remove_files(&self.root);
+            let _ = fs::remove_file(&path);
+            activation::refresh(self, manager);
+            return Err(error);
+        }
+        activation::refresh(self, manager);
         Ok(())
     }
 
     fn stage(
         &self,
-        id: u64,
+        id: &str,
         source: &Path,
         extracted: &Path,
         staged: &Path,
@@ -177,6 +348,10 @@ impl Target {
         let source_hash = installer::xxh64_file_hex(source).map_err(|e| e.to_string())?;
         let mut plan = installer::analyze(extracted, &modde_games::game_probe(plugin), source_hash)
             .map_err(|e| e.to_string())?;
+        // Unwrap ScriptMerge to its underlying base install method when ready.
+        if let InstallMethod::ScriptMerge { base, .. } = plan.method {
+            plan.method = *base;
+        }
         if !plan.method.is_ready() {
             return Err(match plan.method {
                 InstallMethod::Unknown { .. } => {
@@ -189,9 +364,9 @@ impl Target {
             });
         }
         let base = match &plan.method {
-            InstallMethod::MultiRootOverlay { .. } => PathBuf::new(),
+            InstallMethod::MultiRootOverlay { .. } | InstallMethod::REDmod { .. } => PathBuf::new(),
             InstallMethod::DllOverlay { .. } => plugin
-                .executable_dir(&self.root)
+                .executable_dir(&self.install)
                 .strip_prefix(&self.root)
                 .map_err(|_| "This loader uses a directory outside the game")?
                 .to_owned(),
@@ -220,7 +395,7 @@ impl Target {
                             .find_map(|node| node.attribute(id_attr.as_str()).map(str::to_owned))
                     })
                     .or_else(|| fallback_name.clone())
-                    .unwrap_or_else(|| format!("nexus-{id}"));
+                    .unwrap_or_else(|| Self::stage_dir_name(id));
                 if Path::new(&name).components().count() != 1 {
                     return Err("The module has an invalid directory name".into());
                 }
@@ -230,9 +405,7 @@ impl Target {
                 };
                 self.mod_root.clone()
             }
-            InstallMethod::REDmod { .. }
-            | InstallMethod::UserConfigOverlay { .. }
-            | InstallMethod::ScriptMerge { .. } => {
+            InstallMethod::UserConfigOverlay { .. } | InstallMethod::ScriptMerge { .. } => {
                 return Err(format!(
                     "This archive needs the {} deployment step in Modde",
                     plan.method.label()
@@ -241,11 +414,18 @@ impl Target {
             _ => self.mod_root.clone(),
         };
         let dll_overlay = matches!(&plan.method, InstallMethod::DllOverlay { .. });
+        let is_redmod = matches!(&plan.method, InstallMethod::REDmod { .. });
         installer::execute(&mut plan, extracted, staged).map_err(|e| e.to_string())?;
         let mut destinations = HashSet::new();
         let mut files = Vec::new();
         for file in plan.staged_files {
-            let source = PathBuf::from(file.rel_path);
+            // `modde-core` stages REDmod under `staged/mods/<dir>/<rel>` with
+            // `origin_rel_path` holding `mods/<dir>/<rel>` and `rel_path` holding `<rel>`.
+            let source = if is_redmod {
+                PathBuf::from(file.origin_rel_path)
+            } else {
+                PathBuf::from(file.rel_path)
+            };
             let file_path = archive::destination(staged, &source)?;
             let payload = if dll_overlay {
                 source
@@ -299,14 +479,249 @@ impl Target {
     }
 
     pub(super) fn uninstall(&self, manager: &Manager, id: u64) -> Result<(), String> {
-        let _lease = manager.game_lease(&self.root)?;
-        if launch::game_running(&self.root) {
+        self.uninstall_package(manager, &format!("nexus:{id}"))
+    }
+
+    pub(super) fn uninstall_package(&self, manager: &Manager, id: &str) -> Result<(), String> {
+        let _lease = manager.game_lease(&self.install)?;
+        if launch::game_running(&self.install) {
             return Err("Close the game before removing its mods".into());
         }
-        let path = self.receipt_dir(manager).join(format!("{id}.json"));
+        let path = self.receipt_path(manager, id)?;
         let receipt = Receipt::read(&path)?.ok_or("This mod has no Raesir install receipt")?;
         receipt.remove_files(&self.root)?;
-        fs::remove_file(path).map_err(|e| e.to_string())
+        fs::remove_file(path).map_err(|e| e.to_string())?;
+        activation::refresh(self, manager);
+        Ok(())
+    }
+
+    /// Installed files relative to [`Target::root`], across all complete receipts.
+    pub(super) fn installed_files(&self, manager: &Manager) -> Result<Vec<PathBuf>, String> {
+        Ok(self
+            .receipts(manager)?
+            .into_iter()
+            .flat_map(|receipt| receipt.files.into_iter().map(|file| file.relative))
+            .collect())
+    }
+}
+
+impl Manager {
+    pub fn modde_profile(&self, game: &LibraryGame) -> Result<Option<Profile>, String> {
+        let Some(target) = Target::resolve(game) else {
+            return Ok(None);
+        };
+        target.profile(self).map(Some)
+    }
+
+    pub fn install_modde(&self, game: &LibraryGame, package: &str) -> Result<Profile, String> {
+        install::changes_allowed()?;
+        let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        if let Some(rest) = package.strip_prefix("gamebanana:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            let (pkg_id, file_id) = match parts.as_slice() {
+                [kind @ ("mods" | "sounds"), id, file] => (
+                    format!("gamebanana:{kind}:{id}"),
+                    file.parse::<u64>()
+                        .map_err(|_| "Invalid GameBanana file ID")?,
+                ),
+                _ => return Err("Choose a GameBanana file first".into()),
+            };
+            let (installed, revision, archive) =
+                self.gamebanana_download_for_game(game, &pkg_id, file_id, || false)?;
+            target.install_package(
+                self,
+                installed,
+                Some(file_id),
+                revision,
+                archive.path(),
+                || false,
+            )?;
+        } else if let Some(rest) = package.strip_prefix("modworkshop:") {
+            let (pkg_id, file_id) = match rest.split_once(':') {
+                Some((id, file)) => (
+                    format!("modworkshop:{id}"),
+                    Some(
+                        file.parse::<u64>()
+                            .map_err(|_| "Invalid ModWorkshop file ID")?,
+                    ),
+                ),
+                None => (format!("modworkshop:{rest}"), None),
+            };
+            let (installed, fid, revision, archive) =
+                self.modworkshop_download_for_game(game, &pkg_id, file_id, || false)?;
+            target.install_package(
+                self,
+                installed,
+                Some(fid),
+                Some(revision),
+                archive.path(),
+                || false,
+            )?;
+        } else if let Some((Some(slug), full_name)) = hexium::parse_id(package) {
+            let (installed, archive) = self.hexium_download_archive(slug, full_name, || false)?;
+            let version = installed.version.clone();
+            target.install_package(self, installed, None, Some(version), archive.path(), || {
+                false
+            })?;
+        } else {
+            return Err("Unsupported mod source for Modde installation".into());
+        }
+        target.profile(self)
+    }
+
+    /// Re-apply plugin lists before a launch, e.g. once the game's first run
+    /// has created its Proton profile. Problems show on the mods page.
+    pub fn activate_modde(&self, game: &LibraryGame) {
+        if let Some(target) = Target::resolve(game)
+            && let Ok(_lease) = self.game_lease(&target.install)
+        {
+            activation::refresh(&target, self);
+        }
+    }
+
+    pub fn uninstall_modde(&self, game: &LibraryGame, package: &str) -> Result<Profile, String> {
+        install::changes_allowed()?;
+        let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        target.uninstall_package(self, package)?;
+        target.profile(self)
+    }
+
+    pub(super) fn update_modde_game(
+        &self,
+        game: &LibraryGame,
+        target: &Target,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Vec<String>, String> {
+        use std::sync::atomic::Ordering;
+        let receipts = target.receipts(self)?;
+        let mut updated = Vec::new();
+        for receipt in receipts {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Deferred: Application is closing".into());
+            }
+            if launch::game_running(&target.install) {
+                return Err("Deferred: Game is currently running".into());
+            }
+            let id = &receipt.package.id;
+            if id.starts_with("gamebanana:") {
+                let Some(file_id) = receipt.source_file_id else {
+                    continue;
+                };
+                let Ok(Some((latest_fid, latest_rev, latest_ver))) =
+                    self.gamebanana_latest_file_revision(id, file_id)
+                else {
+                    continue;
+                };
+                let changed = receipt
+                    .source_revision
+                    .as_deref()
+                    .is_some_and(|old| old != latest_rev)
+                    || (!latest_ver.is_empty() && latest_ver != receipt.package.version);
+                if !changed {
+                    continue;
+                }
+                let (installed, rev, archive) =
+                    self.gamebanana_download_for_game(game, id, latest_fid, || {
+                        cancel.load(Ordering::Relaxed)
+                    })?;
+                target.replace_package(
+                    self,
+                    installed,
+                    Some(latest_fid),
+                    rev.or(Some(latest_rev)),
+                    archive.path(),
+                    || cancel.load(Ordering::Relaxed),
+                )?;
+                updated.push(id.clone());
+            } else if id.starts_with("modworkshop:") {
+                let Ok(Some((latest_fid, latest_rev, _))) =
+                    self.modworkshop_latest_revision(id, receipt.source_file_id)
+                else {
+                    continue;
+                };
+                let changed = receipt
+                    .source_revision
+                    .as_deref()
+                    .is_some_and(|old| old != latest_rev);
+                if !changed {
+                    continue;
+                }
+                let (installed, fid, rev, archive) =
+                    self.modworkshop_download_for_game(game, id, Some(latest_fid), || {
+                        cancel.load(Ordering::Relaxed)
+                    })?;
+                target.replace_package(
+                    self,
+                    installed,
+                    Some(fid),
+                    Some(rev),
+                    archive.path(),
+                    || cancel.load(Ordering::Relaxed),
+                )?;
+                updated.push(id.clone());
+            } else if let Some((Some(slug), full_name)) = hexium::parse_id(id) {
+                let Ok((index, _)) = self.hexium_catalog(slug, true) else {
+                    continue;
+                };
+                let Some(latest_ver) = index
+                    .get_package_by_full_name(full_name)
+                    .and_then(|pkg| pkg.latest_version().and_then(|v| v.version_number.clone()))
+                    .filter(|v| !v.is_empty())
+                else {
+                    continue;
+                };
+                if latest_ver == receipt.package.version {
+                    continue;
+                }
+                let (installed, archive) =
+                    self.hexium_download_archive(slug, full_name, || {
+                        cancel.load(Ordering::Relaxed)
+                    })?;
+                let ver = installed.version.clone();
+                target.replace_package(
+                    self,
+                    installed,
+                    None,
+                    Some(ver),
+                    archive.path(),
+                    || cancel.load(Ordering::Relaxed),
+                )?;
+                updated.push(id.clone());
+            }
+        }
+        Ok(updated)
+    }
+
+    pub fn import_local_modde(
+        &self,
+        game: &LibraryGame,
+        archive: &Path,
+    ) -> Result<Profile, String> {
+        install::changes_allowed()?;
+        if !archive.is_file() {
+            return Err("Choose a mod archive to install".into());
+        }
+        let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        let name = archive
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Local mod")
+            .to_owned();
+        let hash = installer::xxh64_file_hex(archive).map_err(|e| e.to_string())?;
+        let package = InstalledMod {
+            id: format!("local:{hash}"),
+            name,
+            owner: String::new(),
+            version: String::new(),
+            enabled: true,
+            local: true,
+            dependencies: Vec::new(),
+            automatic: false,
+            hexium: false,
+        };
+        target.install_package(self, package, None, None, archive, || false)?;
+        target.profile(self)
     }
 }
 
@@ -336,10 +751,14 @@ struct InstalledFile {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Receipt {
-    package: InstalledMod,
-    complete: bool,
+pub(super) struct Receipt {
+    pub(super) package: InstalledMod,
+    pub(super) complete: bool,
     files: Vec<InstalledFile>,
+    #[serde(default)]
+    pub(super) source_file_id: Option<u64>,
+    #[serde(default)]
+    pub(super) source_revision: Option<String>,
 }
 
 impl Receipt {
@@ -499,13 +918,13 @@ mod tests {
             fs::write(&path, "existing").unwrap();
             assert!(
                 target
-                    .install(&manager, 1, &archive, "Fixture mod".into(), || false)
+                    .install(&manager, 1, &archive, "Fixture mod".into(), "1.0".into(), || false)
                     .is_err()
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), "existing");
             fs::remove_file(&path).unwrap();
             target
-                .install(&manager, 1, &archive, "Fixture mod".into(), || false)
+                .install(&manager, 1, &archive, "Fixture mod".into(), "1.0".into(), || false)
                 .unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), "payload");
             assert_eq!(target.profile(&manager).unwrap().installed[0].id, "nexus:1");
@@ -513,5 +932,247 @@ mod tests {
             assert!(!path.exists());
             assert!(target.profile(&manager).unwrap().installed.is_empty());
         }
+    }
+
+    /// A Steam library with the game and an initialized Proton prefix.
+    fn steam_layout(workspace: &Path, appid: &str, folder: &str) -> (PathBuf, PathBuf) {
+        let apps = workspace.join("library/steamapps");
+        let root = apps.join("common").join(folder);
+        fs::create_dir_all(&root).unwrap();
+        let user = apps.join(format!("compatdata/{appid}/pfx/drive_c/users/steamuser"));
+        fs::create_dir_all(&user).unwrap();
+        (root, user)
+    }
+
+    #[test]
+    fn bethesda_plugins_are_enabled_after_install_and_removed_after_uninstall() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        let (root, user) = steam_layout(workspace, "489830", "Skyrim Special Edition");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        let list_dir = user.join("AppData/Local/Skyrim Special Edition");
+        fs::create_dir_all(&list_dir).unwrap();
+        let list = list_dir.join("plugins.txt");
+        fs::write(&list, "# game header\r\n*UserMod.esp\r\n").unwrap();
+        let skyrim = game("steam", "489830", &root);
+        let archive = workspace.join("fixture.zip");
+        write_archive(
+            &archive,
+            &[("Data/Fixture.esp", "plugin"), ("Data/Fixture - Textures.bsa", "bsa")],
+        );
+        manager.import_local_modde(&skyrim, &archive).unwrap();
+        assert_eq!(
+            fs::read_to_string(&list).unwrap(),
+            "# game header\r\n*UserMod.esp\r\n*Fixture.esp\r\n"
+        );
+        // The game's own list keeps its name; no second list is created.
+        assert_eq!(fs::read_dir(&list_dir).unwrap().count(), 1);
+        let id = manager.modde_profile(&skyrim).unwrap().unwrap().installed[0].id.clone();
+        manager.uninstall_modde(&skyrim, &id).unwrap();
+        assert_eq!(
+            fs::read_to_string(&list).unwrap(),
+            "# game header\r\n*UserMod.esp\r\n"
+        );
+        let snapshot = manager.nexus_snapshot(&skyrim, false).unwrap().unwrap();
+        assert!(snapshot.warnings.is_empty(), "{:?}", snapshot.warnings);
+    }
+
+    #[test]
+    fn missing_proton_profile_is_reported_and_healed_on_the_next_launch() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        let apps = workspace.join("library/steamapps");
+        let root = apps.join("common/Starfield");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        let starfield = game("steam", "1716740", &root);
+        let archive = workspace.join("fixture.zip");
+        write_archive(&archive, &[("Data/Fixture.esm", "plugin")]);
+        manager.import_local_modde(&starfield, &archive).unwrap();
+        let snapshot = manager.nexus_snapshot(&starfield, false).unwrap().unwrap();
+        assert!(
+            snapshot.warnings.iter().any(|w| w.starts_with("Mod activation:")),
+            "{:?}",
+            snapshot.warnings
+        );
+        // Steam creates the prefix on the first run; the next launch finishes the job.
+        let user = apps.join("compatdata/1716740/pfx/drive_c/users/steamuser");
+        fs::create_dir_all(&user).unwrap();
+        manager.activate_modde(&starfield);
+        assert_eq!(
+            fs::read_to_string(user.join("AppData/Local/Starfield/Plugins.txt")).unwrap(),
+            "*Fixture.esm\n"
+        );
+        assert_eq!(
+            fs::read_to_string(user.join("Documents/My Games/Starfield/StarfieldCustom.ini"))
+                .unwrap(),
+            "[Archive]\nbInvalidateOlderFiles=1\nsResourceDataDirsFinal=\n"
+        );
+        let snapshot = manager.nexus_snapshot(&starfield, false).unwrap().unwrap();
+        assert!(snapshot.warnings.is_empty(), "{:?}", snapshot.warnings);
+    }
+
+    #[test]
+    fn fallout4_enables_file_selection_and_loose_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        let (root, user) = steam_layout(workspace, "377160", "Fallout 4");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        let games = user.join("Documents/My Games/Fallout4");
+        fs::create_dir_all(&games).unwrap();
+        fs::write(
+            games.join("Fallout4Prefs.ini"),
+            "[Display]\r\niSize H=1080\r\n[Launcher]\r\nbEnableFileSelection=0\r\n",
+        )
+        .unwrap();
+        fs::write(games.join("Fallout4Custom.ini"), "[Archive]\nbInvalidateOlderFiles=0\n").unwrap();
+        let fallout = game("steam", "377160", &root);
+        let archive = workspace.join("fixture.zip");
+        write_archive(&archive, &[("Data/Fixture.esp", "plugin")]);
+        manager.import_local_modde(&fallout, &archive).unwrap();
+        assert_eq!(
+            fs::read_to_string(games.join("Fallout4Prefs.ini")).unwrap(),
+            "[Display]\r\niSize H=1080\r\n[Launcher]\r\nbEnableFileSelection=1\r\n"
+        );
+        // A value the user chose is kept; a missing one is filled in.
+        assert_eq!(
+            fs::read_to_string(games.join("Fallout4Custom.ini")).unwrap(),
+            "[Archive]\nbInvalidateOlderFiles=0\nsResourceDataDirsFinal=\n"
+        );
+        assert_eq!(
+            fs::read_to_string(user.join("AppData/Local/Fallout4/Plugins.txt")).unwrap(),
+            "*Fixture.esp\n"
+        );
+    }
+
+    #[test]
+    fn baldurs_gate_3_installs_into_its_prefix_and_registers_the_module() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        let (root, user) = steam_layout(workspace, "1086940", "Baldurs Gate 3");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let bg3 = game("steam", "1086940", &root);
+        let target = Target::resolve(&bg3).unwrap();
+        let data = user.join("AppData/Local/Larian Studios/Baldur's Gate 3");
+        assert_eq!(target.root, data);
+        assert_eq!(target.install, root.canonicalize().unwrap());
+        let pak = workspace.join("Fixture.pak");
+        crate::mods::activation::tests::write_pak(
+            &pak,
+            "FixtureFolder",
+            "55555555-5555-5555-5555-555555555555",
+            true,
+        );
+        let archive = workspace.join("fixture.zip");
+        {
+            let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            zip.start_file("Fixture.pak", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&fs::read(&pak).unwrap()).unwrap();
+            zip.finish().unwrap();
+        }
+        manager.import_local_modde(&bg3, &archive).unwrap();
+        assert!(data.join("Mods/Fixture.pak").is_file());
+        let settings = data.join("PlayerProfiles/Public/modsettings.lsx");
+        let text = fs::read_to_string(&settings).unwrap();
+        assert!(text.contains("GustavX"), "{text}");
+        assert!(text.contains("55555555-5555-5555-5555-555555555555"), "{text}");
+        assert!(text.contains(r#"value="FixtureFolder""#), "{text}");
+        let id = manager.modde_profile(&bg3).unwrap().unwrap().installed[0].id.clone();
+        manager.uninstall_modde(&bg3, &id).unwrap();
+        assert!(!data.join("Mods/Fixture.pak").exists());
+        let text = fs::read_to_string(&settings).unwrap();
+        assert!(!text.contains("55555555"), "{text}");
+        assert!(text.contains("GustavX"), "{text}");
+    }
+
+    #[test]
+    fn modde_supports_multi_provider_packages_updates_local_import_and_redmod() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        let root = workspace.join("cyberpunk");
+        fs::create_dir_all(root.join("archive/pc/mod")).unwrap();
+        let cp = game("steam", "1091500", &root);
+        let target = Target::resolve(&cp).unwrap();
+
+        // 1. Install a GameBanana archive with version & revision metadata
+        let v1 = workspace.join("gb-v1.zip");
+        write_archive(&v1, &[("archive/pc/mod/cool.archive", "v1")]);
+        let pkg_v1 = InstalledMod {
+            id: "gamebanana:mods:42".into(),
+            name: "Cool Car".into(),
+            owner: "Modder".into(),
+            version: "1.0".into(),
+            enabled: true,
+            local: false,
+            dependencies: Vec::new(),
+            automatic: false,
+            hexium: false,
+        };
+        target
+            .install_package(&manager, pkg_v1, Some(100), Some("rev1".into()), &v1, || false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("archive/pc/mod/cool.archive")).unwrap(),
+            "v1"
+        );
+        let profile = manager.modde_profile(&cp).unwrap().unwrap();
+        assert_eq!(profile.installed[0].id, "gamebanana:mods:42");
+        assert_eq!(profile.installed[0].version, "1.0");
+        assert_eq!(profile.installed[0].owner, "Modder");
+
+        // 2. Replace/update in place to v2
+        let v2 = workspace.join("gb-v2.zip");
+        write_archive(&v2, &[("archive/pc/mod/cool.archive", "v2")]);
+        let pkg_v2 = InstalledMod {
+            id: "gamebanana:mods:42".into(),
+            name: "Cool Car".into(),
+            owner: "Modder".into(),
+            version: "2.0".into(),
+            enabled: true,
+            local: false,
+            dependencies: Vec::new(),
+            automatic: false,
+            hexium: false,
+        };
+        target
+            .replace_package(&manager, pkg_v2, Some(101), Some("rev2".into()), &v2, || false)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("archive/pc/mod/cool.archive")).unwrap(),
+            "v2"
+        );
+        assert_eq!(
+            manager.modde_profile(&cp).unwrap().unwrap().installed[0].version,
+            "2.0"
+        );
+        manager.uninstall_modde(&cp, "gamebanana:mods:42").unwrap();
+        assert!(!root.join("archive/pc/mod/cool.archive").exists());
+
+        // 3. Local archive import with REDmod layout
+        let redmod = workspace.join("my_redmod.zip");
+        write_archive(
+            &redmod,
+            &[
+                ("info.json", r#"{"name":"MyRedMod","version":"1.0"}"#),
+                ("archives/my.archive", "redmod-data"),
+            ],
+        );
+        let profile = manager.import_local_modde(&cp, &redmod).unwrap();
+        assert_eq!(profile.installed.len(), 1);
+        assert!(profile.installed[0].local);
+        let local_id = profile.installed[0].id.clone();
+        assert!(local_id.starts_with("local:"));
+        manager.uninstall_modde(&cp, &local_id).unwrap();
+        assert!(manager.modde_profile(&cp).unwrap().unwrap().installed.is_empty());
     }
 }

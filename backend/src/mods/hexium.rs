@@ -1,4 +1,6 @@
 use super::*;
+use crate::details::{ModCompatibilityGroup, ModCompatibilityItem, ModCompatibilityKind, safe_url};
+use scraper::{ElementRef, Html, Node, Selector};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -413,6 +415,82 @@ impl Manager {
         Ok(raw)
     }
 
+    pub(super) fn hexium_download_archive(
+        &self,
+        slug: &str,
+        full_name: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(InstalledMod, tempfile::NamedTempFile), String> {
+        let (index, _) = self.hexium_catalog(slug, true)?;
+        let package = index
+            .get_package_by_full_name(full_name)
+            .ok_or("This mod is no longer listed on Hexium")?;
+        let version = package
+            .latest_version()
+            .ok_or("This Hexium mod has no downloadable version")?;
+        let url = version
+            .download_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .ok_or("This Hexium mod has no download URL")?;
+        let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid Hexium download URL")?;
+        if parsed.scheme() != "https" {
+            return Err("Hexium downloads require HTTPS".into());
+        }
+        if crate::http::network_disabled() {
+            return Err("Mod networking is disabled".into());
+        }
+        let mut response = providers::http()?
+            .get(url)
+            .timeout(Duration::from_secs(300))
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("Hexium download failed: {e}"))?;
+        if response.url().scheme() != "https" {
+            return Err("Hexium download redirected away from HTTPS".into());
+        }
+        const MAX: u64 = 1024 * 1024 * 1024;
+        if response.content_length().is_some_and(|bytes| bytes > MAX) {
+            return Err("Hexium archive exceeds 1 GiB".into());
+        }
+        use std::io::{Read, Write};
+        let mut archive = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+        let mut buffer = [0; 64 * 1024];
+        let mut total = 0;
+        loop {
+            if cancelled() {
+                return Err("Mod installation cancelled".into());
+            }
+            let bytes = response.read(&mut buffer).map_err(|e| e.to_string())?;
+            if bytes == 0 {
+                break;
+            }
+            total += bytes as u64;
+            if total > MAX {
+                return Err("Hexium archive exceeds 1 GiB".into());
+            }
+            archive
+                .write_all(&buffer[..bytes])
+                .map_err(|e| e.to_string())?;
+        }
+        if total == 0 {
+            return Err("Hexium returned an empty archive".into());
+        }
+        let owner = full_name.split_once('-').map_or("", |(o, _)| o);
+        let installed = InstalledMod {
+            id: format!("hexium:{slug}:{full_name}"),
+            name: package.name.clone().unwrap_or_else(|| full_name.into()),
+            owner: owner.into(),
+            version: version.version_number.clone().unwrap_or_default(),
+            enabled: true,
+            local: false,
+            dependencies: Vec::new(),
+            automatic: false,
+            hexium: true,
+        };
+        Ok((installed, archive))
+    }
+
     pub(super) fn hexium_details(
         &self,
         game: &LibraryGame,
@@ -433,8 +511,324 @@ impl Manager {
             .clone()
             .filter(|u| !u.is_empty())
             .unwrap_or_else(|| page_url(slug, full_name));
-        self.thunderstore_like_details(game, slug, id, full_name, HOST, page, &package)
+        let qualify = explicit_slug.is_some();
+        let (details, compatibility) = std::thread::scope(|scope| {
+            let compat = scope.spawn(|| {
+                self.hexium_compatibility(slug, qualify, &page, &index, &package)
+            });
+            let details = self.thunderstore_like_details(
+                game,
+                slug,
+                id,
+                full_name,
+                HOST,
+                page.clone(),
+                &package,
+            );
+            (details, compat.join().unwrap_or_default())
+        });
+        let mut details = details?;
+        if !compatibility.is_empty()
+            && let Some(meta) = details.mod_metadata.as_mut()
+        {
+            meta.compatibility = compatibility;
+        }
+        Ok(details)
     }
+
+    fn hexium_compatibility(
+        &self,
+        slug: &str,
+        qualify_community: bool,
+        page: &str,
+        index: &PackageIndex,
+        package: &thunderstore_engine::models::Package,
+    ) -> Vec<ModCompatibilityGroup> {
+        if is_hexium_page_url(page)
+            && let Ok(Value::String(html)) = self.provider_json_inner(page, false, true, || {
+                providers::html(page).map(Value::String)
+            })
+        {
+            return parse_compatibility(&html, page, slug, qualify_community);
+        }
+        fallback_compatibility(slug, qualify_community, index, package)
+    }
+}
+
+fn selector(value: &str) -> Selector {
+    Selector::parse(value).expect("valid Hexium selector")
+}
+
+fn is_hexium_page_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed
+            .host_str()
+            .is_some_and(|host| host.eq_ignore_ascii_case("hexium.gg") || host.to_ascii_lowercase().ends_with(".hexium.gg"))
+}
+
+fn normalized_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn element_text(element: ElementRef<'_>) -> String {
+    normalized_text(&element.text().collect::<String>())
+}
+
+fn heading_text(heading: ElementRef<'_>) -> String {
+    let mut parts = Vec::new();
+    for child in heading.children() {
+        match child.value() {
+            Node::Text(text) => parts.push(text.text.to_string()),
+            Node::Element(el) => {
+                if el.classes().any(|c| c == "rr-count") {
+                    continue;
+                }
+                if let Some(child_ref) = ElementRef::wrap(child) {
+                    let inner = element_text(child_ref);
+                    if !inner.is_empty() {
+                        parts.push(inner);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    normalized_text(&parts.join(" "))
+}
+
+fn looks_like_version(segment: &str) -> bool {
+    segment.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && segment.contains('.')
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+fn hexium_mod_id_from_url(url: &str, slug: &str, qualify_community: bool) -> Option<String> {
+    if !is_hexium_page_url(url) {
+        return None;
+    }
+    let parsed = reqwest::Url::parse(url).ok()?;
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    if segments.len() == 3 && segments[0] == "mods" {
+        let full_name = format!("{}-{}", segments[1], segments[2]);
+        Some(if qualify_community {
+            format!("hexium:{slug}:{full_name}")
+        } else {
+            format!("hexium:{full_name}")
+        })
+    } else {
+        None
+    }
+}
+
+fn required_note(qualify_community: bool) -> String {
+    if qualify_community {
+        "Required for this mod to work.".into()
+    } else {
+        "Installed automatically when installing this mod.".into()
+    }
+}
+
+fn parse_compatibility(
+    html: &str,
+    page: &str,
+    slug: &str,
+    qualify_community: bool,
+) -> Vec<ModCompatibilityGroup> {
+    let doc = Html::parse_document(html);
+    let group_sel = selector("#fn-compat details.rr-group");
+    let heading_sel = selector("summary .rr-h");
+    let note_sel = selector("summary .rr-note");
+    let row_sel = selector("li.rr-row");
+    let link_sel = selector(".rr-name a");
+    let name_sel = selector(".rr-name");
+    let meta_sel = selector(".rr-meta");
+    let base_url = reqwest::Url::parse(page).ok();
+
+    let mut groups = Vec::new();
+    for group in doc.select(&group_sel) {
+        let kind = if group.value().classes().any(|c| c == "rr-group--required") {
+            ModCompatibilityKind::Required
+        } else if group.value().classes().any(|c| c == "rr-group--optional") {
+            ModCompatibilityKind::Optional
+        } else if group.value().classes().any(|c| c == "rr-group--conflict") {
+            ModCompatibilityKind::Conflict
+        } else {
+            ModCompatibilityKind::Other
+        };
+        let mut title = group
+            .select(&heading_sel)
+            .next()
+            .map(heading_text)
+            .unwrap_or_default();
+        if title.is_empty() {
+            title = match kind {
+                ModCompatibilityKind::Required => "Required",
+                ModCompatibilityKind::Optional => "Pairs well with",
+                ModCompatibilityKind::Conflict => "Incompatible with",
+                ModCompatibilityKind::Other => "Related",
+            }
+            .into();
+        }
+        let mut note = group
+            .select(&note_sel)
+            .next()
+            .map(element_text)
+            .unwrap_or_default();
+        if kind == ModCompatibilityKind::Required && note.to_ascii_lowercase().contains("gale") {
+            note = required_note(qualify_community);
+        }
+
+        let mut items = Vec::new();
+        for row in group.select(&row_sel) {
+            let (raw_name, url, mut mod_id) = if let Some(link) = row.select(&link_sel).next() {
+                let raw_name = element_text(link);
+                let url = link
+                    .value()
+                    .attr("href")
+                    .and_then(|href| {
+                        base_url
+                            .as_ref()
+                            .and_then(|base| base.join(href).ok())
+                            .map(|u| u.to_string())
+                            .or_else(|| Some(href.to_owned()))
+                    })
+                    .filter(|u| safe_url(u));
+                let mod_id = url
+                    .as_deref()
+                    .and_then(|u| hexium_mod_id_from_url(u, slug, qualify_community));
+                (raw_name, url, mod_id)
+            } else if let Some(name_el) = row.select(&name_sel).next() {
+                (element_text(name_el), None, None)
+            } else {
+                continue;
+            };
+            if raw_name.is_empty() {
+                continue;
+            }
+            let display_name = if url.is_some() || !raw_name.contains('.') {
+                raw_name.replace('_', " ")
+            } else {
+                raw_name.clone()
+            };
+
+            let mut author = String::new();
+            let mut version = String::new();
+            let mut notes_parts = Vec::new();
+            if let Some(meta) = row.select(&meta_sel).next() {
+                let meta_text = meta.text().collect::<String>();
+                for part in meta_text.split('·').map(normalized_text) {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    if part.eq_ignore_ascii_case("not on hexium") {
+                        notes_parts.push(part);
+                    } else if !author.is_empty() && version.is_empty() && looks_like_version(&part)
+                    {
+                        version = part;
+                    } else if author.is_empty() && !looks_like_version(&part) {
+                        author = part;
+                    } else if version.is_empty() && looks_like_version(&part) {
+                        version = part;
+                    } else {
+                        notes_parts.push(part);
+                    }
+                }
+            }
+            if mod_id.is_none()
+                && !qualify_community
+                && !author.is_empty()
+                && !raw_name.contains('.')
+                && !raw_name.contains(char::is_whitespace)
+                && !author.contains(char::is_whitespace)
+            {
+                mod_id = Some(format!("{author}-{raw_name}"));
+            }
+
+            items.push(ModCompatibilityItem {
+                name: display_name,
+                author,
+                version,
+                notes: notes_parts.join(" · "),
+                url,
+                mod_id,
+            });
+        }
+        if !items.is_empty() {
+            groups.push(ModCompatibilityGroup {
+                kind,
+                title,
+                note,
+                items,
+            });
+        }
+    }
+    groups
+}
+
+fn fallback_compatibility(
+    slug: &str,
+    qualify_community: bool,
+    index: &PackageIndex,
+    package: &thunderstore_engine::models::Package,
+) -> Vec<ModCompatibilityGroup> {
+    let Some(version) = package.latest_version() else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for dep in &version.dependencies {
+        let Some((owner, rest)) = dep.split_once('-') else {
+            continue;
+        };
+        let Some((name, dep_ver)) = rest.split_once('-') else {
+            continue;
+        };
+        if slug == "valheim" && name.eq_ignore_ascii_case("BepInExPack_Valheim") {
+            continue;
+        }
+        let full_name = format!("{owner}-{name}");
+        let listed = index.get_package_by_full_name(&full_name);
+        let url = listed.as_ref().map(|pkg| {
+            pkg.package_url
+                .clone()
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| page_url(slug, &full_name))
+        });
+        let mod_id = if listed.is_some() {
+            Some(if qualify_community {
+                format!("hexium:{slug}:{full_name}")
+            } else {
+                format!("hexium:{full_name}")
+            })
+        } else {
+            (!qualify_community).then(|| full_name.clone())
+        };
+        items.push(ModCompatibilityItem {
+            name: name.replace('_', " "),
+            author: owner.into(),
+            version: dep_ver.into(),
+            notes: if listed.is_none() {
+                "Not on Hexium".into()
+            } else {
+                String::new()
+            },
+            url,
+            mod_id,
+        });
+    }
+    if items.is_empty() {
+        return Vec::new();
+    }
+    vec![ModCompatibilityGroup {
+        kind: ModCompatibilityKind::Required,
+        title: "Required".into(),
+        note: required_note(qualify_community),
+        items,
+    }]
 }
 
 #[cfg(test)]
@@ -566,5 +960,158 @@ mod tests {
         assert_eq!(comms.len(), 3);
         assert_eq!(comms[0].identifier, "kenshi");
         assert_eq!(comms[1].identifier, "sfoy");
+    }
+
+    #[test]
+    fn parses_hexium_compatibility_groups_and_items() {
+        let html = r#"
+            <section id="fn-compat" class="op-section">
+                <h2 class="op-h">Compatibility</h2>
+                <div class="modl-card">
+                    <details class="rr-group rr-group--required">
+                        <summary class="rr-sum">
+                            <h3 class="rr-h">Required <span class="rr-count">2</span></h3>
+                            <span class="rr-note">Install these too — Gale pulls them in for you.</span>
+                        </summary>
+                        <ul class="rr-rows">
+                            <li class="rr-row">
+                                <span class="rr-text">
+                                    <span class="rr-name"><a href="/mods/ValheimModding/Jotunn">Jotunn</a></span>
+                                    <span class="rr-meta">ValheimModding <span class="rr-sep">·</span>2.30.2</span>
+                                </span>
+                            </li>
+                            <li class="rr-row">
+                                <span class="rr-text">
+                                    <span class="rr-name"><span class="mod-related-unlinked">REPOLib</span></span>
+                                    <span class="rr-meta">Zehs <span class="rr-sep">·</span>4.4.0 <span class="rr-sep">·</span>Not on Hexium</span>
+                                </span>
+                            </li>
+                        </ul>
+                    </details>
+                    <details class="rr-group rr-group--optional">
+                        <summary class="rr-sum">
+                            <h3 class="rr-h">Pairs well with <span class="rr-count">1</span></h3>
+                            <span class="rr-note">Not required, but they work well together.</span>
+                        </summary>
+                        <ul class="rr-rows">
+                            <li class="rr-row">
+                                <span class="rr-text">
+                                    <span class="rr-name"><a href="/mods/Dreanegade/Artisan_Mastery">Artisan_Mastery</a></span>
+                                    <span class="rr-meta">Dreanegade <span class="rr-sep">·</span>1.1.2</span>
+                                </span>
+                            </li>
+                        </ul>
+                    </details>
+                    <details class="rr-group rr-group--conflict">
+                        <summary class="rr-sum">
+                            <h3 class="rr-h">Incompatible with <span class="rr-count">2</span></h3>
+                            <span class="rr-note">Do not run these in the same profile.</span>
+                        </summary>
+                        <ul class="rr-rows">
+                            <li class="rr-row">
+                                <span class="rr-text">
+                                    <span class="rr-name"><span class="mod-related-unlinked">aedenthorn.CraftFromContainers</span></span>
+                                    <span class="rr-meta"><span class="rr-sep">·</span>Not on Hexium</span>
+                                </span>
+                            </li>
+                            <li class="rr-row">
+                                <span class="rr-text">
+                                    <span class="rr-name"><a href="/mods/HauseMeister/Craft_From_Containers_Redux">Craft_From_Containers_Redux</a></span>
+                                    <span class="rr-meta">HauseMeister</span>
+                                </span>
+                            </li>
+                        </ul>
+                    </details>
+                </div>
+            </section>
+        "#;
+        let groups = parse_compatibility(
+            html,
+            "https://valheim.hexium.gg/mods/Azumatt/AzuCraftyBoxes",
+            "valheim",
+            false,
+        );
+        assert_eq!(groups.len(), 3);
+
+        assert_eq!(groups[0].kind, ModCompatibilityKind::Required);
+        assert_eq!(groups[0].title, "Required");
+        assert!(!groups[0].note.contains("Gale"));
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(groups[0].items[0].name, "Jotunn");
+        assert_eq!(groups[0].items[0].author, "ValheimModding");
+        assert_eq!(groups[0].items[0].version, "2.30.2");
+        assert_eq!(
+            groups[0].items[0].url.as_deref(),
+            Some("https://valheim.hexium.gg/mods/ValheimModding/Jotunn")
+        );
+        assert_eq!(
+            groups[0].items[0].mod_id.as_deref(),
+            Some("hexium:ValheimModding-Jotunn")
+        );
+        assert_eq!(groups[0].items[1].name, "REPOLib");
+        assert_eq!(groups[0].items[1].author, "Zehs");
+        assert_eq!(groups[0].items[1].version, "4.4.0");
+        assert_eq!(groups[0].items[1].notes, "Not on Hexium");
+        assert_eq!(groups[0].items[1].url, None);
+        assert_eq!(groups[0].items[1].mod_id.as_deref(), Some("Zehs-REPOLib"));
+
+        assert_eq!(groups[1].kind, ModCompatibilityKind::Optional);
+        assert_eq!(groups[1].title, "Pairs well with");
+        assert_eq!(groups[1].items[0].name, "Artisan Mastery");
+        assert_eq!(
+            groups[1].items[0].mod_id.as_deref(),
+            Some("hexium:Dreanegade-Artisan_Mastery")
+        );
+
+        assert_eq!(groups[2].kind, ModCompatibilityKind::Conflict);
+        assert_eq!(groups[2].title, "Incompatible with");
+        assert_eq!(groups[2].items[0].name, "aedenthorn.CraftFromContainers");
+        assert_eq!(groups[2].items[0].author, "");
+        assert_eq!(groups[2].items[0].notes, "Not on Hexium");
+        assert_eq!(groups[2].items[0].mod_id, None);
+        assert_eq!(groups[2].items[1].name, "Craft From Containers Redux");
+        assert_eq!(groups[2].items[1].author, "HauseMeister");
+        assert_eq!(groups[2].items[1].version, "");
+        assert_eq!(
+            groups[2].items[1].mod_id.as_deref(),
+            Some("hexium:HauseMeister-Craft_From_Containers_Redux")
+        );
+
+        let discovery_groups = parse_compatibility(
+            html,
+            "https://kenshi.hexium.gg/mods/Author/Mod",
+            "kenshi",
+            true,
+        );
+        assert_eq!(
+            discovery_groups[0].items[0].mod_id.as_deref(),
+            Some("hexium:kenshi:ValheimModding-Jotunn")
+        );
+        assert_eq!(discovery_groups[0].items[1].mod_id, None);
+    }
+
+    #[test]
+    fn fallback_compatibility_builds_required_group_and_skips_assumed_bepinex() {
+        let mut pkg = sample_package("Author-Mod", "1.0.0", "https://cdn.hexium.gg/a.zip");
+        pkg.versions[0].dependencies = vec![
+            "denikson-BepInExPack_Valheim-5.4.2360".into(),
+            "ValheimModding-Jotunn-2.30.2".into(),
+            "External-Lib-0.5.0".into(),
+        ];
+        let dep = sample_package("ValheimModding-Jotunn", "2.30.2", "https://cdn.hexium.gg/j.zip");
+        let index = PackageIndex::from(vec![pkg.clone(), dep]);
+        let groups = fallback_compatibility("valheim", false, &index, &pkg);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, ModCompatibilityKind::Required);
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(groups[0].items[0].name, "Jotunn");
+        assert_eq!(
+            groups[0].items[0].mod_id.as_deref(),
+            Some("hexium:ValheimModding-Jotunn")
+        );
+        assert_eq!(groups[0].items[0].notes, "");
+        assert_eq!(groups[0].items[1].name, "Lib");
+        assert_eq!(groups[0].items[1].notes, "Not on Hexium");
+        assert_eq!(groups[0].items[1].mod_id.as_deref(), Some("External-Lib"));
     }
 }

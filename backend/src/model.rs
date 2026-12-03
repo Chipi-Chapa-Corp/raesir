@@ -166,6 +166,10 @@ pub struct LibraryGame {
     pub is_game: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mods: Option<crate::mods::Summary>,
+    /// Mods installed in the game folder need a script extender, DLL overrides
+    /// or launch switches that Play does not provide.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub modded_launch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_play_history: Option<SteamPlayHistory>,
 }

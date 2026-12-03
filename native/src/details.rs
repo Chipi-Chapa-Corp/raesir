@@ -69,6 +69,7 @@ pub struct DetailsPage {
     media_scroll: ScrollHandle,
     strip_bounds: Rc<Cell<Bounds<Pixels>>>,
     about_expanded: bool,
+    compat_expanded: HashSet<usize>,
     review_state: reviews::State,
     filter_menu: Option<(usize, usize)>,
     filter_bounds: [Rc<Cell<Bounds<Pixels>>>; 6],
@@ -140,6 +141,7 @@ impl DetailsPage {
             media_scroll: ScrollHandle::new(),
             strip_bounds: Rc::new(Cell::new(Bounds::default())),
             about_expanded: false,
+            compat_expanded: HashSet::new(),
             review_state: reviews::State::new(cx),
             filter_menu: None,
             filter_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
@@ -203,6 +205,7 @@ impl DetailsPage {
     ) {
         let backend = self.backend.clone();
         self.loading = true;
+        self.compat_expanded.clear();
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -1449,7 +1452,7 @@ impl DetailsPage {
         }
         let show_modded = play_button.is_none()
             && working.is_none()
-            && self.game.mods.as_ref().is_some_and(|m| m.launchable);
+            && (self.game.modded_launch || self.game.mods.as_ref().is_some_and(|m| m.launchable));
         if show_modded {
             let owner = self.owner.clone();
             let key = self.game.key.clone();
@@ -1712,7 +1715,7 @@ impl Render for DetailsPage {
             if let Some(metadata) = data
                 .mod_metadata
                 .as_ref()
-                .filter(|m| !m.requirements.is_empty())
+                .filter(|m| !m.requirements.is_empty() && m.compatibility.is_empty())
             {
                 body = body.child(
                     panel().child(heading("Mod requirements")).children(
@@ -1747,6 +1750,13 @@ impl Render for DetailsPage {
                             }),
                     ),
                 );
+            }
+            if let Some(metadata) = data
+                .mod_metadata
+                .as_ref()
+                .filter(|m| !m.compatibility.is_empty())
+            {
+                body = body.child(self.mod_compatibility(&metadata.compatibility, cx));
             }
             if self.mod_context.is_none() || !data.media.is_empty() {
                 body = body.child(self.gallery(data, window, cx));

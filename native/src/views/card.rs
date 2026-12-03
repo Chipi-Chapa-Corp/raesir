@@ -78,7 +78,6 @@ pub(crate) struct ArtworkCard {
     pub title: String,
     pub cover: Option<Arc<RenderImage>>,
     pub dimmed: bool,
-    pub installed: bool,
 }
 
 impl ArtworkCard {
@@ -160,17 +159,6 @@ impl ArtworkCard {
                                 .size(rems(3.))
                                 .text_color(rgb(0x777b7a)),
                         ),
-                )
-            })
-            .when(self.installed, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .bottom(px(zoom * 1.1 + overlap))
-                        .left(rems(0.8))
-                        .size(rems(0.3))
-                        .rounded_full()
-                        .bg(rgb(0x9ff4bc)),
                 )
             })
             .when_some(actions, |d, actions| {

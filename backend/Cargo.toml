@@ -39,6 +39,7 @@ tungstenite = { version = "0.30", default-features = false, features = ["handsha
 base64 = "0.22"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
+lz4_flex = "0.14"
 modde-core = { git = "https://github.com/caniko/modde-rs.git", rev = "24b161698abfb3c1aae76f71264b8ccd94d7ffe1", default-features = false }
 modde-games = { git = "https://github.com/caniko/modde-rs.git", rev = "24b161698abfb3c1aae76f71264b8ccd94d7ffe1", default-features = false, features = ["all-games"] }
 

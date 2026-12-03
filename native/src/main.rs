@@ -544,7 +544,8 @@ impl Launcher {
         let installed = g.installed(scope, self.host);
         let installed_here = installed == 1;
         let playable = installed_here && g.source.launch.is_some();
-        let modded = playable && g.source.mods.as_ref().is_some_and(|m| m.launchable);
+        let modded = playable
+            && (g.source.modded_launch || g.source.mods.as_ref().is_some_and(|m| m.launchable));
         let installable = scope != 2 && raesir_backend::actions::can_install(&g.source);
         let play_button = (scope != 2)
             .then(|| self.play_button(&g.source.key))
@@ -736,7 +737,6 @@ impl Launcher {
             title: g.title.clone(),
             cover: g.card_poster.clone(),
             dimmed: !installed_here,
-            installed: installed_here,
         }
         .render(("poster", i), Some(badges), actions, self.zoom)
         .id(("card", i))

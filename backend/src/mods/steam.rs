@@ -21,6 +21,14 @@ pub(super) enum Request {
         #[serde(default)]
         installed_at: Option<PathBuf>,
     },
+    WorkshopSubscribe {
+        appid: u32,
+        item: u64,
+    },
+    WorkshopUnsubscribe {
+        appid: u32,
+        item: u64,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -58,19 +66,42 @@ pub(crate) fn launch_app(
     .map(|_| ())
 }
 
+pub(crate) fn workshop_subscribe(
+    root: &Path,
+    appid: u32,
+    item: u64,
+    subscribe: bool,
+) -> Result<(), Error> {
+    let request = if subscribe {
+        Request::WorkshopSubscribe { appid, item }
+    } else {
+        Request::WorkshopUnsubscribe { appid, item }
+    };
+    call(root, request).map(|_| ())
+}
+
 pub(super) fn call(root: &Path, request: Request) -> Result<Option<String>, Error> {
     let unavailable = |e: std::io::Error| Error::Unavailable(e.to_string());
     let input = tempfile::NamedTempFile::new().map_err(unavailable)?;
     crate::storage::write_json(input.path(), &request).map_err(Error::Unavailable)?;
     let output = tempfile::NamedTempFile::new().map_err(unavailable)?;
-    let mut child = Command::new(std::env::current_exe().map_err(unavailable)?)
+    let mut command = Command::new(std::env::current_exe().map_err(unavailable)?);
+    command
         .arg("--steam-mods")
         .arg(root)
         .arg(input.path())
         .arg(output.path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    if let Request::WorkshopSubscribe { appid, .. } | Request::WorkshopUnsubscribe { appid, .. } =
+        &request
+    {
+        command
+            .env("SteamAppId", appid.to_string())
+            .env("SteamGameId", appid.to_string());
+    }
+    let mut child = command
         .spawn()
         .map_err(|e| Error::Unavailable(format!("Could not start the Steam launch helper: {e}")))?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -288,6 +319,71 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
                 // command-line launcher. Steam owns the runtime and process.
                 if method::<Launch>(manager, 2)(manager, &game_id, 0, 300, args.as_ptr()) == 0 {
                     return Err(Error::Failed("Steam rejected the game launch".into()));
+                }
+                return Ok(None);
+            }
+            Request::WorkshopSubscribe { appid, item }
+            | Request::WorkshopUnsubscribe { appid, item } => {
+                let subscribe = matches!(request, Request::WorkshopSubscribe { .. });
+                if appid == 0 || item == 0 {
+                    return Err(Error::Failed("Invalid Steam Workshop item".into()));
+                }
+                // Public, version-locked Steamworks interfaces (SteamClient017,
+                // SteamUtils007, STEAMUGC_INTERFACE_VERSION003).
+                type GetUtils = unsafe extern "C" fn(Object, i32, *const c_char) -> Object;
+                type GetUgc = unsafe extern "C" fn(Object, i32, i32, *const c_char) -> Object;
+                let utils = method::<GetUtils>(client, 9)(
+                    client,
+                    session.pipe,
+                    c"SteamUtils007".as_ptr(),
+                );
+                let ugc = method::<GetUgc>(client, 26)(
+                    client,
+                    session.user,
+                    session.pipe,
+                    c"STEAMUGC_INTERFACE_VERSION003".as_ptr(),
+                );
+                if utils.is_null() || ugc.is_null() {
+                    return Err(Error::Unavailable(
+                        "Steam's Workshop interface is unavailable".into(),
+                    ));
+                }
+                let bound_app = method::<unsafe extern "C" fn(Object) -> u32>(utils, 9)(utils);
+                if bound_app != appid {
+                    return Err(Error::Unavailable(
+                        "Steam did not bind the Workshop session to this game".into(),
+                    ));
+                }
+                type SubFn = unsafe extern "C" fn(Object, u64) -> u64;
+                let slot = if subscribe { 25 } else { 26 };
+                let api_call = method::<SubFn>(ugc, slot)(ugc, item);
+                if api_call == 0 {
+                    return Err(Error::Failed(
+                        "Steam rejected the Workshop subscription change".into(),
+                    ));
+                }
+                type RunFrame = unsafe extern "C" fn(Object);
+                type IsCompleted = unsafe extern "C" fn(Object, u64, *mut bool) -> bool;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut failed = false;
+                let mut completed = false;
+                while Instant::now() < deadline {
+                    method::<RunFrame>(client, 19)(client);
+                    if method::<IsCompleted>(utils, 11)(utils, api_call, &mut failed) {
+                        completed = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if !completed {
+                    return Err(Error::Failed(
+                        "Timed out waiting for Steam to update the Workshop subscription".into(),
+                    ));
+                }
+                if failed {
+                    return Err(Error::Failed(
+                        "Steam could not update the Workshop subscription".into(),
+                    ));
                 }
                 return Ok(None);
             }

@@ -206,6 +206,7 @@ impl Manager {
             let comments = self.gamebanana_posts(listing, id, false, &data);
             (updates.join().unwrap_or_default(), comments)
         });
+        let compatibility = gamebanana_compatibility(&data["_aRequirements"]);
         Ok(Details {
             key: listing.key(id),
             title: name.into(),
@@ -222,6 +223,7 @@ impl Manager {
                     data.get("_tsDateUpdated")
                         .unwrap_or(&data["_tsDateModified"]),
                 ),
+                compatibility,
                 likes: data["_nLikeCount"].as_u64(),
                 downloads: data["_nDownloadCount"].as_u64(),
                 views: data["_nViewCount"].as_u64(),
@@ -303,16 +305,106 @@ impl Manager {
         Ok(listing_files(&data))
     }
 
+    pub(super) fn gamebanana_files_for_game(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+    ) -> Result<Vec<ModFile>, String> {
+        let game_id = self
+            .gamebanana_game(game, false)?
+            .ok_or("GameBanana does not list this game")?;
+        let data = self.gamebanana_listing_for_game(package, game_id, false)?;
+        Ok(listing_files(&data))
+    }
+
     pub(super) fn deadlock_download(
         &self,
         package: &str,
         file: u64,
         cancelled: impl Fn() -> bool,
     ) -> Result<(InstalledMod, tempfile::NamedTempFile), String> {
-        let data = self.deadlock_listing(package, true)?;
+        let (pkg, _, archive) = self.download_for_game_id(package, DEADLOCK, file, cancelled)?;
+        Ok((pkg, archive))
+    }
+
+    pub(super) fn gamebanana_download_for_game(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+        file: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(InstalledMod, Option<String>, tempfile::NamedTempFile), String> {
+        let game_id = self
+            .gamebanana_game(game, false)?
+            .ok_or("GameBanana does not list this game")?;
+        self.download_for_game_id(package, game_id, file, cancelled)
+    }
+
+    pub(super) fn gamebanana_latest_file_revision(
+        &self,
+        package: &str,
+        file: u64,
+    ) -> Result<Option<(u64, String, String)>, String> {
+        let (listing, id) = listing_id(package)?;
+        let data = self.gamebanana_listing(listing, id, true)?;
+        let files = data["_aFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|f| f["_idRow"].as_u64().is_some())
+            .collect::<Vec<_>>();
+        let chosen = files
+            .iter()
+            .find(|f| f["_idRow"].as_u64() == Some(file))
+            .copied()
+            .or_else(|| (files.len() == 1).then(|| files[0]));
+        let Some(chosen) = chosen else {
+            return Ok(None);
+        };
+        let fid = chosen["_idRow"].as_u64().unwrap_or(file);
+        let revision = chosen["_sMd5Checksum"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                chosen["_tsDateAdded"]
+                    .as_u64()
+                    .filter(|&v| v > 0)
+                    .map(|v| v.to_string())
+            })
+            .unwrap_or_else(|| fid.to_string());
+        let version = string(&data["_sVersion"]).to_owned();
+        Ok(Some((fid, revision, version)))
+    }
+
+    fn download_for_game_id(
+        &self,
+        package: &str,
+        game_id: u64,
+        file: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(InstalledMod, Option<String>, tempfile::NamedTempFile), String> {
+        let data = self.gamebanana_listing_for_game(package, game_id, true)?;
         if !listing_files(&data).iter().any(|option| option.id == file) {
-            return Err("This file is unavailable for the selected Deadlock mod".into());
+            return Err("This file is unavailable for the selected GameBanana mod".into());
         }
+        let revision = data["_aFiles"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|f| f["_idRow"].as_u64() == Some(file))
+            .and_then(|f| {
+                f["_sMd5Checksum"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        f["_tsDateAdded"]
+                            .as_u64()
+                            .filter(|&v| v > 0)
+                            .map(|v| v.to_string())
+                    })
+            });
         if crate::http::network_disabled() {
             return Err("Mod networking is disabled".into());
         }
@@ -379,16 +471,25 @@ impl Manager {
             automatic: false,
             hexium: false,
         };
-        Ok((package, archive))
+        Ok((package, revision, archive))
     }
 
     fn deadlock_listing(&self, package: &str, refresh: bool) -> Result<Value, String> {
+        self.gamebanana_listing_for_game(package, DEADLOCK, refresh)
+    }
+
+    fn gamebanana_listing_for_game(
+        &self,
+        package: &str,
+        expected_game: u64,
+        refresh: bool,
+    ) -> Result<Value, String> {
         let (listing, id) = listing_id(package)?;
         let data = self.gamebanana_listing(listing, id, refresh)?;
-        if data["_aGame"]["_idRow"].as_u64() != Some(DEADLOCK)
+        if data["_aGame"]["_idRow"].as_u64() != Some(expected_game)
             || data["_idRow"].as_u64() != Some(id)
         {
-            return Err("This GameBanana listing does not belong to Deadlock".into());
+            return Err("This GameBanana listing does not belong to this game".into());
         }
         Ok(data)
     }
@@ -409,6 +510,63 @@ impl Manager {
                 Ok(providers::http()?.get(url).timeout(Duration::from_secs(10)))
             })
         })
+    }
+}
+
+fn gamebanana_compatibility(value: &Value) -> Vec<crate::details::ModCompatibilityGroup> {
+    use crate::details::{
+        ModCompatibilityGroup, ModCompatibilityItem, ModCompatibilityKind, safe_url,
+    };
+    let mut items = Vec::new();
+    for entry in value.as_array().into_iter().flatten() {
+        let Some(pair) = entry.as_array() else {
+            continue;
+        };
+        let Some(name) = pair
+            .first()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let url = pair
+            .get(1)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| safe_url(u))
+            .map(str::to_owned);
+        let mod_id = url.as_deref().and_then(|u| {
+            let parsed = reqwest::Url::parse(u).ok()?;
+            if !matches!(parsed.host_str(), Some("gamebanana.com" | "www.gamebanana.com")) {
+                return None;
+            }
+            let segs: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+            match segs.as_slice() {
+                [kind @ ("mods" | "sounds"), id] => {
+                    id.parse::<u64>().ok().map(|id| format!("gamebanana:{kind}:{id}"))
+                }
+                _ => None,
+            }
+        });
+        items.push(ModCompatibilityItem {
+            name: name.into(),
+            author: String::new(),
+            version: String::new(),
+            notes: String::new(),
+            url,
+            mod_id,
+        });
+    }
+    if items.is_empty() {
+        Vec::new()
+    } else {
+        vec![ModCompatibilityGroup {
+            kind: ModCompatibilityKind::Required,
+            title: "Required".into(),
+            note: String::new(),
+            items,
+        }]
     }
 }
 
@@ -546,5 +704,25 @@ mod tests {
         let files = listing_files(&data);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].id, 1559314);
+    }
+
+    #[test]
+    fn gamebanana_compatibility_resolves_in_app_and_external_requirements() {
+        let reqs = json!([
+            ["Base Mod", "https://gamebanana.com/mods/12345"],
+            ["ModLoader", "https://github.com/example/loader"]
+        ]);
+        let groups = gamebanana_compatibility(&reqs);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(
+            groups[0].items[0].mod_id.as_deref(),
+            Some("gamebanana:mods:12345")
+        );
+        assert_eq!(groups[0].items[1].mod_id, None);
+        assert_eq!(
+            groups[0].items[1].url.as_deref(),
+            Some("https://github.com/example/loader")
+        );
     }
 }

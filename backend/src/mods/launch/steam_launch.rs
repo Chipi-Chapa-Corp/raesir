@@ -154,6 +154,68 @@ impl Manager {
         Ok(self.monitor_steam_launch(game_dir, staged, lease, revision_lease))
     }
 
+    /// Start a game whose mods live in its folder through Steam, with the
+    /// script extender replacing the game's executable for this launch only.
+    pub(super) fn launch_steam_direct(
+        &self,
+        game: &LibraryGame,
+        game_dir: PathBuf,
+        plan: &direct::DirectPlan,
+        extra_args: &[String],
+        lease: GameLease,
+    ) -> Result<LaunchTask, String> {
+        let appid: u32 = game.id.parse().map_err(|_| "Invalid Steam app ID")?;
+        let installation = game
+            .installations
+            .iter()
+            .find(|i| i.os == Os::host() && matches!(i.state.as_str(), "installed" | "external"))
+            .ok_or("The game is not installed on this OS")?;
+        let root = wine_runtime::steam_client_root(Path::new(&installation.library))
+            .ok_or("Could not find the owning Steam client")?;
+        let mut args = plan.args.clone();
+        args.extend(extra_args.iter().cloned());
+        if let Some(loader) = &plan.loader {
+            args.push(format!("--raesir-loader={}", loader.display()));
+            args.extend(plan.swap.iter().map(|name| format!("--raesir-swap={name}")));
+        }
+        if let Some(overrides) = plan.dll_overrides() {
+            args.push(format!("--raesir-dll={overrides}"));
+        }
+        let staged = self.stage_dir(&game_dir);
+        restore_session(&staged)?;
+        fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+        let result = (|| {
+            let wrapper = root.join("raesir/wrappers/direct.sh");
+            write_direct_wrapper(&wrapper)?;
+            let original = steam::call(&root, Request::Read { appid })?;
+            let installed = wrap_options(original.as_deref().unwrap_or(""), &wrapper)?;
+            let session = SteamSession {
+                root: root.clone(),
+                appid,
+                original: original.clone(),
+                installed: installed.clone(),
+                profile: game_dir.clone(),
+                game_dir: game_dir.clone(),
+            };
+            crate::storage::write_json(&staged.join("steam.json"), &session)?;
+            steam::call(
+                &root,
+                Request::Set {
+                    appid,
+                    expected: original,
+                    value: Some(installed),
+                },
+            )?;
+            steam::launch_app(&root, appid, &args, None)?;
+            Ok::<_, String>(())
+        })();
+        if let Err(error) = result {
+            restore_session(&staged)?;
+            return Err(error);
+        }
+        Ok(self.monitor_steam_launch(game_dir, staged, lease, None))
+    }
+
     fn monitor_steam_launch(
         &self,
         game_dir: PathBuf,
@@ -326,6 +388,56 @@ exec "$@"
     write_script(path, &outer)
 }
 
+/// Steam launch-option wrapper for direct mod launches. It exports DLL
+/// overrides and replaces the first argument naming one of the game's
+/// executables with the script extender, like the common
+/// `"${@/SkyrimSELauncher.exe/skse64_loader.exe}"` launch option.
+fn write_direct_wrapper(path: &Path) -> Result<(), String> {
+    write_script(
+        path,
+        r#"#!/bin/sh
+RAESIR_LOADER=""
+RAESIR_SWAP="|"
+RAESIR_REMAINING=$#
+while [ "$RAESIR_REMAINING" -gt 0 ]; do
+  RAESIR_ARGUMENT="$1"
+  shift
+  RAESIR_REMAINING=$((RAESIR_REMAINING - 1))
+  case "$RAESIR_ARGUMENT" in
+    --raesir-loader=*) RAESIR_LOADER="${RAESIR_ARGUMENT#--raesir-loader=}" ;;
+    --raesir-swap=*) RAESIR_SWAP="$RAESIR_SWAP${RAESIR_ARGUMENT#--raesir-swap=}|" ;;
+    --raesir-dll=*)
+      WINEDLLOVERRIDES="${RAESIR_ARGUMENT#--raesir-dll=}${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+      export WINEDLLOVERRIDES
+      ;;
+    *) set -- "$@" "$RAESIR_ARGUMENT" ;;
+  esac
+done
+[ -n "$RAESIR_LOADER" ] || exec "$@"
+RAESIR_SWAPPED=""
+RAESIR_REMAINING=$#
+while [ "$RAESIR_REMAINING" -gt 0 ]; do
+  RAESIR_ARGUMENT="$1"
+  shift
+  RAESIR_REMAINING=$((RAESIR_REMAINING - 1))
+  RAESIR_NAME=$(printf '%s' "${RAESIR_ARGUMENT##*/}" | tr '[:upper:]' '[:lower:]')
+  if [ -z "$RAESIR_SWAPPED" ] && [ -n "$RAESIR_NAME" ]; then
+    case "$RAESIR_SWAP" in
+      *"|$RAESIR_NAME|"*)
+        set -- "$@" "$RAESIR_LOADER"
+        RAESIR_SWAPPED=1
+        continue
+        ;;
+    esac
+  fi
+  set -- "$@" "$RAESIR_ARGUMENT"
+done
+[ -n "$RAESIR_SWAPPED" ] || exit 78
+exec "$@"
+"#,
+    )
+}
+
 fn write_script(path: &Path, contents: &str) -> Result<(), String> {
     let parent = path.parent().ok_or("Wrapper path has no parent")?;
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -393,6 +505,52 @@ mod tests {
             .unwrap();
         assert_eq!(refused.status.code(), Some(78));
         assert!(refused.stdout.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_wrapper_swaps_the_launcher_for_the_script_extender() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrapper = dir.path().join("wrapper dir/direct.sh");
+        write_direct_wrapper(&wrapper).unwrap();
+        let proton = dir.path().join("proton");
+        write_script(&proton, "#!/bin/sh\nprintf '%s\\n' \"$WINEDLLOVERRIDES\" \"$@\"\n").unwrap();
+        let output = Command::new(&wrapper)
+            .arg(&proton)
+            .arg("waitforexitandrun")
+            .arg("/games/Skyrim Special Edition/SkyrimSELauncher.exe")
+            .arg("-forcesteamloader")
+            .arg("--raesir-loader=/games/Skyrim Special Edition/skse64_loader.exe")
+            .arg("--raesir-swap=skyrimse.exe")
+            .arg("--raesir-swap=skyrimselauncher.exe")
+            .arg("--raesir-dll=version=n,b")
+            .env_remove("WINEDLLOVERRIDES")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "version=n,b\nwaitforexitandrun\n/games/Skyrim Special Edition/skse64_loader.exe\n-forcesteamloader\n"
+        );
+        let unmatched = Command::new(&wrapper)
+            .arg(&proton)
+            .arg("Other.exe")
+            .arg("--raesir-loader=/x/skse64_loader.exe")
+            .arg("--raesir-swap=skyrimse.exe")
+            .output()
+            .unwrap();
+        assert_eq!(unmatched.status.code(), Some(78));
+        let passthrough = Command::new(&wrapper)
+            .arg(&proton)
+            .arg("Cyberpunk2077.exe")
+            .arg("-modded")
+            .env_remove("WINEDLLOVERRIDES")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&passthrough.stdout),
+            "\nCyberpunk2077.exe\n-modded\n"
+        );
     }
 
     #[cfg(unix)]

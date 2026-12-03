@@ -1,5 +1,9 @@
 use super::*;
-use raesir_backend::details::{ModPost, comments::CommentLink};
+use raesir_backend::details::{
+    ModCompatibilityGroup, ModCompatibilityKind, ModPost, comments::CommentLink,
+};
+
+const COMPAT_PREVIEW_LIMIT: usize = 6;
 
 impl DetailsPage {
     pub(super) fn mod_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -56,11 +60,16 @@ impl DetailsPage {
             let likes = match source.as_str() {
                 "Nexus Mods" => "Endorsements",
                 "Thunderstore" | "Hexium" => "Rating score",
+                "Steam Workshop" => "Favorites",
                 _ => "Likes",
+            };
+            let downloads = match source.as_str() {
+                "Steam Workshop" => "Subscribers",
+                _ => "Downloads",
             };
             for (glyph, label, count) in [
                 ("thumb-up", likes, meta.likes),
-                ("install", "Downloads", meta.downloads),
+                ("install", downloads, meta.downloads),
                 ("eye", "Views", meta.views),
             ] {
                 if let Some(count) = count {
@@ -100,7 +109,7 @@ impl DetailsPage {
             );
         } else {
             let unavailable = if context.id.starts_with("workshop:") {
-                "Installing this Workshop item requires a Steam subscription."
+                "Install this game in Steam on Linux to subscribe to Workshop items in-app."
             } else {
                 "In-app installation is unavailable for this game."
             };
@@ -175,6 +184,233 @@ impl DetailsPage {
             }
             .into_any_element()
         }
+    }
+
+    pub(super) fn mod_compatibility(
+        &self,
+        groups: &[ModCompatibilityGroup],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let browser = self
+            .mod_context
+            .as_ref()
+            .and_then(|context| context.browser.upgrade());
+        panel()
+            .child(heading("Compatibility"))
+            .children(groups.iter().enumerate().map(|(group_idx, group)| {
+                let (glyph, accent, border_rgba) = match group.kind {
+                    ModCompatibilityKind::Required => ("mods", 0x9ff4bc_u32, 0x9ff4bc28_u32),
+                    ModCompatibilityKind::Optional => ("thumb-up", 0x9fd8ff_u32, 0x9fd8ff28_u32),
+                    ModCompatibilityKind::Conflict => ("warning", 0xffcf70_u32, 0xffcf7038_u32),
+                    ModCompatibilityKind::Other => ("mods", 0xd8d8d8_u32, 0xffffff18_u32),
+                };
+                let expanded = self.compat_expanded.contains(&group_idx);
+                let visible_count = if expanded {
+                    group.items.len()
+                } else {
+                    group.items.len().min(COMPAT_PREVIEW_LIMIT)
+                };
+                let header = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(rems(0.55))
+                    .child(icon(glyph).size(rems(1.15)).text_color(rgb(accent)))
+                    .child(
+                        div()
+                            .text_size(rems(1.15))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(accent))
+                            .child(group.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .px(rems(0.5))
+                            .py(rems(0.1))
+                            .rounded(rems(99.))
+                            .bg(rgba(0xffffff14))
+                            .text_size(rems(0.85))
+                            .text_color(rgb(0xd8d8d8))
+                            .child(group.items.len().to_string()),
+                    )
+                    .when(!group.note.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(rems(0.95))
+                                .text_color(rgb(0xb5c9bf))
+                                .whitespace_normal()
+                                .child(group.note.clone()),
+                        )
+                    });
+                let rows = div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(rems(0.6))
+                    .children(group.items.iter().take(visible_count).enumerate().map(
+                        |(item_idx, item)| {
+                            let resolved = item
+                                .mod_id
+                                .as_deref()
+                                .and_then(|id| {
+                                    browser
+                                        .as_ref()
+                                        .and_then(|b| b.read(cx).resolve_related_mod(id))
+                                });
+                            let open_id = resolved
+                                .as_ref()
+                                .map(|(id, _)| id.clone())
+                                .or_else(|| item.mod_id.clone());
+                            let installed = resolved.as_ref().is_some_and(|(_, inst)| *inst);
+                            let external_url = item.url.clone();
+                            let clickable = open_id.is_some() || external_url.is_some();
+                            let external_only = open_id.is_none() && external_url.is_some();
+                            let meta = [&item.author, &item.version, &item.notes]
+                                .into_iter()
+                                .filter(|value| !value.is_empty())
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let is_conflict = group.kind == ModCompatibilityKind::Conflict;
+                            let card_bg = if is_conflict && installed {
+                                rgba(0xffcf7018)
+                            } else {
+                                rgba(0xffffff0a)
+                            };
+                            let card_border = if is_conflict && installed {
+                                rgba(0xffcf7070)
+                            } else {
+                                rgba(border_rgba)
+                            };
+                            let name_color = if is_conflict && clickable {
+                                rgb(0xffcf70)
+                            } else if clickable {
+                                rgb(0xf0f0f0)
+                            } else {
+                                rgb(0xd0d8d4)
+                            };
+                            let mut card = div()
+                                .id(("mod-compat", group_idx * 10_000 + item_idx))
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.2))
+                                .px(rems(0.95))
+                                .py(rems(0.65))
+                                .rounded(rems(0.9))
+                                .bg(card_bg)
+                                .border_1()
+                                .border_color(card_border)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(0.45))
+                                        .child(
+                                            div()
+                                                .text_size(rems(1.05))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(name_color)
+                                                .child(item.name.clone()),
+                                        )
+                                        .when(external_only, |d| {
+                                            d.child(
+                                                icon("external")
+                                                    .size(rems(0.9))
+                                                    .text_color(rgb(0xb5c9bf)),
+                                            )
+                                        })
+                                        .when(installed, |d| {
+                                            let (badge_icon, badge_color, badge_bg) = if is_conflict
+                                            {
+                                                ("warning", 0xffcf70_u32, 0xffcf7024_u32)
+                                            } else {
+                                                ("check", 0x9ff4bc_u32, 0x9ff4bc1f_u32)
+                                            };
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(rems(0.25))
+                                                    .px(rems(0.45))
+                                                    .py(rems(0.1))
+                                                    .rounded(rems(99.))
+                                                    .bg(rgba(badge_bg))
+                                                    .text_size(rems(0.8))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(badge_color))
+                                                    .child(
+                                                        icon(badge_icon)
+                                                            .size(rems(0.8))
+                                                            .text_color(rgb(badge_color)),
+                                                    )
+                                                    .child("Installed"),
+                                            )
+                                        }),
+                                )
+                                .when(!meta.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(rems(0.92))
+                                            .text_color(rgb(0xb5c9bf))
+                                            .child(meta),
+                                    )
+                                });
+                            if clickable {
+                                let browser = browser.clone();
+                                let item_name = item.name.clone();
+                                card = card
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(0xffffff16)))
+                                    .on_click(move |_, window, cx| {
+                                        if let (Some(target), Some(browser)) = (&open_id, &browser)
+                                        {
+                                            let url = external_url.clone();
+                                            browser.update(cx, |browser, cx| {
+                                                browser.open_related_mod(
+                                                    target,
+                                                    &item_name,
+                                                    url,
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        } else if let Some(url) = &external_url {
+                                            open_comment_link(url, cx);
+                                        }
+                                    });
+                            }
+                            card
+                        },
+                    ));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.65))
+                    .when(group_idx > 0, |d| {
+                        d.pt(rems(0.85))
+                            .border_t_1()
+                            .border_color(rgba(0xffffff14))
+                    })
+                    .child(header)
+                    .child(rows)
+                    .when(group.items.len() > COMPAT_PREVIEW_LIMIT, |d| {
+                        let label = if expanded {
+                            "Show fewer".to_owned()
+                        } else {
+                            format!("Show all {}", group.items.len())
+                        };
+                        d.child(
+                            text_button(("mod-compat-toggle", group_idx), label)
+                                .self_start()
+                                .child(icon(if expanded { "collapse" } else { "expand" }))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.compat_expanded.remove(&group_idx) {
+                                        this.compat_expanded.insert(group_idx);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            }))
     }
 
     pub(super) fn mod_comments(&self, posts: &[ModPost], cx: &mut Context<Self>) -> Div {

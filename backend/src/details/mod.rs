@@ -53,6 +53,8 @@ pub struct ModMetadata {
     pub version: String,
     pub last_updated: String,
     pub requirements: Vec<ModRequirement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compatibility: Vec<ModCompatibilityGroup>,
     #[serde(default)]
     pub likes: Option<u64>,
     #[serde(default)]
@@ -63,6 +65,40 @@ pub struct ModMetadata {
     pub changelog: Vec<ModPost>,
     #[serde(default)]
     pub comments: Vec<ModPost>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModCompatibilityKind {
+    #[default]
+    Required,
+    Optional,
+    Conflict,
+    Other,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModCompatibilityGroup {
+    pub kind: ModCompatibilityKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    pub items: Vec<ModCompatibilityItem>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModCompatibilityItem {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mod_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
