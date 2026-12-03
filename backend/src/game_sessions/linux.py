@@ -6,11 +6,36 @@ import signal
 import sys
 
 
+AUXILIARY_EXECUTABLES = frozenset({
+    "cef_browser_process.exe",
+    "cef_subprocess.exe",
+    "wargamingerrormonitor.exe",
+    "crashpad_handler",
+    "crashpad_handler.exe",
+    "crashreporter.exe",
+    "crashreportclient.exe",
+    "unitycrashhandler32.exe",
+    "unitycrashhandler64.exe",
+})
+
+
 def read_prefix(directory):
     with open(directory + "/environ", "rb") as source:
         for entry in source.read(1024 * 1024).split(b"\0"):
             if entry.startswith(b"WINEPREFIX="):
                 return os.fsdecode(entry[len(b"WINEPREFIX="):])
+    return None
+
+
+def mapped_executable(directory, name):
+    with open(directory + "/maps", "rb") as source:
+        for line in source.read(4 * 1024 * 1024).splitlines():
+            parts = line.split(None, 5)
+            if len(parts) != 6:
+                continue
+            path = os.fsdecode(parts[5]).strip()
+            if path.startswith("/") and os.path.basename(path).lower() == name and os.path.isfile(path):
+                return os.path.realpath(path)
     return None
 
 
@@ -20,21 +45,26 @@ def wine_executable(directory, launcher):
     ):
         return None
     with open(directory + "/cmdline", "rb") as source:
-        command = os.fsdecode(source.read(4096).split(b"\0", 1)[0]).replace("\\", "/")
+        command = os.fsdecode(source.read(4096).split(b"\0", 1)[0]).strip().strip('"').replace("\\", "/")
     if not command.lower().endswith(".exe"):
         return None
+    name = os.path.basename(command).lower()
+    resolved = None
     if command[1:3] == ":/":
         drive = command[0].lower()
         if drive == "z":
-            command = command[2:]
+            resolved = command[2:]
         else:
             prefix = read_prefix(directory)
-            if not prefix:
-                return None
-            command = os.path.join(prefix, "dosdevices", drive + ":", command[3:])
+            if prefix:
+                resolved = os.path.join(prefix, "dosdevices", drive + ":", command[3:])
     elif not os.path.isabs(command):
-        command = os.path.join(os.readlink(directory + "/cwd"), command)
-    return os.path.realpath(command) if os.path.isfile(command) else None
+        resolved = os.path.join(os.readlink(directory + "/cwd"), command)
+    else:
+        resolved = command
+    if resolved and os.path.isfile(resolved):
+        return os.path.realpath(resolved)
+    return mapped_executable(directory, name)
 
 
 def inspect(pid):
@@ -85,18 +115,24 @@ def run(request):
                 os.close(fd)
         return None
     running = {}
+    primary = set()
     for row in os.scandir("/proc"):
         if not row.name.isascii() or not row.name.isdecimal():
             continue
         observed = inspect(row.name)
         if observed:
             started, executable = observed
+            is_auxiliary = os.path.basename(executable).lower() in AUXILIARY_EXECUTABLES
             for key, roots in targets:
                 if inside(executable, roots):
                     running.setdefault(key, []).append({"pid": int(row.name), "started": started})
-    for processes in running.values():
-        processes.sort(key=lambda process: process["pid"])
-    return running
+                    if not is_auxiliary:
+                        primary.add(key)
+    return {
+        key: sorted(processes, key=lambda process: process["pid"])
+        for key, processes in running.items()
+        if key in primary
+    }
 
 
 try:

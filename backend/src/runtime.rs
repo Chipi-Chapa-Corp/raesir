@@ -218,6 +218,208 @@ pub(crate) fn steam_proton_game(prefix: &Location, exe: &Path) -> Option<GameAct
     Some(action)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) enum PreparedLaunch {
+    Direct(ActionTarget),
+    ReusedContainer {
+        target: ActionTarget,
+        fallback: ActionTarget,
+        compat: String,
+    },
+}
+
+#[cfg(target_os = "linux")]
+struct ProtonLaunchSpec {
+    program: String,
+    compat: String,
+    flatpak_app: Option<String>,
+    cwd: Option<String>,
+    launch_env: std::collections::BTreeMap<String, String>,
+    inner_args: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
+    let ActionTarget::Command {
+        program,
+        args,
+        env,
+        cwd,
+    } = target
+    else {
+        return None;
+    };
+    if Path::new(program).file_name().is_some_and(|n| n == "flatpak")
+        && args.first().map(String::as_str) == Some("run")
+    {
+        let sep = args.iter().position(|arg| arg == "--")?;
+        let app = args[..sep]
+            .iter()
+            .skip(1)
+            .rfind(|arg| !arg.starts_with('-'))?
+            .clone();
+        if app != "com.valvesoftware.Steam" {
+            return None;
+        }
+        let mut launch_env = std::collections::BTreeMap::new();
+        let mut parsed_cwd = None;
+        for arg in &args[1..sep] {
+            if let Some(value) = arg.strip_prefix("--cwd=") {
+                parsed_cwd = Some(value.to_owned());
+            } else if let Some(pair) = arg.strip_prefix("--env=")
+                && let Some((key, value)) = pair.split_once('=')
+            {
+                launch_env.insert(key.to_owned(), value.to_owned());
+            }
+        }
+        let compat = launch_env.get("STEAM_COMPAT_DATA_PATH")?.clone();
+        let inner_args = args[sep + 1..].to_vec();
+        if inner_args.is_empty() {
+            return None;
+        }
+        return Some(ProtonLaunchSpec {
+            program: program.clone(),
+            compat,
+            flatpak_app: Some(app),
+            cwd: parsed_cwd.or_else(|| cwd.clone()),
+            launch_env,
+            inner_args,
+        });
+    }
+    let compat = env.get("STEAM_COMPAT_DATA_PATH")?.clone();
+    Some(ProtonLaunchSpec {
+        program: program.clone(),
+        compat,
+        flatpak_app: None,
+        cwd: cwd.clone(),
+        launch_env: env.clone(),
+        inner_args: Vec::new(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn build_enter_target(
+    spec: &ProtonLaunchSpec,
+    instance: &str,
+    container_env: &std::collections::BTreeMap<String, String>,
+) -> ActionTarget {
+    let mut merged = container_env.clone();
+    merged.extend(spec.launch_env.clone());
+    let mut args = vec![
+        "enter".into(),
+        instance.into(),
+        "/usr/bin/env".into(),
+        "-i".into(),
+    ];
+    for (key, value) in merged {
+        args.push(format!("{key}={value}"));
+    }
+    if let Some(dir) = &spec.cwd {
+        args.extend([
+            "/bin/sh".into(),
+            "-c".into(),
+            r#"cd "$1" && shift && exec "$@""#.into(),
+            "sh".into(),
+            dir.clone(),
+        ]);
+    }
+    args.extend(spec.inner_args.iter().cloned());
+    ActionTarget::Command {
+        program: spec.program.clone(),
+        args,
+        env: std::collections::BTreeMap::new(),
+        cwd: None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+enum PrefixDecision {
+    LaunchFresh,
+    EnterContainer {
+        instance: String,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+    },
+    Error {
+        message: String,
+    },
+}
+
+#[cfg(target_os = "linux")]
+fn query_proton_prefix(
+    compat: &str,
+    flatpak_app: Option<&str>,
+    inspect_only: bool,
+) -> Result<PrefixDecision, String> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let input = serde_json::to_vec(&serde_json::json!({
+        "compat": compat,
+        "flatpak_app": flatpak_app,
+        "inspect_only": inspect_only,
+    }))
+    .map_err(|e| e.to_string())?;
+    let mut command = if Path::new("/.flatpak-info").is_file() {
+        let mut command = Command::new("flatpak-spawn");
+        command.args(["--host", "python3"]);
+        command
+    } else {
+        Command::new("python3")
+    };
+    let mut child = command
+        .args(["-I", "-c", include_str!("runtime/proton_prefix.py")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Could not inspect the Proton prefix: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&input);
+    }
+    let response = child.wait_with_output().map_err(|e| e.to_string())?;
+    let mut value: serde_json::Value = serde_json::from_slice(&response.stdout)
+        .map_err(|_| "Proton prefix check returned an invalid response")?;
+    if let Some(error) = value["error"].as_str() {
+        return Err(error.into());
+    }
+    serde_json::from_value(value["data"].take())
+        .map_err(|_| "Proton prefix check returned an unexpected decision".into())
+}
+
+/// Prepare a Steam Proton launch before spawning it: clean up dead or
+/// orphaned prefix containers and reuse a healthy running Flatpak Steam
+/// container for the same prefix so Wine never collides across PID namespaces.
+#[cfg(target_os = "linux")]
+pub(crate) fn prepare_proton_launch(target: &ActionTarget) -> Result<PreparedLaunch, String> {
+    let Some(spec) = parse_proton_launch(target) else {
+        return Ok(PreparedLaunch::Direct(target.clone()));
+    };
+    let Ok(decision) = query_proton_prefix(&spec.compat, spec.flatpak_app.as_deref(), false) else {
+        return Ok(PreparedLaunch::Direct(target.clone()));
+    };
+    match decision {
+        PrefixDecision::LaunchFresh => Ok(PreparedLaunch::Direct(target.clone())),
+        PrefixDecision::EnterContainer { instance, env } => Ok(PreparedLaunch::ReusedContainer {
+            target: build_enter_target(&spec, &instance, &env),
+            fallback: target.clone(),
+            compat: spec.compat,
+        }),
+        PrefixDecision::Error { message } => Err(message),
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn reused_container_gone(compat: &str) -> bool {
+    matches!(
+        query_proton_prefix(compat, Some("com.valvesoftware.Steam"), true),
+        Ok(PrefixDecision::LaunchFresh)
+    )
+}
+
 fn steam_shortcut_exists(steam_root: &Path, appid: u32) -> bool {
     let target = appid.to_le_bytes();
     std::fs::read_dir(steam_root.join("userdata"))
@@ -523,5 +725,201 @@ mod tests {
             args.last().map(String::as_str),
             Some("steam://rungameid/12955534523591819264")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proton_launch_parsing_and_container_enter_rewrite() {
+        let flatpak_target = ActionTarget::Command {
+            program: "/usr/bin/flatpak".into(),
+            args: vec![
+                "run".into(),
+                "--command=/steam/SteamLinuxRuntime_4/run".into(),
+                "--cwd=/games/WoT".into(),
+                "--env=STEAM_COMPAT_DATA_PATH=/steam/compatdata/3016445442".into(),
+                "--env=STEAM_COMPAT_CLIENT_INSTALL_PATH=/steam".into(),
+                "--env=SteamAppId=3016445442".into(),
+                "com.valvesoftware.Steam".into(),
+                "--".into(),
+                "/steam/Proton/proton".into(),
+                "runinprefix".into(),
+                "/games/WoT/WorldOfTanks.exe".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+        };
+        let spec = parse_proton_launch(&flatpak_target).unwrap();
+        assert_eq!(spec.compat, "/steam/compatdata/3016445442");
+        assert_eq!(spec.flatpak_app.as_deref(), Some("com.valvesoftware.Steam"));
+        assert_eq!(spec.cwd.as_deref(), Some("/games/WoT"));
+        assert_eq!(
+            spec.inner_args,
+            [
+                "/steam/Proton/proton",
+                "runinprefix",
+                "/games/WoT/WorldOfTanks.exe"
+            ]
+        );
+
+        let container_env = std::collections::BTreeMap::from([
+            ("LD_LIBRARY_PATH".into(), "/pv/lib".into()),
+            ("SteamAppId".into(), "999".into()),
+        ]);
+        let ActionTarget::Command {
+            program,
+            args,
+            env,
+            cwd,
+        } = build_enter_target(&spec, "3383255703", &container_env)
+        else {
+            panic!("expected command");
+        };
+        assert_eq!(program, "/usr/bin/flatpak");
+        assert!(env.is_empty());
+        assert!(cwd.is_none());
+        assert_eq!(args[0], "enter");
+        assert_eq!(args[1], "3383255703");
+        assert_eq!(args[2], "/usr/bin/env");
+        assert_eq!(args[3], "-i");
+        assert!(args.iter().any(|a| a == "LD_LIBRARY_PATH=/pv/lib"));
+        assert!(args.iter().any(|a| a == "SteamAppId=3016445442"));
+        assert!(!args.iter().any(|a| a == "SteamAppId=999"));
+        assert_eq!(
+            &args[args.len() - 4..],
+            [
+                "/games/WoT",
+                "/steam/Proton/proton",
+                "runinprefix",
+                "/games/WoT/WorldOfTanks.exe"
+            ]
+        );
+
+        let unrelated = ActionTarget::Command {
+            program: "/usr/bin/echo".into(),
+            args: vec!["hi".into()],
+            env: Default::default(),
+            cwd: None,
+        };
+        assert!(parse_proton_launch(&unrelated).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proton_prefix_cleans_dead_and_orphaned_processes_without_touching_active_or_other_prefixes() {
+        use std::{
+            os::unix::process::CommandExt,
+            process::{Child, Command},
+            time::{Duration, Instant},
+        };
+
+        struct Fixture(Child);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let compat = dir.path().join("compatdata/42");
+        let pfx = compat.join("pfx");
+        let other_compat = dir.path().join("compatdata/99");
+        let other_pfx = other_compat.join("pfx");
+        std::fs::create_dir_all(&pfx).unwrap();
+        std::fs::create_dir_all(&other_pfx).unwrap();
+
+        let seed = dir.path().join("seed");
+        let mut seed_child = Fixture(crate::test_process::spawn(&seed));
+        let _ = seed_child.0.kill();
+        let _ = seed_child.0.wait();
+        let loader = dir.path().join("wine64-preloader");
+        let wineserver = dir.path().join("wineserver");
+        std::fs::hard_link(&seed, &loader).unwrap();
+        std::fs::hard_link(&seed, &wineserver).unwrap();
+
+        // Unrelated prefix process must never be signaled.
+        let mut other = Fixture(
+            Command::new(&loader)
+                .arg0("C:\\Games\\Other\\other.exe")
+                .env("WINEPREFIX", &other_pfx)
+                .spawn()
+                .unwrap(),
+        );
+
+        // 1. Clean prefix -> LaunchFresh without cleaning.
+        assert!(matches!(
+            query_proton_prefix(compat.to_str().unwrap(), None, false).unwrap(),
+            PrefixDecision::LaunchFresh
+        ));
+
+        // 2. Dead wineserver: wedged Wine process with no wineserver -> cleaned up.
+        let mut wedged = Fixture(
+            Command::new(&loader)
+                .arg0("C:\\Program Files\\Wargaming.net\\GameCenter\\wgc.exe")
+                .env("WINEPREFIX", &pfx)
+                .spawn()
+                .unwrap(),
+        );
+        assert!(matches!(
+            query_proton_prefix(compat.to_str().unwrap(), None, false).unwrap(),
+            PrefixDecision::LaunchFresh
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wedged.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(wedged.0.try_wait().unwrap().is_some());
+        assert!(other.0.try_wait().unwrap().is_none());
+
+        // 3. Orphaned prefix: live wineserver + only cef_subprocess.exe -> cleaned up.
+        let mut orphan_server = Fixture(
+            Command::new(&wineserver)
+                .env("WINEPREFIX", &pfx)
+                .spawn()
+                .unwrap(),
+        );
+        let mut orphan_cef = Fixture(
+            Command::new(&loader)
+                .arg0("C:\\Games\\WoT\\win64\\cef_subprocess.exe")
+                .env("WINEPREFIX", &pfx)
+                .spawn()
+                .unwrap(),
+        );
+        assert!(matches!(
+            query_proton_prefix(compat.to_str().unwrap(), None, false).unwrap(),
+            PrefixDecision::LaunchFresh
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (orphan_server.0.try_wait().unwrap().is_none()
+            || orphan_cef.0.try_wait().unwrap().is_none())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(orphan_server.0.try_wait().unwrap().is_some());
+        assert!(orphan_cef.0.try_wait().unwrap().is_some());
+        assert!(other.0.try_wait().unwrap().is_none());
+
+        // 4. Active native prefix: live wineserver + live wgc.exe -> kept alive.
+        let mut live_server = Fixture(
+            Command::new(&wineserver)
+                .env("WINEPREFIX", &pfx)
+                .spawn()
+                .unwrap(),
+        );
+        let mut live_wgc = Fixture(
+            Command::new(&loader)
+                .arg0("C:\\Program Files\\Wargaming.net\\GameCenter\\wgc.exe")
+                .env("WINEPREFIX", &pfx)
+                .spawn()
+                .unwrap(),
+        );
+        assert!(matches!(
+            query_proton_prefix(compat.to_str().unwrap(), None, false).unwrap(),
+            PrefixDecision::LaunchFresh
+        ));
+        assert!(live_server.0.try_wait().unwrap().is_none());
+        assert!(live_wgc.0.try_wait().unwrap().is_none());
+        assert!(other.0.try_wait().unwrap().is_none());
     }
 }

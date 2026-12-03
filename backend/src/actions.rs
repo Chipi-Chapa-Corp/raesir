@@ -25,6 +25,24 @@ pub fn perform(report: &Report, key: &str, kind: &str) -> Result<String, String>
         }
     }
     if kind == "launch" && matches!(action.target, ActionTarget::Command { .. }) {
+        #[cfg(target_os = "linux")]
+        match crate::runtime::prepare_proton_launch(&action.target)? {
+            crate::runtime::PreparedLaunch::Direct(target) => launch_watched(&target)?,
+            crate::runtime::PreparedLaunch::ReusedContainer {
+                target,
+                fallback,
+                compat,
+            } => {
+                if let Err(err) = launch_watched(&target) {
+                    if crate::runtime::reused_container_gone(&compat) {
+                        launch_watched(&fallback)?;
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         launch_watched(&action.target)?;
     } else {
         dispatch(&action.target)?;
