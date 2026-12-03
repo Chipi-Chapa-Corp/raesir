@@ -746,6 +746,7 @@ impl Manager {
     ) -> Result<Profile, String> {
         install::changes_allowed()?;
         let (dir, request, target) = self.options_request(game, session)?;
+        let id = request.package.id.clone();
         target.install_package_with(
             self,
             request.package,
@@ -756,6 +757,7 @@ impl Manager {
             || false,
         )?;
         let _ = fs::remove_dir_all(&dir);
+        self.install_modde_requirements(game, &target, &id);
         target.profile(self)
     }
 

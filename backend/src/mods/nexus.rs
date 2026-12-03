@@ -144,6 +144,7 @@ impl Manager {
                     let profile = target.profile(self)?;
                     let selected = profile.id.clone();
                     warnings = activation::warnings(&target, self);
+                    warnings.extend(super::requirements::warnings(&target, self));
                     (vec![profile], selected)
                 }
                 None => (Vec::new(), String::new()),

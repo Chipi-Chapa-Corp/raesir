@@ -1,5 +1,5 @@
 use super::*;
-use super::{activation, fomod};
+use super::{activation, fomod, requirements};
 use crate::model::Os;
 use modde_core::installer::{self, InstallMethod};
 use modde_games::GameRegistration;
@@ -590,6 +590,25 @@ impl Target {
         Ok(())
     }
 
+    /// Record the package IDs a mod requires, so uninstalling keeps or removes
+    /// automatic dependencies correctly.
+    pub(super) fn set_dependencies(
+        &self,
+        manager: &Manager,
+        id: &str,
+        dependencies: Vec<String>,
+    ) -> Result<(), String> {
+        let path = self.receipt_path(manager, id)?;
+        let Some(mut receipt) = Receipt::read(&path)? else {
+            return Ok(());
+        };
+        if receipt.package.dependencies == dependencies {
+            return Ok(());
+        }
+        receipt.package.dependencies = dependencies;
+        crate::storage::write_json(&path, &receipt)
+    }
+
     /// Installed files relative to [`Target::root`], across all complete receipts.
     pub(super) fn installed_files(&self, manager: &Manager) -> Result<Vec<PathBuf>, String> {
         Ok(self
@@ -611,6 +630,21 @@ impl Manager {
     pub fn install_modde(&self, game: &LibraryGame, package: &str) -> Result<Profile, String> {
         install::changes_allowed()?;
         let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        let (installed, file, revision, archive) = self.modde_download(game, package, || false)?;
+        let id = installed.id.clone();
+        target.install_package(self, installed, file, revision, archive.path(), || false)?;
+        self.install_modde_requirements(game, &target, &id);
+        target.profile(self)
+    }
+
+    /// Download a GameBanana, ModWorkshop or Hexium mod for a Modde game, with
+    /// the source file and revision used for update checks.
+    pub(super) fn modde_download(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<(InstalledMod, Option<u64>, Option<String>, tempfile::NamedTempFile), String> {
         if let Some(rest) = package.strip_prefix("gamebanana:") {
             let parts: Vec<&str> = rest.split(':').collect();
             let (pkg_id, file_id) = match parts.as_slice() {
@@ -619,18 +653,19 @@ impl Manager {
                     file.parse::<u64>()
                         .map_err(|_| "Invalid GameBanana file ID")?,
                 ),
+                [kind @ ("mods" | "sounds"), id] => {
+                    let pkg_id = format!("gamebanana:{kind}:{id}");
+                    match self.gamebanana_files_for_game(game, &pkg_id)?.as_slice() {
+                        [only] => (pkg_id, only.id),
+                        [] => return Err("GameBanana lists no installable file".into()),
+                        _ => return Err("Choose a GameBanana file first".into()),
+                    }
+                }
                 _ => return Err("Choose a GameBanana file first".into()),
             };
             let (installed, revision, archive) =
-                self.gamebanana_download_for_game(game, &pkg_id, file_id, || false)?;
-            target.install_package(
-                self,
-                installed,
-                Some(file_id),
-                revision,
-                archive.path(),
-                || false,
-            )?;
+                self.gamebanana_download_for_game(game, &pkg_id, file_id, cancelled)?;
+            Ok((installed, Some(file_id), revision, archive))
         } else if let Some(rest) = package.strip_prefix("modworkshop:") {
             let (pkg_id, file_id) = match rest.split_once(':') {
                 Some((id, file)) => (
@@ -643,25 +678,15 @@ impl Manager {
                 None => (format!("modworkshop:{rest}"), None),
             };
             let (installed, fid, revision, archive) =
-                self.modworkshop_download_for_game(game, &pkg_id, file_id, || false)?;
-            target.install_package(
-                self,
-                installed,
-                Some(fid),
-                Some(revision),
-                archive.path(),
-                || false,
-            )?;
+                self.modworkshop_download_for_game(game, &pkg_id, file_id, cancelled)?;
+            Ok((installed, Some(fid), Some(revision), archive))
         } else if let Some((Some(slug), full_name)) = hexium::parse_id(package) {
-            let (installed, archive) = self.hexium_download_archive(slug, full_name, || false)?;
+            let (installed, archive) = self.hexium_download_archive(slug, full_name, cancelled)?;
             let version = installed.version.clone();
-            target.install_package(self, installed, None, Some(version), archive.path(), || {
-                false
-            })?;
+            Ok((installed, None, Some(version), archive))
         } else {
-            return Err("Unsupported mod source for Modde installation".into());
+            Err("Unsupported mod source for Modde installation".into())
         }
-        target.profile(self)
     }
 
     /// Re-apply plugin lists before a launch, e.g. once the game's first run
@@ -677,7 +702,17 @@ impl Manager {
     pub fn uninstall_modde(&self, game: &LibraryGame, package: &str) -> Result<Profile, String> {
         install::changes_allowed()?;
         let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        // Automatic dependencies go with the last mod that needs them.
+        let plan = target.profile(self)?.removal_plan(package)?;
         target.uninstall_package(self, package)?;
+        requirements::forget(&target, self, package);
+        for orphan in plan.iter().skip(1) {
+            if let Err(error) = target.uninstall_package(self, &orphan.id) {
+                eprintln!("Could not remove unused dependency {}: {error}", orphan.id);
+            } else {
+                requirements::forget(&target, self, &orphan.id);
+            }
+        }
         target.profile(self)
     }
 
@@ -1040,6 +1075,58 @@ mod tests {
         let user = apps.join(format!("compatdata/{appid}/pfx/drive_c/users/steamuser"));
         fs::create_dir_all(&user).unwrap();
         (root, user)
+    }
+
+    #[test]
+    fn automatic_dependencies_leave_with_the_last_mod_that_needs_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        let (root, _) = steam_layout(workspace, "1091500", "Cyberpunk 2077");
+        fs::create_dir_all(root.join("archive/pc/mod")).unwrap();
+        fs::create_dir_all(root.join("bin/x64")).unwrap();
+        let cyberpunk = game("steam", "1091500", &root);
+        let target = Target::resolve(&cyberpunk).unwrap();
+        let package = |id: &str, automatic: bool| InstalledMod {
+            id: id.into(),
+            name: id.into(),
+            owner: String::new(),
+            version: "1".into(),
+            enabled: true,
+            local: false,
+            dependencies: Vec::new(),
+            automatic,
+            hexium: false,
+        };
+        for (id, automatic) in [
+            ("modworkshop:1", false),
+            ("modworkshop:2", false),
+            ("modworkshop:9", true),
+        ] {
+            let archive = workspace.join(format!("{}.zip", id.replace(':', "-")));
+            write_archive(&archive, &[(&format!("archive/pc/mod/{}.archive", id.replace(':', "-")), "a")]);
+            target
+                .install_package(&manager, package(id, automatic), None, None, &archive, || false)
+                .unwrap();
+        }
+        for id in ["modworkshop:1", "modworkshop:2"] {
+            target
+                .set_dependencies(&manager, id, vec!["modworkshop:9".into()])
+                .unwrap();
+        }
+        let installed = |manager: &Manager| -> Vec<String> {
+            manager.modde_profile(&cyberpunk).unwrap().unwrap().installed.into_iter().map(|m| m.id).collect()
+        };
+        // Still needed by the second mod.
+        manager.uninstall_modde(&cyberpunk, "modworkshop:1").unwrap();
+        assert_eq!(installed(&manager).len(), 2);
+        assert!(root.join("archive/pc/mod/modworkshop-9.archive").exists());
+        // The dependency cannot be removed while a mod needs it.
+        assert!(manager.uninstall_modde(&cyberpunk, "modworkshop:9").is_err());
+        manager.uninstall_modde(&cyberpunk, "modworkshop:2").unwrap();
+        assert!(installed(&manager).is_empty());
+        assert!(!root.join("archive/pc/mod/modworkshop-9.archive").exists());
     }
 
     #[test]

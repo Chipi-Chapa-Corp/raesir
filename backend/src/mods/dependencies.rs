@@ -125,6 +125,10 @@ impl Reasons {
 }
 
 fn dependency_id(value: &str) -> Option<String> {
+    // Modde receipts record exact source package IDs.
+    if value.contains(':') {
+        return Some(value.to_owned());
+    }
     // Thunderstore identifiers are Owner-Name-Version; owner/name may contain
     // underscores, but not hyphens. Preserve any prerelease suffix on Version.
     let (owner, rest) = value.split_once('-')?;

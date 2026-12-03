@@ -34,6 +34,7 @@ mod noita;
 mod profiles;
 mod providers;
 pub mod recipes;
+mod requirements;
 mod stardew;
 pub(crate) mod steam;
 mod updates;
