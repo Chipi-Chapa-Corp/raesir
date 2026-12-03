@@ -75,7 +75,122 @@ const LAUNCHERS: &[Launcher] = &[
         exes: &["Fallout76.exe"],
         loader: None,
     },
+    Launcher {
+        game_id: "bannerlord",
+        exes: &[
+            "bin/Win64_Shipping_Client/Bannerlord.exe",
+            "bin/Win64_Shipping_Client/TaleWorlds.MountAndBlade.Launcher.exe",
+            "bin/Win64_Shipping_Client/TaleWorlds.MountAndBlade.Launcher.Singleplayer.exe",
+        ],
+        // BLSE takes the same arguments and loads Harmony-based mods.
+        loader: Some("bin/Win64_Shipping_Client/Bannerlord.BLSE.Standalone.exe"),
+    },
 ];
+
+const BANNERLORD_OFFICIAL: &[&str] = &[
+    "Native",
+    "SandBoxCore",
+    "CustomBattle",
+    "SandBox",
+    "StoryMode",
+    "BirthAndDeath",
+];
+
+struct BannerlordModule {
+    id: String,
+    official: bool,
+    depends: Vec<String>,
+}
+
+fn bannerlord_module(path: &Path) -> Option<BannerlordModule> {
+    let xml = fs::read_to_string(activation::join_ci(path, "SubModule.xml")).ok()?;
+    let doc = roxmltree::Document::parse(xml.trim_start_matches('\u{feff}')).ok()?;
+    let value = |tag: &str| {
+        doc.root_element()
+            .children()
+            .find(|n| n.has_tag_name(tag))
+            .and_then(|n| n.attribute("value"))
+    };
+    let id = value("Id")?.trim().to_owned();
+    let category = value("ModuleCategory").unwrap_or("Singleplayer");
+    if id.is_empty()
+        || category.to_ascii_lowercase().contains("multiplayer")
+        || category.eq_ignore_ascii_case("server")
+    {
+        return None;
+    }
+    let official = value("Official").is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        || value("ModuleType").is_some_and(|v| v.eq_ignore_ascii_case("official"));
+    let depends = doc
+        .descendants()
+        .filter(|n| n.has_tag_name("DependedModule"))
+        .filter(|n| {
+            !n.attribute("Optional")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+        })
+        .filter_map(|n| n.attribute("Id"))
+        .map(str::to_owned)
+        .collect();
+    Some(BannerlordModule {
+        id,
+        official,
+        depends,
+    })
+}
+
+/// Bannerlord's `_MODULES_*Native*…*_MODULES_` argument: official modules,
+/// then every other singleplayer module, each after the modules it depends on.
+/// `None` when only official modules are installed.
+fn bannerlord_modules(install: &Path) -> Option<String> {
+    let mut modules: Vec<BannerlordModule> = fs::read_dir(activation::join_ci(install, "Modules"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| bannerlord_module(&e.path()))
+        .collect();
+    if modules.iter().all(|m| m.official) {
+        return None;
+    }
+    let rank = |m: &BannerlordModule| {
+        BANNERLORD_OFFICIAL
+            .iter()
+            .position(|id| id.eq_ignore_ascii_case(&m.id))
+            .unwrap_or(if m.official {
+                BANNERLORD_OFFICIAL.len()
+            } else {
+                usize::MAX
+            })
+    };
+    modules.sort_by(|a, b| {
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
+    });
+    let present: Vec<String> = modules.iter().map(|m| m.id.to_lowercase()).collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut placed = std::collections::HashSet::new();
+    // Repeatedly place the first module whose present dependencies are placed;
+    // a dependency cycle falls back to the sorted order.
+    while order.len() < modules.len() {
+        let next = modules
+            .iter()
+            .find(|m| {
+                !placed.contains(&m.id.to_lowercase())
+                    && m.depends.iter().all(|d| {
+                        let d = d.to_lowercase();
+                        placed.contains(&d) || !present.contains(&d)
+                    })
+            })
+            .or_else(|| {
+                modules
+                    .iter()
+                    .find(|m| !placed.contains(&m.id.to_lowercase()))
+            })?;
+        placed.insert(next.id.to_lowercase());
+        order.push(next.id.clone());
+    }
+    Some(format!("_MODULES_*{}*_MODULES_", order.join("*")))
+}
 
 fn existing(install: &Path, relative: &str) -> Option<PathBuf> {
     Some(activation::join_ci(install, relative)).filter(|p| p.is_file())
@@ -116,6 +231,15 @@ pub(in crate::mods) fn plan(target: &Target) -> Option<DirectPlan> {
     let mut args = Vec::new();
     if target.rule.game_id == "cyberpunk2077" && redmods_ready(&target.install) {
         args.push("-modded".to_owned());
+    }
+    let mut loader = loader;
+    if target.rule.game_id == "bannerlord" {
+        let Some(modules) = bannerlord_modules(&target.install) else {
+            return None;
+        };
+        // Without BLSE, start the game itself instead of the official launcher.
+        loader = loader.or_else(|| exe.clone());
+        args.extend(["/singleplayer".to_owned(), modules]);
     }
     (loader.is_some() || !dll.is_empty() || !args.is_empty()).then_some(DirectPlan {
         loader,
@@ -291,5 +415,63 @@ mod tests {
         fs::write(root.join("bin/x64/version.dll"), b"MZ").unwrap();
         let plan = super::plan(&Target::resolve(&cyberpunk).unwrap()).unwrap();
         assert!(plan.dll_overrides().unwrap().contains("version"));
+    }
+
+    #[test]
+    fn bannerlord_starts_with_installed_modules_after_their_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Mount & Blade II Bannerlord");
+        let bin = root.join("bin/Win64_Shipping_Client");
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(bin.join("Bannerlord.exe"), b"MZ").unwrap();
+        let module = |id: &str, extra: &str| {
+            let path = root.join("Modules").join(id);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("SubModule.xml"),
+                format!("<Module><Id value=\"{id}\"/>{extra}</Module>"),
+            )
+            .unwrap();
+        };
+        for id in [
+            "Native",
+            "SandBoxCore",
+            "SandBox",
+            "StoryMode",
+            "CustomBattle",
+        ] {
+            module(id, "<Official value=\"true\"/>");
+        }
+        module(
+            "Multiplayer",
+            "<Official value=\"true\"/><ModuleCategory value=\"Multiplayer\"/>",
+        );
+        let bannerlord = game("261550", &root);
+        assert!(!available(&bannerlord));
+        module(
+            "AMod",
+            "<DependedModules><DependedModule Id=\"ZHarmony\"/><DependedModule Id=\"Native\"/></DependedModules>",
+        );
+        module("ZHarmony", "");
+        assert!(available(&bannerlord));
+        let plan = plan(&Target::resolve(&bannerlord).unwrap()).unwrap();
+        assert_eq!(plan.loader.unwrap().file_name().unwrap(), "Bannerlord.exe");
+        assert!(
+            plan.swap
+                .contains(&"taleworlds.mountandblade.launcher.exe".to_owned())
+        );
+        assert_eq!(
+            plan.args,
+            [
+                "/singleplayer",
+                "_MODULES_*Native*SandBoxCore*CustomBattle*SandBox*StoryMode*ZHarmony*AMod*_MODULES_"
+            ]
+        );
+        fs::write(bin.join("Bannerlord.BLSE.Standalone.exe"), b"MZ").unwrap();
+        let plan = super::plan(&Target::resolve(&bannerlord).unwrap()).unwrap();
+        assert_eq!(
+            plan.loader.unwrap().file_name().unwrap(),
+            "Bannerlord.BLSE.Standalone.exe"
+        );
     }
 }

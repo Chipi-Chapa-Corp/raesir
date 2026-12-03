@@ -179,7 +179,12 @@ impl ModBrowser {
         let detail: Option<&Choice> = current.and_then(|s| {
             focus
                 .and_then(|(g, c)| s.groups.get(g)?.choices.get(c))
-                .or_else(|| s.groups.iter().flat_map(|g| &g.choices).find(|c| c.selected))
+                .or_else(|| {
+                    s.groups
+                        .iter()
+                        .flat_map(|g| &g.choices)
+                        .find(|c| c.selected)
+                })
         });
         let title = if wizard.title.is_empty() {
             "Install options".to_owned()
@@ -354,7 +359,11 @@ impl ModBrowser {
                     dialog_actions()
                         .child(text_button("cancel-install-options", "Cancel").when(
                             !self.loading,
-                            |d| d.on_click(cx.listener(|this, _, window, cx| this.cancel_options(window, cx))),
+                            |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.cancel_options(window, cx)
+                                }))
+                            },
                         ))
                         .when(index > 0, |d| {
                             d.child(text_button("back-install-options", "Back").when(

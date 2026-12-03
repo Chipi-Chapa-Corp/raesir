@@ -171,12 +171,23 @@ fn file_states(config: &ModuleConfig, data: &Path) -> EvalContext {
                     .as_ref()
                     .and_then(|t| t.dependency_type.as_ref())
                     .and_then(|t| t.patterns.as_ref());
-                deps.extend(patterns.iter().flat_map(|p| &p.patterns).map(|p| &p.dependencies));
+                deps.extend(
+                    patterns
+                        .iter()
+                        .flat_map(|p| &p.patterns)
+                        .map(|p| &p.dependencies),
+                );
             }
         }
     }
     if let Some(conditional) = &config.conditional_file_installs {
-        deps.extend(conditional.patterns.patterns.iter().map(|p| &p.dependencies));
+        deps.extend(
+            conditional
+                .patterns
+                .patterns
+                .iter()
+                .map(|p| &p.dependencies),
+        );
     }
     for dep in deps {
         dependency_files(dep, &mut files);
@@ -390,10 +401,16 @@ impl Wizard {
                 });
             }
             Kind::Fomod { config, context } => {
-                let mut installer = Installer::with_context((**config).clone(), (**context).clone());
+                let mut installer =
+                    Installer::with_context((**config).clone(), (**context).clone());
                 let config = installer.config().clone();
                 let mut extra = Vec::new();
-                for (si, step) in config.install_steps.iter().flat_map(|s| &s.steps).enumerate() {
+                for (si, step) in config
+                    .install_steps
+                    .iter()
+                    .flat_map(|s| &s.steps)
+                    .enumerate()
+                {
                     if !step
                         .visible
                         .as_ref()
@@ -461,14 +478,18 @@ impl Wizard {
                         groups,
                     });
                 }
-                operations.extend(installer.resolve().operations.into_iter().map(|op| {
-                    Operation {
-                        source: op.source,
-                        destination: op.destination,
-                        folder: op.is_folder,
-                        priority: op.priority,
-                    }
-                }));
+                operations.extend(
+                    installer
+                        .resolve()
+                        .operations
+                        .into_iter()
+                        .map(|op| Operation {
+                            source: op.source,
+                            destination: op.destination,
+                            folder: op.is_folder,
+                            priority: op.priority,
+                        }),
+                );
                 operations.extend(extra);
             }
         }
@@ -562,9 +583,9 @@ impl Wizard {
     pub(super) fn keeps(&self, saved: &Choices) -> bool {
         let current = self.choices();
         saved.0.iter().all(|(step, groups)| {
-            groups.iter().all(|(group, names)| {
-                current.0.get(step).and_then(|g| g.get(group)) == Some(names)
-            })
+            groups
+                .iter()
+                .all(|(group, names)| current.0.get(step).and_then(|g| g.get(group)) == Some(names))
         })
     }
 
@@ -650,7 +671,9 @@ impl Manager {
     }
 
     fn options_session(&self, session: &str) -> Result<PathBuf, String> {
-        if session.is_empty() || session.len() > 32 || !session.bytes().all(|b| b.is_ascii_hexdigit())
+        if session.is_empty()
+            || session.len() > 32
+            || !session.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err("Invalid install options session".into());
         }
@@ -701,7 +724,11 @@ impl Manager {
         Ok(session)
     }
 
-    fn options_request(&self, game: &LibraryGame, session: &str) -> Result<(PathBuf, Request, Target), String> {
+    fn options_request(
+        &self,
+        game: &LibraryGame,
+        session: &str,
+    ) -> Result<(PathBuf, Request, Target), String> {
         let dir = self.options_session(session)?;
         let bytes = fs::read(dir.join("request.json"))
             .map_err(|_| "This mod's install options have expired. Install it again.")?;
@@ -888,20 +915,31 @@ pub(in crate::mods) mod tests {
         let staged = dir.path().join("staged");
         let mut files = wizard.stage(&staged).unwrap();
         files.sort();
-        assert_eq!(files, [PathBuf::from("Plugin.esp"), "Textures/rock.dds".into()]);
-        assert_eq!(fs::read_to_string(staged.join("Textures/rock.dds")).unwrap(), "2k");
+        assert_eq!(
+            files,
+            [PathBuf::from("Plugin.esp"), "Textures/rock.dds".into()]
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("Textures/rock.dds")).unwrap(),
+            "2k"
+        );
 
         // Choosing 1K hides the patch step and drops its choices.
         wizard.toggle(0, 0, 0);
         assert_eq!(names(&wizard), ["Resolution"]);
         let staged = dir.path().join("staged-1k");
         wizard.stage(&staged).unwrap();
-        assert_eq!(fs::read_to_string(staged.join("textures/rock.dds")).unwrap(), "1k");
+        assert_eq!(
+            fs::read_to_string(staged.join("textures/rock.dds")).unwrap(),
+            "1k"
+        );
 
         // Saved choices replay on a fresh wizard, as they do for updates.
         let saved = wizard.choices();
         fs::write(game.join("skse64_loader.exe"), b"MZ").unwrap();
-        let mut again = Wizard::open(&root, &method(), &game.join("Data")).unwrap().unwrap();
+        let mut again = Wizard::open(&root, &method(), &game.join("Data"))
+            .unwrap()
+            .unwrap();
         assert_eq!(
             again.steps()[1].groups[0].choices[0].usability,
             Usability::Recommended
@@ -916,11 +954,23 @@ pub(in crate::mods) mod tests {
         use Usability::*;
         assert_eq!(settle(Pick::One, &[Optional, Optional], None), [0]);
         assert_eq!(settle(Pick::One, &[NotUsable, Optional], None), [1]);
-        assert_eq!(settle(Pick::AtMostOne, &[Optional, Optional], None), Vec::<usize>::new());
-        assert_eq!(settle(Pick::Any, &[Required, Optional], Some(vec![1])), [0, 1]);
-        assert_eq!(settle(Pick::AtLeastOne, &[Optional, Optional], Some(vec![])), [0]);
+        assert_eq!(
+            settle(Pick::AtMostOne, &[Optional, Optional], None),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            settle(Pick::Any, &[Required, Optional], Some(vec![1])),
+            [0, 1]
+        );
+        assert_eq!(
+            settle(Pick::AtLeastOne, &[Optional, Optional], Some(vec![])),
+            [0]
+        );
         assert_eq!(settle(Pick::All, &[Optional, NotUsable], None), [0, 1]);
-        assert_eq!(settle(Pick::Any, &[NotUsable], Some(vec![0])), Vec::<usize>::new());
+        assert_eq!(
+            settle(Pick::Any, &[NotUsable], Some(vec![0])),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]
@@ -950,8 +1000,14 @@ pub(in crate::mods) mod tests {
         let staged = dir.path().join("staged");
         let mut files = wizard.stage(&staged).unwrap();
         files.sort();
-        assert_eq!(files, [PathBuf::from("Plugin.esp"), "textures/a.dds".into()]);
-        assert_eq!(fs::read_to_string(staged.join("textures/a.dds")).unwrap(), "option");
+        assert_eq!(
+            files,
+            [PathBuf::from("Plugin.esp"), "textures/a.dds".into()]
+        );
+        assert_eq!(
+            fs::read_to_string(staged.join("textures/a.dds")).unwrap(),
+            "option"
+        );
     }
 
     #[test]
