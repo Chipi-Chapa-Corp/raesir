@@ -25,6 +25,7 @@ pub struct Scan<'a> {
 }
 
 pub fn scan(
+    options: &ScanOptions,
     report: &Report,
     previous: Option<&Report>,
     prefixes: Vec<Location>,
@@ -38,7 +39,11 @@ pub fn scan(
         verified: BTreeSet::new(),
         warnings: vec![],
     };
-    epic_beta::scan(&mut scan);
+    let epic_v2_path = options
+        .provider_paths
+        .get("epic_v2")
+        .map(Path::new);
+    epic_beta::scan(&mut scan, epic_v2_path);
     ubisoft::scan(&mut scan);
     xbox::scan(&mut scan);
     wargaming::scan(&mut scan);
@@ -186,10 +191,12 @@ mod tests {
         );
         let report = report();
         let mut scan = fixture(&report, dir.path());
-        epic_beta::scan(&mut scan);
+        epic_beta::scan(&mut scan, None);
         assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
         assert_eq!(scan.games.len(), 1);
         let game = &scan.games[0];
+        assert_eq!(game.store, "epic_v2");
+        assert_eq!(game.client, "Epic v2");
         assert_eq!(game.title, "Preview fixture");
         assert_eq!(game.installations[0].state, "installed");
         assert!(game.launch.is_some());
@@ -198,9 +205,34 @@ mod tests {
         );
         write(&profile.join("installations.jsonl"), &(journal + "{broken"));
         let mut scan = fixture(&report, dir.path());
-        epic_beta::scan(&mut scan);
+        epic_beta::scan(&mut scan, None);
         assert!(scan.games.is_empty());
         assert_eq!(scan.warnings.len(), 1);
+    }
+
+    #[test]
+    fn epic_v2_imports_owned_library_from_flatpak_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join(".var/app/com.epicgames.eglv2/data/com.epicgames.eglv2");
+        write(
+            &profile.join("cache/prod/catalog-cache.json"),
+            r#"{"items":{"item-1":{"item":{"title":"Fortnite","productSlug":"fortnite","keyImages":[{"type":"DieselGameBoxTall","url":"https://example.com/fn.jpg"}]}}}}"#,
+        );
+        write(
+            &profile.join("cache/prod/account/acct-1/library-cache.json"),
+            r#"{"items":[{"appId":{"namespaceId":"fn","itemId":"item-1","appName":"Fortnite"},"recordType":"APPLICATION","owned":true}]}"#,
+        );
+        let report = report();
+        let mut scan = fixture(&report, dir.path());
+        epic_beta::scan(&mut scan, None);
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+        assert_eq!(scan.games.len(), 1);
+        let game = &scan.games[0];
+        assert_eq!(game.store, "epic_v2");
+        assert_eq!(game.title, "Fortnite");
+        assert!(game.in_library);
+        assert!(game.installations.is_empty());
+        assert!(game.library.is_some());
     }
     #[test]
     fn xbox_imports_only_game_entitlements_and_uses_nexus_internal_id() {

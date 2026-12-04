@@ -252,7 +252,7 @@ pub(in crate::mods) fn plan(target: &Target) -> Option<DirectPlan> {
 
 /// Whether a modded launch would differ from Play for this game.
 pub fn available(game: &LibraryGame) -> bool {
-    matches!(game.store.as_str(), "steam" | "epic" | "gog")
+    matches!(game.store.as_str(), "steam" | "epic" | "epic_v2" | "gog")
         && Target::resolve(game).is_some_and(|target| plan(&target).is_some())
 }
 

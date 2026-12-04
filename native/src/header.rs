@@ -8,6 +8,7 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, PartialEq)]
 pub struct HeaderState {
     pub store: Option<usize>,
+    pub visible_stores: Vec<usize>,
     pub status: u8,
     pub os: u8,
     pub access: u8,
@@ -49,7 +50,8 @@ struct HeaderLayout {
 impl HeaderState {
     fn layout(&self) -> HeaderLayout {
         let inner = self.viewport / self.zoom - 2. * BAR_MARGIN;
-        let stores = pill_width(STORES.len() + 1);
+        let visible_count = self.visible_stores.len();
+        let stores = pill_width(visible_count + 1);
         let access = pill_width(3);
         let status_and_os = 2. * pill_width(3) + PILL_GAP;
         let verification = if self.show_verification {
@@ -94,7 +96,7 @@ impl HeaderState {
             };
             let actions = actions - PILL_GAP + gap + queue_icon;
             let available = inner - stores - actions - 2. * gap - 7.;
-            let delta = (available / (STORES.len() + 6) as f32).min(0.);
+            let delta = (available / (visible_count + 6) as f32).min(0.);
             (7. + available.max(0.), BUTTON_WIDTH + delta, gap, gap, true)
         };
         HeaderLayout {
@@ -385,7 +387,8 @@ impl Header {
         }));
         pill()
             .child(all)
-            .children(STORES.iter().enumerate().map(|(i, name)| {
+            .children(self.state.visible_stores.iter().copied().map(|i| {
+                let name = STORES[i];
                 button_tooltip(
                     sized_button(("store", i), name, self.state.store == Some(i), width),
                     STORE_NAMES[i],

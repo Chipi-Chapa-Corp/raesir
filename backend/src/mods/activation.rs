@@ -49,7 +49,7 @@ pub(super) fn prefix(game: &LibraryGame, install: &Path) -> Option<PathBuf> {
                 .then(|| apps.join("compatdata").join(&game.id).join("pfx"))
                 .filter(|p| p.join("drive_c").is_dir())
         }
-        "epic" | "gog" => {
+        "epic" | "epic_v2" | "gog" => {
             let home = crate::platform::home()?;
             [
                 home.join(".config/heroic/GamesConfig"),
@@ -134,7 +134,7 @@ fn plugin_rules(target: &Target) -> Option<PluginRules> {
         "skyrim-se" | "skyrim-ae" => (
             ListLocation::Prefix(match target.store.as_str() {
                 "gog" => "Skyrim Special Edition GOG",
-                "epic" => "Skyrim Special Edition EPIC",
+                "epic" | "epic_v2" => "Skyrim Special Edition EPIC",
                 _ => "Skyrim Special Edition",
             }),
             ListFormat::Starred,

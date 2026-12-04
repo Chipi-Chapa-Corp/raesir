@@ -40,6 +40,8 @@ pub struct ScanOptions {
     pub sources: Vec<Source>,
     #[serde(default)]
     pub mappings: Vec<PathMapping>,
+    #[serde(default)]
+    pub provider_paths: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

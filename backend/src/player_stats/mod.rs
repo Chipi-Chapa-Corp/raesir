@@ -165,7 +165,7 @@ fn number(value: &serde_json::Value) -> Option<f64> {
 pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
     let mut stats = match game.store.as_str() {
         "steam" => steam::cached(game, report),
-        "epic" => epic::cached(game, report),
+        "epic" | "epic_v2" => epic::cached(game, report),
         "ubisoft" => ubisoft::cached(game, report, root),
         "ea" => local::ea(game, report),
         "xbox" => xbox::cached(game),
@@ -243,7 +243,7 @@ pub fn refresh(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats 
     }
     let refreshed = match game.store.as_str() {
         "steam" => steam::refresh(game, &mut stats),
-        "epic" => epic::refresh(game, report, &mut stats),
+        "epic" | "epic_v2" => epic::refresh(game, report, &mut stats),
         "xbox" => xbox::refresh(game, &mut stats),
         _ => false,
     };

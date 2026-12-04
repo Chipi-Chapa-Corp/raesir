@@ -143,6 +143,20 @@ pub fn scan(options: &ScanOptions, owned: &OwnedLibrary, previous: Option<&Repor
         }
         sources.extend(discovered);
     }
+    if let Some(custom) = options.provider_paths.get("steam") {
+        let p = PathBuf::from(custom);
+        if p.exists() {
+            let discovered = platform::sources_at(&p, Os::host());
+            if discovered.is_empty() && p.is_dir() {
+                sources.push(Source {
+                    path: p.to_string_lossy().into_owned(),
+                    os: Os::host(),
+                });
+            } else {
+                sources.extend(discovered);
+            }
+        }
+    }
     scan_sources(
         &sources,
         &mounts,

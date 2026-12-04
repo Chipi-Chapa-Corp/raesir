@@ -28,6 +28,7 @@ mod header;
 mod icons;
 mod library;
 mod nexus_account;
+mod providers_ui;
 mod recent;
 mod video;
 mod views;
@@ -40,10 +41,19 @@ use smooth_scroll::SmoothWheel;
 #[cfg(feature = "benchmark")]
 mod benchmark;
 
-const STORES: [&str; 6] = ["steam", "epic", "ea", "ubisoft", "xbox", "wargaming"];
-const STORE_NAMES: [&str; 6] = [
+const STORES: [&str; 7] = [
+    "steam",
+    "epic",
+    "epic_v2",
+    "ea",
+    "ubisoft",
+    "xbox",
+    "wargaming",
+];
+const STORE_NAMES: [&str; 7] = [
     "Steam",
     "Epic Games",
+    "Epic Games v2",
     "EA",
     "Ubisoft Connect",
     "Xbox",
@@ -58,6 +68,7 @@ const CARD_POSTER_RATIO: f32 = 1.5;
 enum UninstallTarget {
     Game(String),
     XboxCli,
+    Provider(raesir_backend::providers::ProviderId),
 }
 
 struct Launcher {
@@ -71,6 +82,8 @@ struct Launcher {
     load_task: Option<Task<()>>,
     ferestre_task: Option<(library::FerestreSetup, Task<()>)>,
     ferestre_cli_checked: Option<Instant>,
+    providers_open: bool,
+    provider_task: Option<(raesir_backend::providers::ProviderId, &'static str, Task<()>)>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -159,8 +172,11 @@ impl Launcher {
             this.query = search.read(cx).as_str().to_owned();
             this.filter(cx);
         });
+        let visible_stores = backend.visible_stores();
+        let store = store.filter(|i| visible_stores.contains(i));
         let header_state = HeaderState {
             store,
+            visible_stores,
             status,
             os,
             access,
@@ -207,6 +223,8 @@ impl Launcher {
             load_task: None,
             ferestre_task: None,
             ferestre_cli_checked: None,
+            providers_open: false,
+            provider_task: None,
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -882,6 +900,7 @@ impl Render for Launcher {
         self.viewport_height = f32::from(window.viewport_size().height);
         let header_state = HeaderState {
             store: self.store,
+            visible_stores: self.backend.visible_stores(),
             status: self.status,
             os: self.os,
             access: self.access,
@@ -987,6 +1006,12 @@ impl Render for Launcher {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ClearSearch, window, cx| {
                 if this.confirm.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.providers_open {
+                    this.providers_open = false;
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -1179,6 +1204,7 @@ impl Render for Launcher {
                 })
             })
             .when(self.menu, |d| d.child(self.settings(cx)))
+            .when(self.providers_open, |d| d.child(self.providers_modal(cx)))
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))
             .when(self.confirm.is_some(), |d| {

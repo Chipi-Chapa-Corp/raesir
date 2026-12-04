@@ -254,6 +254,16 @@ pub fn scan(
             }
         }
     }
+    if let Some(custom) = options.provider_paths.get("epic") {
+        let root = Path::new(custom);
+        if root.exists() {
+            let start = sources.len();
+            sources.extend(sources_at(root, Os::host()));
+            for source in &mut sources[start..] {
+                source.local = true;
+            }
+        }
+    }
     for source in &options.sources {
         let root = Path::new(&source.path);
         if platform::os_at(root) != Os::Unknown {

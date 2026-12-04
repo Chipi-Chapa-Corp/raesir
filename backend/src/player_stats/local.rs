@@ -22,7 +22,7 @@ pub(super) fn playtime(game: &LibraryGame, report: &Report) -> Option<u64> {
             ".var/app/com.heroicgameslauncher.hgl/config/heroic",
             "AppData/Roaming/heroic",
         ] {
-            if game.store != "epic" {
+            if !matches!(game.store.as_str(), "epic" | "epic_v2") {
                 continue;
             }
             if let Some(v) = json(&home.path.join(suffix).join("store/timestamp.json"))
@@ -57,7 +57,7 @@ pub(super) fn playtime(game: &LibraryGame, report: &Report) -> Option<u64> {
 fn lutris(db: &rusqlite::Connection, game: &LibraryGame) -> Option<u64> {
     let services = match game.store.as_str() {
         "steam" => ["steam", "steam"],
-        "epic" => ["epic", "epic"],
+        "epic" | "epic_v2" => ["epic", "epic"],
         "ubisoft" => ["uplay", "ubisoft"],
         "ea" => ["origin", "ea_app"],
         _ => return None,

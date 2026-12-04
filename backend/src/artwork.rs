@@ -29,7 +29,7 @@ fn stem(game: &LibraryGame) -> String {
     if game.store == "xbox" {
         "portrait-v2".hash(&mut hash);
     }
-    if game.store == "epic" {
+    if matches!(game.store.as_str(), "epic" | "epic_v2") {
         "epic-portrait-v1".hash(&mut hash);
     }
     if game.store == "ubisoft" {
@@ -157,7 +157,7 @@ pub fn fetch_cancelable(
         return Err("Artwork request superseded".into());
     }
     let provider_cover = match game.store.as_str() {
-        "epic" => crate::details::epic_cover(http, game).ok(),
+        "epic" | "epic_v2" => crate::details::epic_cover(http, game).ok(),
         "ea" => crate::details::ea_cover(http, game).ok(),
         _ => None,
     };

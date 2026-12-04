@@ -20,7 +20,7 @@ pub(super) fn registration(game: &LibraryGame) -> Option<&'static GameRegistrati
     let mut matches = modde_games::all_games().iter().filter(|entry| {
         let id = match game.store.as_str() {
             "steam" => entry.launcher.steam_app_id,
-            "epic" => entry.launcher.heroic_epic_app_id,
+            "epic" | "epic_v2" => entry.launcher.heroic_epic_app_id,
             "gog" => entry.launcher.heroic_gog_app_id,
             _ => None,
         };

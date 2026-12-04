@@ -122,6 +122,28 @@ pub(crate) fn dialog_actions() -> Div {
     div().flex().justify_end().gap(rems(0.5))
 }
 
+pub(crate) fn switch_pill(enabled: bool) -> Div {
+    div()
+        .w(rems(2.8))
+        .h(rems(1.6))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .p(rems(0.2))
+        .bg(if enabled {
+            rgba(0x9ff4bcff)
+        } else {
+            rgba(0xffffff29)
+        })
+        .when(enabled, |d| d.justify_end())
+        .child(div().size(rems(1.2)).rounded_full().bg(if enabled {
+            rgb(0x20342a)
+        } else {
+            rgb(0xf0f0f0)
+        }))
+}
+
 fn setting_switch(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
     div()
         .id(id)
@@ -133,23 +155,7 @@ fn setting_switch(id: &'static str, label: &'static str, enabled: bool) -> State
         .py(rems(0.6))
         .cursor_pointer()
         .child(label)
-        .child(
-            div()
-                .w(rems(2.8))
-                .h(rems(1.6))
-                .flex_none()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .p(rems(0.2))
-                .bg(if enabled { rgba(0x9ff4bcff) } else { rgba(0xffffff29) })
-                .when(enabled, |d| d.justify_end())
-                .child(div().size(rems(1.2)).rounded_full().bg(if enabled {
-                    rgb(0x20342a)
-                } else {
-                    rgb(0xf0f0f0)
-                })),
-        )
+        .child(switch_pill(enabled))
 }
 
 impl Launcher {
@@ -473,6 +479,20 @@ impl Launcher {
                     cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
                     cx.notify();
                 })))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Providers")
+                    .child(
+                        text_button("configure-providers-setting", "Configure").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.open_providers(cx);
+                            }),
+                        ),
+                    ),
+            )
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
             })
@@ -626,6 +646,20 @@ impl Launcher {
                 "Uninstall the Xbox CLI?".into(),
                 "Removes the Ferestre CLI installed by Raesir. Your Xbox games, sign-in, and runtime are kept.".into(),
             ),
+            UninstallTarget::Provider(id) => match id {
+                raesir_backend::providers::ProviderId::Xbox => (
+                    "Uninstall the Xbox CLI?".into(),
+                    "Removes the Ferestre CLI installed by Raesir. Your Xbox games, sign-in, and runtime are kept.".into(),
+                ),
+                raesir_backend::providers::ProviderId::EpicV2 => (
+                    "Uninstall Epic Games Launcher v2?".into(),
+                    "Removes the Epic Games Launcher v2 AppImage installed by Raesir. Your Epic games and sign-in data are kept.".into(),
+                ),
+                other => (
+                    format!("Uninstall {}?", other.label()),
+                    "Removes the client installed by Raesir.".into(),
+                ),
+            },
             UninstallTarget::Game(key) => {
                 let Some(game) = self.games.iter().find(|g| &g.source.key == key) else {
                     return div().into_any_element();
@@ -675,6 +709,7 @@ impl Launcher {
                                     match &target {
                                         UninstallTarget::Game(key) => this.dispatch(key.clone(), "uninstall", cx),
                                         UninstallTarget::XboxCli => this.configure_ferestre(FerestreSetup::UninstallCli, cx),
+                                        UninstallTarget::Provider(id) => this.uninstall_provider(*id, cx),
                                     }
                                 })),
                         ),

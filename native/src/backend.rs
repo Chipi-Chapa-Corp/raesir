@@ -238,7 +238,19 @@ impl Backend {
     }
 
     fn scan_inventory(&self, warnings: Vec<String>) -> Arc<Report> {
-        let mut report = storage::scan_and_save(&self.data, &ScanOptions::default());
+        let provider_paths = self
+            .provider_preferences()
+            .into_iter()
+            .filter_map(|(id, pref)| {
+                let path = pref.path?.trim().to_owned();
+                (!path.is_empty()).then(|| (id.id().to_owned(), path))
+            })
+            .collect();
+        let options = ScanOptions {
+            provider_paths,
+            ..ScanOptions::default()
+        };
+        let mut report = storage::scan_and_save(&self.data, &options);
         report.warnings.extend(warnings);
         self.set(report)
     }
@@ -1880,6 +1892,108 @@ impl Backend {
         }
     }
 
+    pub fn provider_preferences(
+        &self,
+    ) -> HashMap<raesir_backend::providers::ProviderId, raesir_backend::providers::ProviderPreference>
+    {
+        use raesir_backend::providers::{ProviderId, ProviderPreference};
+        let ui = self.ui().lock().unwrap_or_else(|e| e.into_inner());
+        ui.get("providers")
+            .and_then(serde_json::Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| {
+                let id = ProviderId::from_id(key)?;
+                let pref = serde_json::from_value::<ProviderPreference>(value.clone()).ok()?;
+                Some((id, pref))
+            })
+            .collect()
+    }
+
+    pub fn visible_stores(&self) -> Vec<usize> {
+        let prefs = self.provider_preferences();
+        crate::STORES
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| {
+                raesir_backend::providers::ProviderId::from_id(name)
+                    .and_then(|id| prefs.get(&id))
+                    .is_none_or(|pref| pref.visible)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    pub fn set_provider_visible(
+        &self,
+        id: raesir_backend::providers::ProviderId,
+        visible: bool,
+    ) {
+        let mut prefs = self.provider_preferences();
+        prefs.entry(id).or_default().visible = visible;
+        self.write_provider_preferences(&prefs);
+    }
+
+    pub fn set_provider_path(
+        &self,
+        id: raesir_backend::providers::ProviderId,
+        path: Option<String>,
+    ) {
+        let mut prefs = self.provider_preferences();
+        let cleaned = path
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
+        prefs.entry(id).or_default().path = cleaned;
+        self.write_provider_preferences(&prefs);
+    }
+
+    fn write_provider_preferences(
+        &self,
+        prefs: &HashMap<
+            raesir_backend::providers::ProviderId,
+            raesir_backend::providers::ProviderPreference,
+        >,
+    ) {
+        let map: serde_json::Map<String, serde_json::Value> = prefs
+            .iter()
+            .filter_map(|(id, pref)| {
+                serde_json::to_value(pref)
+                    .ok()
+                    .map(|value| (id.id().to_owned(), value))
+            })
+            .collect();
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("providers".into(), serde_json::Value::Object(map));
+    }
+
+    pub fn provider_statuses(&self) -> Vec<raesir_backend::providers::ProviderStatus> {
+        let report = self.report.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let prefs = self.provider_preferences();
+        raesir_backend::providers::inspect(report.as_deref(), &prefs)
+    }
+
+    pub fn install_epic_v2(&self) -> Result<Arc<Report>, String> {
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Client installation is disabled in the fixture profile".into());
+        }
+        raesir_backend::epic_v2::install()?;
+        Ok(self.scan_inventory(Vec::new()))
+    }
+
+    pub fn uninstall_epic_v2(&self) -> Result<Arc<Report>, String> {
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Client removal is disabled in the fixture profile".into());
+        }
+        raesir_backend::epic_v2::uninstall()?;
+        Ok(self.scan_inventory(Vec::new()))
+    }
+
     pub fn save_ui(&self) {
         let _save = self.ui_save.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ui) = self.ui.get() else { return };
@@ -2107,7 +2221,7 @@ mod tests {
             LibraryFilters {
                 status: 0,
                 os: 2,
-                store: Some(3),
+                store: crate::STORES.iter().position(|store| *store == "ubisoft"),
                 ..defaults
             }
         );
@@ -2134,6 +2248,39 @@ mod tests {
         assert!(!reopened.partition_choices().contains_key("windows-uuid"));
         assert!(reopened.partition_choices().contains_key("linux-uuid"));
         assert_eq!(reopened.zoom(), 19.);
+    }
+
+    #[test]
+    fn provider_preferences_persist_visibility_and_custom_paths() {
+        use raesir_backend::providers::ProviderId;
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fixture(dir.path());
+        assert_eq!(backend.visible_stores().len(), crate::STORES.len());
+
+        backend.set_provider_visible(ProviderId::EpicV2, false);
+        backend.set_provider_path(ProviderId::EpicV2, Some("/custom/eglv2".into()));
+        backend.save_ui();
+
+        let reopened = fixture(dir.path());
+        let prefs = reopened.provider_preferences();
+        assert!(!prefs[&ProviderId::EpicV2].visible);
+        assert_eq!(
+            prefs[&ProviderId::EpicV2].path.as_deref(),
+            Some("/custom/eglv2")
+        );
+        let epic_v2_index = crate::STORES
+            .iter()
+            .position(|store| *store == "epic_v2")
+            .unwrap();
+        assert!(!reopened.visible_stores().contains(&epic_v2_index));
+
+        reopened.set_provider_visible(ProviderId::EpicV2, true);
+        reopened.set_provider_path(ProviderId::EpicV2, None);
+        reopened.save_ui();
+
+        let reopened = fixture(dir.path());
+        assert!(reopened.visible_stores().contains(&epic_v2_index));
+        assert_eq!(reopened.provider_preferences()[&ProviderId::EpicV2].path, None);
     }
 
     #[test]

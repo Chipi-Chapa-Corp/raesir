@@ -196,7 +196,7 @@ pub fn can_discover_mods(game: &LibraryGame) -> bool {
         && game.is_game != Some(false)
         && matches!(
             game.store.as_str(),
-            "steam" | "epic" | "xbox" | "ea" | "ubisoft" | "wargaming" | "gog"
+            "steam" | "epic" | "epic_v2" | "xbox" | "ea" | "ubisoft" | "wargaming" | "gog"
         )
 }
 
@@ -288,7 +288,7 @@ pub fn community(game: &LibraryGame) -> Option<&'static str> {
                 distribution.identifier == game.id
                     && match game.store.as_str() {
                         "steam" => distribution.platform == "steam",
-                        "epic" => distribution.platform == "epic-games-store",
+                        "epic" | "epic_v2" => distribution.platform == "epic-games-store",
                         "xbox" => distribution.platform == "xbox-game-pass",
                         "ea" => distribution.platform == "origin",
                         _ => false,

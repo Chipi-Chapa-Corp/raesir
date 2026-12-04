@@ -255,7 +255,8 @@ fn media_key(url: &str, full_size: bool) -> String {
 fn details_fresh(data: &Details, game: &LibraryGame) -> bool {
     raesir_backend::util::unix_now().saturating_sub(data.updated) < 21600
         && (data.description.is_empty() || data.description_html.is_some())
-        && (!matches!(game.store.as_str(), "epic" | "ea" | "ubisoft") || data.store_url.is_some())
+        && (!matches!(game.store.as_str(), "epic" | "epic_v2" | "ea" | "ubisoft")
+            || data.store_url.is_some())
 }
 
 fn header_frame() -> Div {
@@ -395,11 +396,13 @@ fn client_icon(client: &str, store: &str) -> &'static str {
         "EA app" | "Origin" => return "ea",
         "Ubisoft Connect" => return "ubisoft",
         "Epic" => return "epic",
+        "Epic v2" | "Epic Preview" => return "epic_v2",
         _ => {}
     }
     match store {
         "steam" => "steam",
         "epic" => "epic",
+        "epic_v2" => "epic_v2",
         "ea" => "ea",
         "ubisoft" => "ubisoft",
         "wargaming" => "wargaming",

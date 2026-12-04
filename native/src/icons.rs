@@ -95,6 +95,7 @@ pub fn assets() -> AssetRegistry {
         asset!("store", "adwaita/org.gnome.Software-symbolic.svg"),
         asset!("steam", "steam.svg"),
         asset!("epic", "epicgames.svg"),
+        asset!("epic_v2", "epicgames.svg"),
         asset!("ea", "ea.svg"),
         asset!("ubisoft", "ubisoft.svg"),
         asset!("xbox", "xbox.svg"),
@@ -110,6 +111,7 @@ pub fn icon(name: &'static str) -> Svg {
     let (color, size) = match name {
         "steam" => (0x66c0f4, 1.55),
         "epic" | "ubisoft" | "wargaming" => (0xf5f5f5, 1.55),
+        "epic_v2" => (0x68d4ff, 1.55),
         "ea" => (0xff585d, 1.55),
         "xbox" => (0x107c10, 1.55),
         "game-pass" => (0xf5f5f5, 1.55),

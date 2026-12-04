@@ -249,7 +249,7 @@ fn library_action(game: &LibraryGame) -> Result<GameAction, String> {
         "steam" => format!("steam://nav/games/details/{id}"),
         "ubisoft" => format!("uplay://open/game/{id}"),
         "ea" => "origin2://library/open".into(),
-        "epic" => "com.epicgames.launcher://store/library".into(),
+        "epic" | "epic_v2" => "com.epicgames.launcher://store/library".into(),
         "xbox" => "ms-xbox://".into(),
         _ => return Err("This client does not expose its library".into()),
     };
@@ -269,7 +269,7 @@ fn library_action(game: &LibraryGame) -> Result<GameAction, String> {
     }
     let desktop = match game.client.as_str() {
         "Heroic" => "heroic",
-        "Epic" | "Epic Preview" => "epic",
+        "Epic" | "Epic Preview" | "Epic v2" => "epic",
         "Lutris" => "lutris",
         "Bottles" => "bottles",
         "Xodus Nexus" | "Nexus" => "nexus",
