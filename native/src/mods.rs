@@ -69,6 +69,17 @@ impl Row {
     }
 }
 
+pub(crate) fn related_mod_source(id: &str) -> &'static str {
+    match id.split_once(':').map(|(source, _)| source) {
+        Some("nexus") => "Nexus Mods",
+        Some("workshop") => "Steam Workshop",
+        Some("modworkshop") => "ModWorkshop",
+        Some("gamebanana") => "GameBanana",
+        Some("hexium") => "Hexium",
+        _ => "Thunderstore",
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ModAction {
     Install,
@@ -78,20 +89,41 @@ pub(crate) enum ModAction {
 }
 
 impl ModAction {
-    pub fn button(self, id: impl Into<ElementId>, busy: bool, compact: bool) -> Stateful<Div> {
+    pub fn button(
+        self,
+        id: impl Into<ElementId>,
+        busy: bool,
+        compact: bool,
+        unavailable: Option<&str>,
+    ) -> Stateful<Div> {
         let (label, glyph) = match self {
             Self::Install => ("Install", "install"),
             Self::Uninstall => ("Uninstall", "trash"),
             Self::SignIn => ("Sign in to install", "external"),
             Self::Import => ("Import downloaded archive", "more"),
         };
-        let primary = !matches!(self, Self::Uninstall);
+        let disabled = unavailable.is_some() && !busy;
+        let primary = !disabled && !matches!(self, Self::Uninstall);
         let color = if primary { 0x202020 } else { 0xf0f0f0 };
+        let button = if disabled {
+            header::button_shell(id, false)
+                .role(Role::Button)
+                .text_color(rgb(color))
+                .bg(rgba(0x101010b8))
+                .opacity(0.55)
+                .cursor_default()
+        } else {
+            item_action(id, primary)
+        };
         header::button_tooltip(
-            item_action(id, primary),
-            if busy { "Working…" } else { label },
+            button,
+            if busy {
+                "Working…"
+            } else {
+                unavailable.unwrap_or(label)
+            },
         )
-        .aria_disabled(busy)
+        .aria_disabled(busy || disabled)
         .child(if busy {
             header::spinner_colored("mod-action-busy", 1.2, color)
         } else {
@@ -130,6 +162,7 @@ pub struct ModBrowser {
     zoom: f32,
     loading: bool,
     installing: Option<String>,
+    install_blockers: HashMap<String, String>,
     error: Option<String>,
     profiles_open: bool,
     profile_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -207,6 +240,7 @@ impl Launcher {
                 zoom,
                 loading: false,
                 installing: None,
+                install_blockers: HashMap::new(),
                 error: None,
                 profiles_open: false,
                 profile_bounds: Default::default(),
@@ -309,21 +343,66 @@ impl ModBrowser {
             .or_else(|| installed.then(|| (id.to_owned(), true)))
     }
 
-    pub(crate) fn mod_action(&self, id: &str, installed: bool, cx: &App) -> Option<ModAction> {
+    pub(crate) fn mod_action(
+        &self,
+        id: &str,
+        installed: bool,
+        cx: &App,
+    ) -> Result<ModAction, &str> {
+        if self.installing.is_some() {
+            return Err("A mod operation is in progress.");
+        }
+        if self.loading {
+            return Err("Mod profiles are loading.");
+        }
         if installed {
-            if id.starts_with("workshop:") && !raesir_backend::mods::can_manage_workshop(&self.game)
-            {
-                return None;
+            if id.starts_with("workshop:") {
+                raesir_backend::mods::check_workshop_management(&self.game)?;
             }
-            Some(ModAction::Uninstall)
-        } else if !self.can_manage_mod(id) {
-            None
-        } else if !id.starts_with("nexus:") || self.nexus_signed_in(cx) {
-            Some(ModAction::Install)
+            return Ok(ModAction::Uninstall);
+        }
+        self.check_mod_install(id)?;
+        if !id.starts_with("nexus:") || self.nexus_signed_in(cx) {
+            Ok(ModAction::Install)
         } else if raesir_backend::mods::nexus_account::configured() {
-            Some(ModAction::SignIn)
+            Ok(ModAction::SignIn)
         } else {
-            Some(ModAction::Import)
+            Ok(ModAction::Import)
+        }
+    }
+
+    fn check_mod_install(&self, id: &str) -> Result<(), &str> {
+        use raesir_backend::mods;
+
+        if let Some(reason) = self.install_blockers.get(id) {
+            return Err(reason);
+        }
+        let unsupported = "Raesir can't install mods from this source for this edition.";
+        match id.split_once(':') {
+            Some(("gamebanana", _)) => mods::check_gamebanana_install(&self.game),
+            Some(("workshop", _)) => mods::check_workshop_management(&self.game),
+            Some(("recipe", _)) => Ok(()),
+            Some(("nexus" | "modworkshop", _)) if mods::has_managed_nexus(&self.game) => Ok(()),
+            Some(("nexus", _)) => {
+                mods::check_modde_install(&self.game)?;
+                self.can_install_nexus()
+                    .then_some(())
+                    .ok_or("Raesir can't install Nexus mods for this edition.")
+            }
+            Some(("hexium", rest)) if !rest.contains(':') => {
+                self.manages_profiles().then_some(()).ok_or(unsupported)
+            }
+            Some(("hexium" | "local" | "modworkshop", _)) => mods::check_modde_install(&self.game),
+            _ => mods::community(&self.game).map(|_| ()).ok_or(unsupported),
+        }
+    }
+
+    pub(crate) fn block_install(&mut self, id: String, reason: String, cx: &mut Context<Self>) {
+        self.install_blockers.insert(id, reason);
+        if self.filter == 2 {
+            self.filter_rows(cx);
+        } else {
+            cx.notify();
         }
     }
 
@@ -353,26 +432,6 @@ impl ModBrowser {
         false
     }
 
-    fn can_manage_mod(&self, id: &str) -> bool {
-        match id.split_once(':') {
-            Some(("gamebanana", _)) => {
-                raesir_backend::mods::can_install_gamebanana(&self.game)
-                    || self.can_install_modde()
-            }
-            Some(("hexium", rest)) => {
-                (!rest.contains(':') && self.manages_profiles())
-                    || (rest.contains(':') && self.can_install_modde())
-            }
-            Some(("workshop", _)) => raesir_backend::mods::can_manage_workshop(&self.game),
-            Some(("modworkshop", _)) => {
-                raesir_backend::mods::has_managed_nexus(&self.game) || self.can_install_modde()
-            }
-            Some(("nexus", _)) => self.can_install_nexus(),
-            Some(("local", _)) => self.can_install_modde(),
-            _ => true,
-        }
-    }
-
     fn nexus_signed_in(&self, cx: &App) -> bool {
         self.owner
             .upgrade()
@@ -385,7 +444,7 @@ impl ModBrowser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.installing.is_some() || self.loading {
+        if self.mod_action(&id, installed, cx).is_err() {
             return;
         }
         if installed {
@@ -422,9 +481,6 @@ impl ModBrowser {
             self.error = None;
             cx.notify();
         } else if id.starts_with("nexus:") {
-            if !self.can_install_nexus() {
-                return;
-            }
             if self.nexus_signed_in(cx) {
                 self.perform_nexus_install(id, None, cx);
             } else if raesir_backend::mods::nexus_account::configured() {
@@ -467,19 +523,6 @@ impl ModBrowser {
             self.open_mod_row(row, window, cx);
             return;
         }
-        let source = if id.starts_with("nexus:") {
-            "Nexus Mods"
-        } else if id.starts_with("workshop:") {
-            "Steam Workshop"
-        } else if id.starts_with("modworkshop:") {
-            "ModWorkshop"
-        } else if id.starts_with("gamebanana:") {
-            "GameBanana"
-        } else if id.starts_with("hexium:") {
-            "Hexium"
-        } else {
-            "Thunderstore"
-        };
         let row = Row {
             id: id.to_owned(),
             title: if name.is_empty() {
@@ -498,7 +541,7 @@ impl ModBrowser {
             remote: true,
             local_tail: false,
             icon: String::new(),
-            source: source.into(),
+            source: related_mod_source(id).into(),
         };
         self.open_mod_row(row, window, cx);
     }
@@ -578,6 +621,9 @@ impl ModBrowser {
     }
 
     fn load(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        if refresh {
+            self.install_blockers.clear();
+        }
         self.load_discovery(None, refresh, false, cx);
         if self.game.store == "steam" || raesir_backend::mods::can_install_modde(&self.game) {
             let backend = self.backend.clone();
@@ -951,7 +997,9 @@ impl ModBrowser {
                 self.source_filter.is_none_or(|source| r.source == source)
                     && (self.filter == 0
                         || self.filter == 1 && r.installed
-                        || self.filter == 2 && !r.installed && self.can_manage_mod(&r.id))
+                        || self.filter == 2
+                            && !r.installed
+                            && self.check_mod_install(&r.id).is_ok())
                     && (r.remote && self.filter != 1 && self.discovery.query == self.query
                         || self.query.is_empty()
                         || r.search.contains(&self.query))
@@ -1181,16 +1229,24 @@ impl ModBrowser {
         let id = row.id.clone();
         let action_id = id.clone();
         let artwork = row.artwork_key().to_owned();
-        let actions = self.mod_action(&id, installed, cx).map(|action| {
-            div().child(
-                action
-                    .button(format!("mod-action-{action_id}"), busy, true)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
+        let action = self.mod_action(&id, installed, cx);
+        let available = action.is_ok();
+        let fallback = if installed {
+            ModAction::Uninstall
+        } else {
+            ModAction::Install
+        };
+        let actions = div().child(
+            action
+                .unwrap_or(fallback)
+                .button(format!("mod-action-{action_id}"), busy, true, action.err())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    if available && !busy {
                         this.request_mod_change(action_id.clone(), installed, window, cx);
-                    })),
-            )
-        });
+                    }
+                })),
+        );
         let badges = row.dependency.then(|| {
             div()
                 .absolute()
@@ -1220,9 +1276,9 @@ impl ModBrowser {
             ratio: self.card_ratio(),
             title: row.title.clone(),
             cover,
-            dimmed: !installed && self.mod_action(&row.id, installed, cx).is_some(),
+            dimmed: !installed && (available || busy),
         }
-        .render(format!("mod-poster-{id}"), badges, actions, self.zoom)
+        .render(format!("mod-poster-{id}"), badges, Some(actions), self.zoom)
         .id(format!("mod-card-{id}"))
         .on_hover(cx.listener(move |this, entered, _, cx| this.hover_art(&artwork, *entered, cx)))
         .on_click(cx.listener(move |this, _, window, cx| this.open_mod(&id, window, cx)))

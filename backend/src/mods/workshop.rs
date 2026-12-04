@@ -5,10 +5,25 @@ use serde_json::Value;
 const SOURCE: &str = "Steam Workshop";
 
 pub fn can_manage(game: &LibraryGame) -> bool {
-    cfg!(all(target_os = "linux", target_arch = "x86_64"))
-        && game.store == "steam"
-        && game.id.parse::<u32>().is_ok()
-        && steam_root_for_game(game).is_some()
+    check_manage(game).is_ok()
+}
+
+pub fn check_manage(game: &LibraryGame) -> Result<(), &'static str> {
+    management_target(game).map(|_| ())
+}
+
+fn management_target(game: &LibraryGame) -> Result<(u32, PathBuf), &'static str> {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        return Err("Manage Workshop items in Steam on this device.");
+    }
+    let app = game
+        .id
+        .parse::<u32>()
+        .ok()
+        .filter(|_| game.store == "steam")
+        .ok_or("Workshop requires the Steam edition.")?;
+    let root = steam_root_for_game(game).ok_or("Install the game through Steam first.")?;
+    Ok((app, root))
 }
 
 fn steam_root_for_game(game: &LibraryGame) -> Option<PathBuf> {
@@ -93,19 +108,12 @@ impl Manager {
         subscribe: bool,
     ) -> Result<Vec<u64>, String> {
         install::changes_allowed()?;
-        let appid = game
-            .id
-            .parse::<u32>()
-            .ok()
-            .filter(|_| game.store == "steam")
-            .ok_or("Steam Workshop is available for Steam games")?;
+        let (appid, root) = management_target(game)?;
         let item = package
             .strip_prefix("workshop:")
             .and_then(|id| id.parse::<u64>().ok())
             .filter(|&id| id > 0)
             .ok_or("Invalid Steam Workshop item")?;
-        let root = steam_root_for_game(game)
-            .ok_or("Install this game in Steam to subscribe to Workshop items")?;
         steam::workshop_subscribe(&root, appid, item, subscribe).map_err(String::from)?;
         let mut ids: std::collections::BTreeSet<u64> =
             self.workshop_installed(game).into_iter().collect();

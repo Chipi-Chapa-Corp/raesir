@@ -42,12 +42,14 @@ mod workshop;
 pub use launch::LaunchTask;
 pub use launch::direct::available as modded_launch_available;
 pub use modde::can_install as can_install_modde;
+pub use modde::check_install as check_modde_install;
 pub use nexus::has_managed_nexus;
-pub use workshop::can_manage as can_manage_workshop;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use nexus_install::NexusInstall;
 pub use steam::helper as steam_helper;
 pub use updates::{UpdateIssue, UpdateReport};
+pub use workshop::can_manage as can_manage_workshop;
+pub use workshop::check_manage as check_workshop_management;
 
 static ECOSYSTEM: LazyLock<Ecosystem> = LazyLock::new(|| {
     let mut ecosystem = Ecosystem::bundled();
@@ -211,6 +213,16 @@ pub fn local_game_folder(game: &LibraryGame) -> Option<PathBuf> {
 
 pub fn can_install_gamebanana(game: &LibraryGame) -> bool {
     deadlock::matches(game) && crate::catalog::local(&game.installations)
+}
+
+pub fn check_gamebanana_install(game: &LibraryGame) -> Result<(), &'static str> {
+    if deadlock::matches(game) {
+        can_install_gamebanana(game)
+            .then_some(())
+            .ok_or("Install the game on this device first.")
+    } else {
+        check_modde_install(game)
+    }
 }
 
 pub fn can_browse_mods(game: &LibraryGame) -> bool {

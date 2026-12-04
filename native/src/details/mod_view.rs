@@ -1,6 +1,8 @@
 use super::*;
+use crate::mods::ModAction;
 use raesir_backend::details::{
-    ModCompatibilityGroup, ModCompatibilityKind, ModPost, comments::CommentLink,
+    ModCompatibilityGroup, ModCompatibilityItem, ModCompatibilityKind, ModMetadata, ModPost,
+    comments::CommentLink,
 };
 
 const COMPAT_PREVIEW_LIMIT: usize = 6;
@@ -17,7 +19,9 @@ impl DetailsPage {
             .unwrap_or_default();
         let action = browser
             .as_ref()
-            .and_then(|browser| browser.read(cx).mod_action(&context.id, installed, cx));
+            .map_or(Err("Mod browser is unavailable."), |browser| {
+                browser.read(cx).mod_action(&context.id, installed, cx)
+            });
         let version = if installed && !context.version.is_empty() {
             context.version.as_str()
         } else {
@@ -85,48 +89,26 @@ impl DetailsPage {
                 }
             }
         }
-        if let Some(action) = action.or_else(|| busy.then_some(crate::mods::ModAction::Install)) {
-            let id = context.id.clone();
-            controls = controls.child(
-                action
-                    .button(
-                        if installed {
-                            "mod-uninstall"
-                        } else {
-                            "mod-install"
-                        },
-                        busy,
-                        false,
-                    )
-                    .h(rems(3.3))
-                    .on_click(move |_, window, cx| {
-                        if !busy && let Some(browser) = &browser {
-                            browser.update(cx, |browser, cx| {
-                                browser.request_mod_change(id.clone(), installed, window, cx)
-                            });
-                        }
-                    }),
-            );
+        let id = context.id.clone();
+        let (fallback, button_id) = if installed {
+            (ModAction::Uninstall, "mod-uninstall")
         } else {
-            let unavailable = if context.id.starts_with("workshop:") {
-                "Install this game in Steam on Linux to subscribe to Workshop items in-app."
-            } else {
-                "In-app installation is unavailable for this game."
-            };
-            controls = controls.child(header::button_tooltip(
-                header::item_action("mod-install-disabled", false)
-                    .h(rems(3.3))
-                    .w_auto()
-                    .px(rems(0.7))
-                    .gap(rems(0.35))
-                    .child(icon("install"))
-                    .child("Install")
-                    .aria_disabled(true)
-                    .opacity(0.55)
-                    .cursor_default(),
-                format!("{unavailable} Follow the mod's manual installation instructions."),
-            ));
-        }
+            (ModAction::Install, "mod-install")
+        };
+        let available = action.is_ok();
+        controls = controls.child(
+            action
+                .unwrap_or(fallback)
+                .button(button_id, busy, false, action.err())
+                .h(rems(3.3))
+                .when_some(browser.filter(|_| available && !busy), |d, browser| {
+                    d.on_click(move |_, window, cx| {
+                        browser.update(cx, |browser, cx| {
+                            browser.request_mod_change(id.clone(), installed, window, cx)
+                        });
+                    })
+                }),
+        );
         let mut facts = Vec::new();
         if !version.is_empty() {
             facts.push(format!("Version {version}"));
@@ -188,9 +170,29 @@ impl DetailsPage {
 
     pub(super) fn mod_compatibility(
         &self,
-        groups: &[ModCompatibilityGroup],
+        metadata: &ModMetadata,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let legacy_group;
+        let groups = if metadata.compatibility.is_empty() {
+            legacy_group = [ModCompatibilityGroup {
+                title: "Required mods".into(),
+                items: metadata
+                    .requirements
+                    .iter()
+                    .map(|requirement| ModCompatibilityItem {
+                        name: requirement.name.clone(),
+                        url: requirement.url.clone(),
+                        notes: requirement.notes.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }];
+            &legacy_group[..]
+        } else {
+            &metadata.compatibility
+        };
         let browser = self
             .mod_context
             .as_ref()
@@ -242,153 +244,73 @@ impl DetailsPage {
                                 .child(group.note.clone()),
                         )
                     });
-                let rows = div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(rems(0.6))
-                    .children(group.items.iter().take(visible_count).enumerate().map(
-                        |(item_idx, item)| {
-                            let resolved = item
-                                .mod_id
-                                .as_deref()
-                                .and_then(|id| {
+                let rows =
+                    div().flex().flex_wrap().gap(rems(0.6)).children(
+                        group.items.iter().take(visible_count).enumerate().map(
+                            |(item_idx, item)| {
+                                let resolved = item.mod_id.as_deref().and_then(|id| {
                                     browser
                                         .as_ref()
                                         .and_then(|b| b.read(cx).resolve_related_mod(id))
                                 });
-                            let open_id = resolved
-                                .as_ref()
-                                .map(|(id, _)| id.clone())
-                                .or_else(|| item.mod_id.clone());
-                            let installed = resolved.as_ref().is_some_and(|(_, inst)| *inst);
-                            let external_url = item.url.clone();
-                            let clickable = open_id.is_some() || external_url.is_some();
-                            let external_only = open_id.is_none() && external_url.is_some();
-                            let meta = [&item.author, &item.version, &item.notes]
-                                .into_iter()
-                                .filter(|value| !value.is_empty())
-                                .cloned()
-                                .collect::<Vec<_>>()
-                                .join(" · ");
-                            let is_conflict = group.kind == ModCompatibilityKind::Conflict;
-                            let card_bg = if is_conflict && installed {
-                                rgba(0xffcf7018)
-                            } else {
-                                rgba(0xffffff0a)
-                            };
-                            let card_border = if is_conflict && installed {
-                                rgba(0xffcf7070)
-                            } else {
-                                rgba(border_rgba)
-                            };
-                            let name_color = if is_conflict && clickable {
-                                rgb(0xffcf70)
-                            } else if clickable {
-                                rgb(0xf0f0f0)
-                            } else {
-                                rgb(0xd0d8d4)
-                            };
-                            let mut card = div()
-                                .id(("mod-compat", group_idx * 10_000 + item_idx))
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.2))
-                                .px(rems(0.95))
-                                .py(rems(0.65))
-                                .rounded(rems(0.9))
-                                .bg(card_bg)
-                                .border_1()
-                                .border_color(card_border)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(rems(0.45))
-                                        .child(
-                                            div()
-                                                .text_size(rems(1.05))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(name_color)
-                                                .child(item.name.clone()),
-                                        )
-                                        .when(external_only, |d| {
-                                            d.child(
-                                                icon("external")
-                                                    .size(rems(0.9))
-                                                    .text_color(rgb(0xb5c9bf)),
-                                            )
-                                        })
-                                        .when(installed, |d| {
-                                            let (badge_icon, badge_color, badge_bg) = if is_conflict
-                                            {
-                                                ("warning", 0xffcf70_u32, 0xffcf7024_u32)
-                                            } else {
-                                                ("check", 0x9ff4bc_u32, 0x9ff4bc1f_u32)
-                                            };
-                                            d.child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(rems(0.25))
-                                                    .px(rems(0.45))
-                                                    .py(rems(0.1))
-                                                    .rounded(rems(99.))
-                                                    .bg(rgba(badge_bg))
-                                                    .text_size(rems(0.8))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(badge_color))
-                                                    .child(
-                                                        icon(badge_icon)
-                                                            .size(rems(0.8))
-                                                            .text_color(rgb(badge_color)),
-                                                    )
-                                                    .child("Installed"),
-                                            )
-                                        }),
+                                let open_id = resolved
+                                    .as_ref()
+                                    .map(|(id, _)| id.clone())
+                                    .or_else(|| item.mod_id.clone());
+                                let open_id = open_id.filter(|_| browser.is_some());
+                                let installed =
+                                    resolved.as_ref().is_some_and(|(_, installed)| *installed);
+                                let cover = browser
+                                    .as_ref()
+                                    .zip(open_id.as_deref())
+                                    .and_then(|(browser, id)| browser.read(cx).mod_poster(id));
+                                let source =
+                                    item.mod_id.as_deref().map(crate::mods::related_mod_source);
+                                let url = item.url.clone();
+                                let is_conflict =
+                                    installed && group.kind == ModCompatibilityKind::Conflict;
+                                let card = compatibility_card(
+                                    item,
+                                    cover,
+                                    source,
+                                    installed,
+                                    is_conflict,
+                                    border_rgba,
                                 )
-                                .when(!meta.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(rems(0.92))
-                                            .text_color(rgb(0xb5c9bf))
-                                            .child(meta),
-                                    )
-                                });
-                            if clickable {
-                                let browser = browser.clone();
-                                let item_name = item.name.clone();
-                                card = card
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(0xffffff16)))
-                                    .on_click(move |_, window, cx| {
-                                        if let (Some(target), Some(browser)) = (&open_id, &browser)
-                                        {
-                                            let url = external_url.clone();
+                                .id(("mod-compat", group_idx * 10_000 + item_idx));
+                                if let Some((id, browser)) = open_id.zip(browser.clone()) {
+                                    let name = item.name.clone();
+                                    linked_card(card, "next", Role::Button).on_click(
+                                        move |_, window, cx| {
                                             browser.update(cx, |browser, cx| {
                                                 browser.open_related_mod(
-                                                    target,
-                                                    &item_name,
-                                                    url,
+                                                    &id,
+                                                    &name,
+                                                    url.clone(),
                                                     window,
                                                     cx,
-                                                )
+                                                );
                                             });
-                                        } else if let Some(url) = &external_url {
-                                            open_comment_link(url, cx);
-                                        }
-                                    });
-                            }
-                            card
-                        },
-                    ));
+                                        },
+                                    )
+                                } else if let Some(url) = url {
+                                    linked_card(card, "external", Role::Link).on_click(
+                                        move |_, _, cx| {
+                                            open_comment_link(&url, cx);
+                                        },
+                                    )
+                                } else {
+                                    card
+                                }
+                            },
+                        ),
+                    );
                 div()
                     .flex()
                     .flex_col()
                     .gap(rems(0.65))
                     .when(group_idx > 0, |d| {
-                        d.pt(rems(0.85))
-                            .border_t_1()
-                            .border_color(rgba(0xffffff14))
+                        d.pt(rems(0.85)).border_t_1().border_color(rgba(0xffffff14))
                     })
                     .child(header)
                     .child(rows)
@@ -468,6 +390,100 @@ impl DetailsPage {
                     })
             }))
     }
+}
+
+fn compatibility_card(
+    item: &ModCompatibilityItem,
+    cover: Option<Arc<RenderImage>>,
+    source: Option<&str>,
+    installed: bool,
+    conflict: bool,
+    border: u32,
+) -> Div {
+    let byline = [&item.author, &item.version]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let tile = div()
+        .size(rems(3.2))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(rems(0.55))
+        .overflow_hidden()
+        .bg(rgba(0xffffff0e))
+        .child(if let Some(cover) = cover {
+            img(cover)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else if let Some(source) = source {
+            crate::icons::mod_source_icon(source)
+        } else {
+            icon(if item.url.is_some() {
+                "document-open-symbolic"
+            } else {
+                "mods"
+            })
+            .into_any_element()
+        });
+    div()
+        .w(rems(23.))
+        .max_w(relative(1.))
+        .flex()
+        .items_center()
+        .gap(rems(0.7))
+        .p(rems(0.7))
+        .rounded(rems(0.9))
+        .bg(rgba(if conflict { 0xffcf7018 } else { 0xffffff0a }))
+        .border_1()
+        .border_color(rgba(if conflict { 0xffcf7070 } else { border }))
+        .child(tile)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(rems(0.2))
+                .whitespace_normal()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(wrap_review_text(&item.name)),
+                )
+                .when(!byline.is_empty(), |d| d.child(muted(byline)))
+                .when(!item.notes.is_empty(), |d| {
+                    d.child(muted(wrap_review_text(&item.notes)))
+                })
+                .when(installed, |d| {
+                    let (glyph, color) = if conflict {
+                        ("warning", 0xffcf70)
+                    } else {
+                        ("check", 0x9ff4bc)
+                    };
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.25))
+                            .text_size(rems(0.85))
+                            .text_color(rgb(color))
+                            .child(icon(glyph).size(rems(0.85)).text_color(rgb(color)))
+                            .child("Installed"),
+                    )
+                }),
+        )
+}
+
+fn linked_card(card: Stateful<Div>, glyph: &'static str, role: Role) -> Stateful<Div> {
+    card.role(role)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(0xffffff16)))
+        .child(icon(glyph).size(rems(1.)).text_color(rgb(0xb5c9bf)))
 }
 
 fn mod_row() -> Div {

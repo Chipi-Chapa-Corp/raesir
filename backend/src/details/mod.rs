@@ -53,6 +53,8 @@ pub struct ModMetadata {
     pub version: String,
     pub last_updated: String,
     pub requirements: Vec<ModRequirement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_blocker: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub compatibility: Vec<ModCompatibilityGroup>,
     #[serde(default)]

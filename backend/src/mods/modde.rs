@@ -6,7 +6,11 @@ use modde_games::GameRegistration;
 use std::{collections::HashSet, io};
 
 pub fn can_install(game: &LibraryGame) -> bool {
-    Target::resolve(game).is_some()
+    check_install(game).is_ok()
+}
+
+pub fn check_install(game: &LibraryGame) -> Result<(), &'static str> {
+    Target::resolve_checked(game).map(|_| ())
 }
 
 pub(super) fn registration(game: &LibraryGame) -> Option<&'static GameRegistration> {
@@ -49,7 +53,11 @@ pub(super) struct Target {
 
 impl Target {
     pub(super) fn resolve(game: &LibraryGame) -> Option<Self> {
-        let rule = registration(game)?;
+        Self::resolve_checked(game).ok()
+    }
+
+    fn resolve_checked(game: &LibraryGame) -> Result<Self, &'static str> {
+        let rule = registration(game).ok_or("Raesir can't install mods for this game edition.")?;
         let mut paths = game
             .installations
             .iter()
@@ -58,27 +66,33 @@ impl Target {
             .filter(|p| p.is_absolute())
             .filter_map(|p| p.canonicalize().ok())
             .filter(|p| p.is_dir());
-        let install = paths.next()?;
+        let install = paths
+            .next()
+            .ok_or("Install the game on this device first.")?;
         if paths.any(|other| other != install) {
-            return None;
+            return Err("Raesir found multiple copies of the game.");
         }
         let prefix = activation::prefix(game, &install);
-        let mod_root = rule.plugin.mod_root_at(&install, prefix.as_deref()).ok()?;
+        let unavailable = "Raesir can't locate the game's mod folder.";
+        let mod_root = rule
+            .plugin
+            .mod_root_at(&install, prefix.as_deref())
+            .map_err(|_| unavailable)?;
         let (root, mod_root) = match mod_root.strip_prefix(&install) {
             Ok(relative) => (install.clone(), relative.to_owned()),
             // Only accept an outside mod folder that lives in this game's own prefix.
             Err(_) => {
-                let prefix = prefix.as_ref()?;
-                if !mod_root.starts_with(prefix) {
-                    return None;
-                }
+                prefix
+                    .as_ref()
+                    .filter(|p| mod_root.starts_with(p))
+                    .ok_or(unavailable)?;
                 (
-                    mod_root.parent()?.to_owned(),
-                    PathBuf::from(mod_root.file_name()?),
+                    mod_root.parent().ok_or(unavailable)?.to_owned(),
+                    PathBuf::from(mod_root.file_name().ok_or(unavailable)?),
                 )
             }
         };
-        Some(Self {
+        Ok(Self {
             rule,
             install,
             root,
@@ -978,8 +992,23 @@ mod tests {
         );
         assert!(Target::resolve(&game("epic", "1091500", temp.path())).is_none());
         assert!(Target::resolve(&game("xbox", "1091500", temp.path())).is_none());
+        cyberpunk
+            .installations
+            .push(cyberpunk.installations[0].clone());
+        assert_eq!(check_install(&cyberpunk), Ok(()));
+        let other = temp.path().join("another-copy");
+        fs::create_dir(&other).unwrap();
+        cyberpunk.installations[1].path = other.to_string_lossy().into_owned();
+        assert_eq!(
+            check_install(&cyberpunk),
+            Err("Raesir found multiple copies of the game.")
+        );
+        cyberpunk.installations.pop();
         cyberpunk.installations[0].state = "unavailable".into();
-        assert!(Target::resolve(&cyberpunk).is_none());
+        assert_eq!(
+            check_install(&cyberpunk),
+            Err("Install the game on this device first.")
+        );
     }
 
     #[test]

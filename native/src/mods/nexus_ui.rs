@@ -118,8 +118,7 @@ impl ModBrowser {
                         this.dialog = Some(profile_ui::Dialog::Files { id, files })
                     }
                     Ok(_) => {
-                        this.error =
-                            Some("No supported archive is available for this mod. See its installation instructions.".into())
+                        this.block_install(id, "No supported download is available.".into(), cx);
                     }
                     Err(error) => this.error = Some(error),
                 }

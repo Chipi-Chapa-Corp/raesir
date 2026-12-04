@@ -420,6 +420,8 @@ impl Manager {
             store_url: Some(package.page),
             media,
             mod_metadata: Some(ModMetadata {
+                install_blocker: (data["disable_mod_managers"] == true)
+                    .then(|| "The author requires installation from the mod page.".into()),
                 version: data["version"]
                     .as_str()
                     .filter(|value| !value.is_empty())

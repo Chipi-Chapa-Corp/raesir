@@ -215,6 +215,17 @@ impl DetailsPage {
                 this.loading = false;
                 match result {
                     Ok(mut data) => {
+                        if let Some(context) = &this.mod_context
+                            && let Some(reason) = data
+                                .mod_metadata
+                                .as_ref()
+                                .and_then(|metadata| metadata.install_blocker.clone())
+                            && let Some(browser) = context.browser.upgrade()
+                        {
+                            browser.update(cx, |browser, cx| {
+                                browser.block_install(context.id.clone(), reason, cx);
+                            });
+                        }
                         if data.description.is_empty()
                             && let Some(previous) = &this.data
                         {
@@ -1715,48 +1726,9 @@ impl Render for DetailsPage {
             if let Some(metadata) = data
                 .mod_metadata
                 .as_ref()
-                .filter(|m| !m.requirements.is_empty() && m.compatibility.is_empty())
+                .filter(|m| !m.requirements.is_empty() || !m.compatibility.is_empty())
             {
-                body = body.child(
-                    panel().child(heading("Mod requirements")).children(
-                        metadata
-                            .requirements
-                            .iter()
-                            .enumerate()
-                            .map(|(i, requirement)| {
-                                let item = div().flex().flex_col().items_start().gap(rems(0.35));
-                                let item = if let Some(url) = requirement.url.clone() {
-                                    item.child(
-                                        text_button(
-                                            ("mod-requirement", i),
-                                            requirement.name.clone(),
-                                        )
-                                        .on_click(
-                                            move |_, _, cx| {
-                                                if std::env::var_os("RAESIR_DISABLE_ACTIONS")
-                                                    .is_none()
-                                                {
-                                                    cx.open_url(&url);
-                                                }
-                                            },
-                                        ),
-                                    )
-                                } else {
-                                    item.child(paragraph(requirement.name.clone()))
-                                };
-                                item.when(!requirement.notes.is_empty(), |item| {
-                                    item.child(muted(requirement.notes.clone()))
-                                })
-                            }),
-                    ),
-                );
-            }
-            if let Some(metadata) = data
-                .mod_metadata
-                .as_ref()
-                .filter(|m| !m.compatibility.is_empty())
-            {
-                body = body.child(self.mod_compatibility(&metadata.compatibility, cx));
+                body = body.child(self.mod_compatibility(metadata, cx));
             }
             if self.mod_context.is_none() || !data.media.is_empty() {
                 body = body.child(self.gallery(data, window, cx));

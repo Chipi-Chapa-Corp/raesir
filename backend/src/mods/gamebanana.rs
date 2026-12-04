@@ -218,6 +218,9 @@ impl Manager {
             released: date(&data["_tsDateAdded"]),
             media,
             mod_metadata: Some(ModMetadata {
+                install_blocker: listing_files(&data)
+                    .is_empty()
+                    .then(|| "No supported download is available.".into()),
                 version: string(&data["_sVersion"]).into(),
                 last_updated: date(
                     data.get("_tsDateUpdated")
