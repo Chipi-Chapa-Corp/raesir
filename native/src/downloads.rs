@@ -72,7 +72,7 @@ impl DownloadRates {
     }
 }
 
-fn needs_xbox_sign_in(progress: &Progress) -> bool {
+pub(crate) fn needs_xbox_sign_in(progress: &Progress) -> bool {
     progress.phase == Phase::Failed && progress.error == Some(Error::XboxSignInRequired)
 }
 
@@ -127,7 +127,7 @@ pub fn button_tip(progress: &Progress) -> String {
     match progress.phase {
         Phase::Available => progress.label(),
         Phase::Paused => "Resume download".into(),
-        Phase::Failed if needs_xbox_sign_in(progress) => SIGN_IN.into(),
+        Phase::Failed if needs_xbox_sign_in(progress) => "Sign in to Xbox to continue.".into(),
         Phase::Failed => "Retry update".into(),
         _ if progress.controllable && progress.operation.downloads() => "Pause download".into(),
         _ => progress.label(),

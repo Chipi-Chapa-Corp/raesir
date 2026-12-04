@@ -1478,7 +1478,7 @@ impl Backend {
     pub fn configure_ferestre(
         &self,
         setup: crate::library::FerestreSetup,
-    ) -> Result<(Option<Arc<Report>>, Result<(), String>), String> {
+    ) -> Result<(Option<Arc<Report>>, Result<bool, String>), String> {
         use crate::library::FerestreSetup;
         use raesir_backend::ferestre::{self, CliOperation};
         self.ready()?;
@@ -1491,14 +1491,17 @@ impl Backend {
             FerestreSetup::UpdateCli => manage(CliOperation::Update),
             FerestreSetup::MaintainCli => manage(CliOperation::Repair),
             FerestreSetup::UninstallCli => manage(CliOperation::Uninstall),
-            FerestreSetup::SignIn => ferestre::sign_in().map(|()| true),
+            FerestreSetup::SignIn => ferestre::sign_in(),
             FerestreSetup::Runtime => ferestre::start_runtime(&self.downloads, false).map(|()| true),
             FerestreSetup::MaintainRuntime => {
                 ferestre::start_runtime(&self.downloads, true).map(|()| true)
             }
         };
-        let refresh = setup != FerestreSetup::UpdateCli || matches!(result, Ok(true));
-        Ok((refresh.then(|| self.scan()).transpose()?, result.map(|_| ())))
+        let refresh = match setup {
+            FerestreSetup::SignIn | FerestreSetup::UpdateCli => matches!(result, Ok(true)),
+            _ => true,
+        };
+        Ok((refresh.then(|| self.scan()).transpose()?, result))
     }
 
     pub fn refresh_ferestre(&self) -> Result<(), String> {

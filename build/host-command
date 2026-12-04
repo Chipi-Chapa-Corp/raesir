@@ -1,5 +1,10 @@
 #!/bin/sh
 # Game clients live on the host. Preserve arguments, including paths with spaces.
+case "${0##*/}" in
+  host-command) [ "$#" -gt 0 ] || exit 2 ;;
+  *) set -- "${0##*/}" "$@" ;;
+esac
+
 # Restore desktop display variables from the user's systemd session when
 # flatpak-spawn --host inherits a session helper started without them.
 exec /usr/bin/flatpak-spawn --host sh -c '
@@ -21,4 +26,4 @@ EOF
     fi
   fi
   exec "$@"
-' host-command "$(basename "$0")" "$@"
+' host-command "$@"

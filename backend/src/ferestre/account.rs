@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::File,
-    process::Stdio,
+    io::{Seek, SeekFrom},
+    process::{ExitStatus, Stdio},
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -92,19 +93,28 @@ pub(crate) fn library_signed_out(path: &Path) -> bool {
         == Some(path)
 }
 
-pub fn sign_in() -> Result<(), String> {
+/// Returns false when the user closes the account window.
+pub fn sign_in() -> Result<bool, String> {
     check_setup_enabled()?;
     let client = xodus_client()?;
     sign_in_preflight(&client)?;
     let home = platform::home().ok_or("Could not find Xbox account storage")?;
     let config = config_dir(&home);
     let previous = roles(&config)?;
-    let message = "Xbox sign-in did not complete. Open Sign in again to retry.";
     // Xodus renews an existing profile under the same account identity when
     // add-account signs it in again. Profile-scoped login is refused by Xodus.
-    let mut command = host_command(&client);
+    let mut command = if in_flatpak() {
+        // The portal's host process can start without the session's display.
+        let mut command = Command::new("/app/bin/host-command");
+        command.arg(&client);
+        command
+    } else {
+        Command::new(&client)
+    };
     command.arg("add-account");
-    let result = query(command, Duration::from_secs(600), message)?;
+    let Some(result) = sign_in_reply(command, Duration::from_secs(600))? else {
+        return Ok(false);
+    };
     let id = result["profile"]["id"]
         .as_str()
         .filter(|id| profile_id(id))
@@ -128,7 +138,53 @@ pub fn sign_in() -> Result<(), String> {
         generation,
     };
     storage::write_json(&roles_path(&config), &selected)?;
-    fetch_library(&client, &state_dir(&home), Some(&selected))
+    fetch_library(&client, &state_dir(&home), Some(&selected))?;
+    Ok(true)
+}
+
+fn sign_in_reply(mut command: Command, timeout: Duration) -> Result<Option<Value>, String> {
+    let could_not_start = "Could not open Xbox sign-in.";
+    let invalid_reply = "Xbox sign-in returned an unexpected response.";
+    let stdout = tempfile::tempfile().map_err(|_| could_not_start)?;
+    let stderr = tempfile::tempfile().map_err(|_| could_not_start)?;
+    command
+        .stdout(stdout.try_clone().map_err(|_| could_not_start)?)
+        .stderr(stderr.try_clone().map_err(|_| could_not_start)?);
+    match wait_for_command(command, timeout) {
+        Ok(status) if status.success() => {
+            let reply = read_output(stdout).map_err(|_| invalid_reply)?;
+            serde_json::from_str(&reply)
+                .map(Some)
+                .map_err(|_| invalid_reply.into())
+        }
+        Ok(_) => sign_in_failure(
+            &read_output(stdout).unwrap_or_default(),
+            &read_output(stderr).unwrap_or_default(),
+        ),
+        Err(CommandError::TimedOut) => Err("Xbox sign-in timed out. Try again.".into()),
+        Err(CommandError::Failed) => Err(could_not_start.into()),
+    }
+}
+
+fn sign_in_failure(stdout: &str, stderr: &str) -> Result<Option<Value>, String> {
+    // The helper may print account or network details. Only surface messages
+    // that Raesir constructs from recognized diagnostics.
+    let has_line = |text: &str, expected: &str| text.lines().any(|line| line.trim() == expected);
+    let reason = if has_line(stdout, "User token exchange returned a fault without inline auth") {
+        "Microsoft rejected the Xbox sign-in. Try again."
+    } else if has_line(stderr, "Could not save the new sign-in to your keychain") {
+        "Could not save Xbox sign-in. Unlock your desktop keyring and try again."
+    } else if stderr
+        .lines()
+        .any(|line| line.starts_with("New account did not supply an Xbox identity"))
+    {
+        "Xbox could not load your profile after sign-in."
+    } else if has_line(stderr, "Didn't log in") {
+        return Ok(None);
+    } else {
+        "Xbox sign-in failed. Try again."
+    };
+    Err(reason.into())
 }
 
 pub fn refresh_library() -> Result<(), String> {
@@ -399,43 +455,94 @@ pub(super) fn query(command: Command, timeout: Duration, error: &str) -> Result<
     serde_json::from_str(&successful_output(command, timeout, error)?).map_err(|_| error.into())
 }
 
-fn successful_output(
-    mut command: Command,
-    timeout: Duration,
-    error: &str,
-) -> Result<String, String> {
+fn successful_output(mut command: Command, timeout: Duration, error: &str) -> Result<String, String> {
     // The CLI owns credentials. Read only the requested JSON response.
-    let mut output: File = tempfile::tempfile().map_err(|_| error)?;
+    let output = tempfile::tempfile().map_err(|_| error)?;
+    command
+        .stdout(output.try_clone().map_err(|_| error)?)
+        .stderr(Stdio::null());
+    if !wait_for_command(command, timeout)
+        .map_err(|_| error)?
+        .success()
+    {
+        return Err(error.into());
+    }
+    read_output(output).map_err(|_| error.into())
+}
+
+enum CommandError {
+    Failed,
+    TimedOut,
+}
+
+fn wait_for_command(mut command: Command, timeout: Duration) -> Result<ExitStatus, CommandError> {
     let mut child = command
         .stdin(Stdio::null())
-        .stdout(output.try_clone().map_err(|_| error)?)
-        .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| error)?;
+        .map_err(|_| CommandError::Failed)?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => break,
-            Ok(Some(_)) => return Err(error.into()),
+            Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
-            _ => {
+            result => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(error.into());
+                return Err(if result.is_ok() {
+                    CommandError::TimedOut
+                } else {
+                    CommandError::Failed
+                });
             }
         }
     }
-    use std::io::{Seek, SeekFrom};
-    output.seek(SeekFrom::Start(0)).map_err(|_| error)?;
+}
+
+fn read_output(mut output: File) -> Result<String, ()> {
+    output.seek(SeekFrom::Start(0)).map_err(|_| ())?;
     let bytes = crate::util::read_limited(output, 8 * 1024 * 1024)
-        .map_err(|_| error)?
-        .ok_or(error)?;
-    String::from_utf8(bytes).map_err(|_| error.into())
+        .map_err(|_| ())?
+        .ok_or(())?;
+    String::from_utf8(bytes).map_err(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn sign_in_handles_cancellation_without_hiding_a_rejected_login() {
+        let reply = |stdout, stderr, status| {
+            let mut command = Command::new("sh");
+            command.args([
+                "-c",
+                r#"printf '%s\n' "$1"; printf '%s\n' "$2" >&2; exit "$3""#,
+                "fixture",
+                stdout,
+                stderr,
+                status,
+            ]);
+            sign_in_reply(command, Duration::from_secs(2))
+        };
+        assert_eq!(
+            reply(r#"{"profile":{"id":"fixture"}}"#, "", "0"),
+            Ok(Some(json!({"profile":{"id":"fixture"}})))
+        );
+        assert_eq!(reply("", "Didn't log in", "1"), Ok(None));
+        assert_eq!(
+            reply(
+                "User token exchange returned a fault without inline auth",
+                "Didn't log in",
+                "1",
+            ),
+            Err("Microsoft rejected the Xbox sign-in. Try again.".into())
+        );
+        assert_eq!(
+            reply("", "internal details", "1"),
+            Err("Xbox sign-in failed. Try again.".into())
+        );
+    }
 
     #[test]
     fn external_ferestre_can_only_point_at_an_absolute_xodus_directory() {

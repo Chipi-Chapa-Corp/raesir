@@ -188,9 +188,11 @@ impl Launcher {
                     .background_executor()
                     .spawn(async move {
                         let (report, result) = backend.configure_ferestre(setup)?;
-                        let result = result.and_then(|()| match retry {
-                            Some((key, Operation::Update)) => backend.control_download(&key, true),
-                            Some((key, Operation::Install)) => {
+                        let result = result.and_then(|completed| match (completed, retry) {
+                            (true, Some((key, Operation::Update))) => {
+                                backend.control_download(&key, true)
+                            }
+                            (true, Some((key, Operation::Install))) => {
                                 backend.action(&key, "install").map(|_| ())
                             }
                             _ => Ok(()),

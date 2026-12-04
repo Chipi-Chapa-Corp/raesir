@@ -1484,11 +1484,15 @@ impl DetailsPage {
                 }),
             );
         }
-        let action_error = self.download_progress.as_ref().and_then(|p| {
-            p.error.map(|e| e.message().to_owned()).or_else(|| {
-                (p.phase == raesir_backend::steam_control::Phase::Failed).then(|| p.label())
-            })
-        });
+        let action_error = self
+            .download_progress
+            .as_ref()
+            .filter(|p| !crate::downloads::needs_xbox_sign_in(p))
+            .and_then(|p| {
+                p.error.map(|e| e.message().to_owned()).or_else(|| {
+                    (p.phase == raesir_backend::steam_control::Phase::Failed).then(|| p.label())
+                })
+            });
         let mut facts = Vec::new();
         let mut detail_badges = None;
         if let Some(data) = info {
