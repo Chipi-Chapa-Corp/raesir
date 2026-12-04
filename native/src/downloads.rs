@@ -254,7 +254,7 @@ impl Launcher {
         {
             installing.push((key, progress));
         }
-        installing.sort_by_key(|(key, _)| *key);
+        installing.sort_by_key(|(key, p)| (queue_order(p), *key));
         let (_, state) = installing
             .iter()
             .find(|(_, p)| p.percent.is_some())

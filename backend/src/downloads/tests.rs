@@ -691,3 +691,91 @@ fn a_busy_client_queues_other_games_and_queued_downloads_can_be_paused() {
     manager.advance_queue();
     assert_eq!(manager.snapshot()[&request.key].phase, Phase::Paused);
 }
+
+fn ferestre_request_fixture(root: &Path, key: &str, name: &str) -> Request {
+    Request {
+        key: key.into(),
+        operation: Operation::Install,
+        program: "must-not-run".into(),
+        args: vec![],
+        env: BTreeMap::new(),
+        completion: Completion::Ferestre {
+            record: root.join(format!("{name}.json")),
+        },
+        version: String::new(),
+        previous_version: None,
+        game_dir: None,
+        game_lock: None,
+    }
+}
+
+#[test]
+fn paused_download_does_not_block_queued_or_new_downloads_in_same_client() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = Manager::new(temp.path());
+    let first = ferestre_request_fixture(temp.path(), "xbox:9MT5NJ5W7B8Z", "first");
+    let second = ferestre_request_fixture(temp.path(), "xbox:BT5P2X999VH2", "second");
+    let first_dir = manager.directory(&first.key);
+    fs::create_dir_all(&first_dir).unwrap();
+    storage::write_json(&first_dir.join("request.json"), &first).unwrap();
+    let first_lock = fs::File::create(first_dir.join("worker.lock")).unwrap();
+    first_lock.try_lock().unwrap();
+    let mut active = Progress::starting(Operation::Install);
+    active.phase = Phase::Downloading;
+    storage::write_json(&first_dir.join("progress.json"), &active).unwrap();
+
+    manager.start(second.clone()).unwrap();
+    assert_eq!(manager.snapshot()[&second.key].phase, Phase::Queued);
+
+    active.phase = Phase::Paused;
+    storage::write_json(&first_dir.join("progress.json"), &active).unwrap();
+    manager.advance_queue();
+    assert_eq!(manager.snapshot()[&second.key].phase, Phase::Starting);
+    drop(first_lock);
+}
+
+#[test]
+fn resuming_a_paused_worker_pauses_an_active_download_or_refuses_uncontrollable_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = Manager::new(temp.path());
+    let first = ferestre_request_fixture(temp.path(), "xbox:9MT5NJ5W7B8Z", "first");
+    let second = ferestre_request_fixture(temp.path(), "xbox:BT5P2X999VH2", "second");
+    let first_dir = manager.directory(&first.key);
+    let second_dir = manager.directory(&second.key);
+    fs::create_dir_all(&first_dir).unwrap();
+    fs::create_dir_all(&second_dir).unwrap();
+    storage::write_json(&first_dir.join("request.json"), &first).unwrap();
+    storage::write_json(&second_dir.join("request.json"), &second).unwrap();
+    let first_lock = fs::File::create(first_dir.join("worker.lock")).unwrap();
+    first_lock.try_lock().unwrap();
+    let second_lock = fs::File::create(second_dir.join("worker.lock")).unwrap();
+    second_lock.try_lock().unwrap();
+
+    let mut paused = Progress::starting(Operation::Install);
+    paused.phase = Phase::Paused;
+    storage::write_json(&first_dir.join("progress.json"), &paused).unwrap();
+
+    let mut finishing = Progress::starting(Operation::Install);
+    finishing.phase = Phase::Installing;
+    finishing.controllable = false;
+    storage::write_json(&second_dir.join("progress.json"), &finishing).unwrap();
+
+    assert!(manager.control(&first.key, true).is_err());
+    assert!(!first_dir.join("control.json").exists());
+
+    let mut downloading = Progress::starting(Operation::Install);
+    downloading.phase = Phase::Downloading;
+    downloading.controllable = true;
+    storage::write_json(&second_dir.join("progress.json"), &downloading).unwrap();
+
+    manager.control(&first.key, true).unwrap();
+    assert_eq!(
+        read_json(&second_dir.join("control.json")).unwrap()["resume"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        read_json(&first_dir.join("control.json")).unwrap()["resume"],
+        serde_json::json!(true)
+    );
+    drop((first_lock, second_lock));
+}

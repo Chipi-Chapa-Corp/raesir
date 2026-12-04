@@ -310,8 +310,7 @@ impl Manager {
         }
         let occupied = self.snapshot().into_iter().any(|(key, p)| {
             key != request.key
-                && p.active()
-                && p.phase != Phase::Queued
+                && occupies_queue(&p)
                 && self
                     .request(&key)
                     .is_some_and(|other| queue_group(&other) == queue_group(&request))
@@ -422,12 +421,30 @@ impl Manager {
                 return storage::write_json(&dir.join("progress.json"), &progress);
             }
         }
-        storage::write_json(
-            &dir.join("control.json"),
-            &serde_json::json!({
-                "resume": resume, "generation": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()
-            }),
-        )
+        let _starting = self.starting.lock().unwrap_or_else(|e| e.into_inner());
+        if resume {
+            let group = queue_group(&request);
+            let blockers: Vec<(String, Progress)> = self
+                .snapshot()
+                .into_iter()
+                .filter(|(other_key, p)| {
+                    other_key != key
+                        && occupies_queue(p)
+                        && self
+                            .request(other_key)
+                            .is_some_and(|other| queue_group(&other) == group)
+                })
+                .collect();
+            if blockers.iter().any(|(_, p)| !p.controllable) {
+                return Err(
+                    "Wait for the current download to finish before resuming this one.".into(),
+                );
+            }
+            for (other_key, _) in blockers {
+                write_control(&self.directory(&other_key), false)?;
+            }
+        }
+        write_control(&dir, resume)
     }
 
     pub fn finish(&self) {
@@ -542,6 +559,23 @@ fn remove_failure(dir: &Path, expected: &Progress) {
     if lease.try_lock().is_ok() && read_progress(dir).as_ref() == Some(expected) {
         let _ = fs::remove_file(dir.join("progress.json"));
     }
+}
+
+fn occupies_queue(progress: &Progress) -> bool {
+    progress.active() && !matches!(progress.phase, Phase::Queued | Phase::Paused)
+}
+
+fn write_control(dir: &Path, resume: bool) -> Result<(), String> {
+    storage::write_json(
+        &dir.join("control.json"),
+        &serde_json::json!({
+            "resume": resume,
+            "generation": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        }),
+    )
 }
 
 fn queue_group(request: &Request) -> String {
