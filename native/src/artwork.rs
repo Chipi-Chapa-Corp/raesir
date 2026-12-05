@@ -165,16 +165,13 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
     let start = row.saturating_sub(if up { 8 } else { 2 }) * this.columns;
     let end = ((row + rows + if up { 2 } else { 8 }) * this.columns).min(this.visible.len());
     this.artwork_cache.viewport = Some((first, after));
+    let store_mode = this.in_store_mode();
     let active_games = this.active_games();
-    let mut foreground: HashSet<_> = this.visible[first..after]
+    let mut foreground: HashSet<String> = this.visible[first..after]
         .iter()
-        .filter_map(|i| active_games.get(*i).map(|g| g.key.clone()))
+        .filter_map(|i| active_games.get(*i).map(|g| job_key(store_mode, &g.source.key)))
         .collect();
-    foreground.extend(
-        this.downloads_visible
-            .iter()
-            .map(|key| Arc::<str>::from(key.as_str())),
-    );
+    foreground.extend(this.downloads_visible.iter().cloned());
     let mut keep: HashSet<_> = this
         .visible
         .get(start..end)
@@ -182,25 +179,29 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
         .iter()
         .copied()
         .collect();
-    for (index, game) in active_games.iter().enumerate() {
-        if this.downloads_visible.contains(&game.source.key) {
-            keep.insert(index);
+    if !store_mode {
+        for (index, game) in active_games.iter().enumerate() {
+            if this.downloads_visible.contains(&game.source.key) {
+                keep.insert(index);
+            }
         }
     }
-    let mut wanted: HashMap<_, _> = this
+    let mut wanted: HashMap<String, usize> = this
         .visible
         .get(start..end)
         .unwrap_or_default()
         .iter()
         .enumerate()
-        .filter_map(|(offset, i)| active_games.get(*i).map(|g| (g.key.clone(), start + offset)))
+        .filter_map(|(offset, i)| {
+            active_games
+                .get(*i)
+                .map(|g| (job_key(store_mode, &g.source.key), start + offset))
+        })
         .collect();
     for key in &this.downloads_visible {
-        wanted
-            .entry(Arc::<str>::from(key.as_str()))
-            .or_insert(first);
+        wanted.entry(key.clone()).or_insert(first);
     }
-    let games = if this.in_store_mode() {
+    let games = if store_mode {
         &mut this.store_games
     } else {
         &mut this.games
@@ -211,7 +212,8 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
             game.card_poster = None;
             game.background = None;
             game.background_checked = false;
-            this.artwork_attempted.remove(&game.source.key);
+            this.artwork_attempted
+                .remove(&job_key(store_mode, &game.source.key));
         }
     }
     for (key, job) in &mut this.artwork_pending {
@@ -292,42 +294,63 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
     }
     for index in indices {
         let foreground = this.visible[first..after].contains(&index);
-        request_prioritized(this, index, foreground, cx);
+        request_prioritized(this, index, foreground, false, cx);
+    }
+}
+
+fn job_key(store_mode: bool, key: &str) -> String {
+    if store_mode {
+        format!("store:{key}")
+    } else {
+        key.to_owned()
     }
 }
 
 pub fn request(this: &mut Launcher, index: usize, cx: &mut Context<Launcher>) {
-    request_prioritized(this, index, true, cx);
+    request_prioritized(this, index, true, false, cx);
+}
+
+pub fn request_library(this: &mut Launcher, index: usize, cx: &mut Context<Launcher>) {
+    request_prioritized(this, index, true, true, cx);
 }
 
 fn request_prioritized(
     this: &mut Launcher,
     index: usize,
     foreground: bool,
+    library_only: bool,
     cx: &mut Context<Launcher>,
 ) {
-    let (game_key, cache_key, fallback_applies, source) = {
-        let Some(game) = this.active_games().get(index) else {
+    let store_target = !library_only && this.in_store_mode();
+    let (game_key, tracking_key, cache_key, fallback_applies, source) = {
+        let games = if store_target {
+            &this.store_games
+        } else {
+            &this.games
+        };
+        let Some(game) = games.get(index) else {
             return;
         };
+        let tracking_key = job_key(store_target, &game.source.key);
         if this.closing
             || game.card_poster.is_some()
-            || this.artwork_pending.contains_key(&game.source.key)
+            || this.artwork_pending.contains_key(&tracking_key)
         {
             return;
         }
         (
             game.source.key.clone(),
+            tracking_key,
             key(&game.source, CardShape::Source),
             raesir_backend::artwork::fallback_applies(&game.source),
             game.source.clone(),
         )
     };
     if let Some(ready) = this.artwork_cache.get(&cache_key) {
-        apply(this, index, ready, cx);
+        apply(this, store_target, index, ready, cx);
         return;
     }
-    if this.artwork_attempted.contains(&game_key) {
+    if this.artwork_attempted.contains(&tracking_key) {
         return;
     }
     let lane = if prepared(&this.backend.cache, &cache_key, fallback_applies) {
@@ -365,10 +388,10 @@ fn request_prioritized(
     {
         return;
     }
-    this.artwork_attempted.insert(game_key.clone());
+    this.artwork_attempted.insert(tracking_key.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     this.artwork_pending.insert(
-        game_key.clone(),
+        tracking_key.clone(),
         Job {
             lane,
             cancel: cancel.clone(),
@@ -412,9 +435,9 @@ fn request_prioritized(
     cx.spawn(async move |this, cx| {
         let result = receive.await;
         this.update(cx, |this, cx| {
-            this.artwork_pending.remove(&game_key);
+            this.artwork_pending.remove(&tracking_key);
             if cancel.load(Ordering::Relaxed) {
-                this.artwork_attempted.remove(&game_key);
+                this.artwork_attempted.remove(&tracking_key);
             } else if let Ok(Ok(ready)) = result {
                 if lane == Lane::Disk {
                     this.artwork_cache.disk_hits += 1;
@@ -422,11 +445,16 @@ fn request_prioritized(
                     this.artwork_cache.downloads += 1;
                 }
                 this.artwork_cache.insert(cache_key.clone(), ready.clone());
-                if let Some(index) = this.active_games().iter().position(|game| {
+                let games = if store_target {
+                    &this.store_games
+                } else {
+                    &this.games
+                };
+                if let Some(index) = games.iter().position(|game| {
                     game.source.key == game_key && game.source.cover == source.cover
                 }) {
-                    apply(this, index, ready, cx);
-                    if this.hovered == Some(index) {
+                    apply(this, store_target, index, ready, cx);
+                    if this.in_store_mode() == store_target && this.hovered == Some(index) {
                         this.hover(index, true, cx);
                     }
                 }
@@ -435,7 +463,7 @@ fn request_prioritized(
                 let (_, card_path) = paths(&this.backend.cache, &cache_key);
                 let _ = fs::remove_file(card_path);
                 let _ = fs::remove_file(fast_card_path(&this.backend.cache, &cache_key));
-                this.artwork_attempted.remove(&game_key);
+                this.artwork_attempted.remove(&tracking_key);
             }
             cx.notify();
         })
@@ -444,9 +472,20 @@ fn request_prioritized(
     .detach();
 }
 
-fn apply(this: &mut Launcher, index: usize, ready: Ready, cx: &mut Context<Launcher>) {
+fn apply(
+    this: &mut Launcher,
+    store_target: bool,
+    index: usize,
+    ready: Ready,
+    cx: &mut Context<Launcher>,
+) {
     let game_key = {
-        let Some(game) = this.active_games_mut().get_mut(index) else {
+        let games = if store_target {
+            &mut this.store_games
+        } else {
+            &mut this.games
+        };
+        let Some(game) = games.get_mut(index) else {
             return;
         };
         if let Some(poster) = ready.poster.clone() {

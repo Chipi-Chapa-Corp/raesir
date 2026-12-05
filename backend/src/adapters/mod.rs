@@ -217,6 +217,43 @@ mod tests {
     }
 
     #[test]
+    fn preview_replays_appended_journal_entries_and_tombstones() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join(".local/share/com.epicgames.eglv2");
+        let kept = dir.path().join("kept");
+        let removed = dir.path().join("removed");
+        write(&kept.join(".egstore/keep-id.manifest"), "manifest");
+        write(&removed.join(".egstore/gone-id.manifest"), "manifest");
+        let journal = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            serde_json::json!({"version":1,"entries":0}),
+            serde_json::json!({"installationId":"keep-id","artifactId":"Fortnite","namespace":"fn","itemId":"item-keep","complete":false,"dir":kept}),
+            serde_json::json!({"installationId":"keep-id","artifactId":"Fortnite","namespace":"fn","itemId":"item-keep","complete":true,"dir":kept}),
+            serde_json::json!({"installationId":"gone-id","artifactId":"Removed","namespace":"ns","itemId":"item-gone","complete":true,"dir":removed}),
+            serde_json::json!({"installationId":"gone-id","deleted":true,"writtenAt":"2026-12-05T23:05:00Z"}),
+        );
+        write(&profile.join("installations.jsonl"), &journal);
+        let report = report();
+        let mut scan = fixture(&report, dir.path());
+        epic_beta::scan(&mut scan, None);
+        assert!(scan.warnings.is_empty(), "{:?}", scan.warnings);
+        assert_eq!(scan.games.len(), 1);
+        assert_eq!(scan.games[0].id, "Fortnite");
+        assert_eq!(scan.games[0].installations[0].state, "installed");
+
+        let truncated = format!(
+            "{}\n{}\n",
+            serde_json::json!({"version":1,"entries":2}),
+            serde_json::json!({"installationId":"keep-id","artifactId":"Fortnite","namespace":"fn","itemId":"item-keep","complete":true,"dir":kept}),
+        );
+        write(&profile.join("installations.jsonl"), &truncated);
+        let mut scan = fixture(&report, dir.path());
+        epic_beta::scan(&mut scan, None);
+        assert!(scan.games.is_empty());
+        assert_eq!(scan.warnings.len(), 1);
+    }
+
+    #[test]
     fn epic_v2_imports_owned_library_from_flatpak_profile() {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join(".var/app/com.epicgames.eglv2/data/com.epicgames.eglv2");

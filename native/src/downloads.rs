@@ -378,7 +378,7 @@ impl Launcher {
                 if state.phase == Phase::Failed {
                     self.download_failures_seen.insert(key, state.clone());
                 }
-                crate::artwork::request(self, *index, cx);
+                crate::artwork::request_library(self, *index, cx);
             }
             div()
                 .id("download-rows")
@@ -399,7 +399,7 @@ impl Launcher {
                         let Some((index, state)) = entries.get(row) else {
                             return div().into_any_element();
                         };
-                        crate::artwork::request(this, *index, cx);
+                        crate::artwork::request_library(this, *index, cx);
                         let Some(game) = this.games.get(*index) else {
                             return div().into_any_element();
                         };
@@ -515,93 +515,119 @@ impl Launcher {
         } else {
             state.label()
         };
+        let open_key = key.clone();
         let stop_key = key.clone();
         let start_key = key.clone();
+        let cover = game
+            .poster
+            .clone()
+            .or_else(|| game.card_poster.clone())
+            .or_else(|| {
+                self.store_games
+                    .iter()
+                    .find(|item| item.source.key == game.source.key)
+                    .and_then(|item| item.poster.clone().or_else(|| item.card_poster.clone()))
+            });
         div()
             .id(SharedString::from(format!("download-{key}")))
             .w_full()
             .min_h(rems(5.1))
-            .py(rems(0.45))
+            .py(rems(0.25))
             .flex()
             .items_center()
-            .gap(rems(0.8))
+            .gap(rems(0.55))
             .child(
                 div()
-                    .w(rems(3.))
-                    .h(rems(4.2))
-                    .flex_none()
-                    .rounded(rems(0.45))
-                    .overflow_hidden()
-                    .bg(rgba(0xffffff14))
-                    .when_some(
-                        game.poster.clone().or_else(|| game.card_poster.clone()),
-                        |d, poster| {
-                            d.child(img(poster).size_full().object_fit(ObjectFit::Cover))
-                        },
-                    )
-                    .when(game.poster.is_none() && game.card_poster.is_none(), |d| {
-                        d.flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon("install"))
-                    }),
-            )
-            .child(
-                div()
+                    .id(SharedString::from(format!("download-open-{key}")))
                     .flex_1()
                     .min_w_0()
+                    .py(rems(0.2))
+                    .px(rems(0.3))
+                    .mx(rems(-0.3))
+                    .rounded(rems(0.65))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff12)))
                     .flex()
-                    .flex_col()
-                    .gap(rems(0.4))
+                    .items_center()
+                    .gap(rems(0.8))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_details(&open_key, cx);
+                    }))
                     .child(
                         div()
+                            .w(rems(3.))
+                            .h(rems(4.2))
+                            .flex_none()
+                            .rounded(rems(0.45))
+                            .overflow_hidden()
+                            .bg(rgba(0xffffff14))
+                            .when_some(cover.clone(), |d, poster| {
+                                d.child(img(poster).size_full().object_fit(ObjectFit::Cover))
+                            })
+                            .when(cover.is_none(), |d| {
+                                d.flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon("install"))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rems(0.55))
-                            .child(
-                                div()
-                                    .whitespace_normal()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(game.title.clone()),
-                            )
+                            .flex_col()
+                            .gap(rems(0.4))
                             .child(
                                 div()
                                     .flex()
+                                    .flex_wrap()
                                     .items_center()
-                                    .gap(rems(0.25))
-                                    .px(rems(0.4))
-                                    .py(rems(0.15))
-                                    .rounded_full()
-                                    .bg(rgba(0xffffff15))
-                                    .text_size(rems(0.85))
-                                    .child(icon(crate::STORES[game.store]).size(rems(1.)))
-                                    .child(crate::STORE_NAMES[game.store]),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .whitespace_normal()
-                            .text_color(rgb(0xaabbb2))
-                            .child(label),
-                    )
-                    .when_some(state.percent, |d, percent| {
-                        d.child(
-                            div()
-                                .w_full()
-                                .h(rems(0.3))
-                                .rounded_full()
-                                .bg(rgba(0xffffff1a))
-                                .overflow_hidden()
-                                .child(
+                                    .gap(rems(0.55))
+                                    .child(
+                                        div()
+                                            .whitespace_normal()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(game.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(rems(0.25))
+                                            .px(rems(0.4))
+                                            .py(rems(0.15))
+                                            .rounded_full()
+                                            .bg(rgba(0xffffff15))
+                                            .text_size(rems(0.85))
+                                            .child(icon(crate::STORES[game.store]).size(rems(1.)))
+                                            .child(crate::STORE_NAMES[game.store]),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_color(rgb(0xaabbb2))
+                                    .child(label),
+                            )
+                            .when_some(state.percent, |d, percent| {
+                                d.child(
                                     div()
-                                        .h_full()
+                                        .w_full()
+                                        .h(rems(0.3))
                                         .rounded_full()
-                                        .bg(rgb(0x9ff4bc))
-                                        .w(relative(percent as f32 / 100.)),
-                                ),
-                        )
-                    }),
+                                        .bg(rgba(0xffffff1a))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .rounded_full()
+                                                .bg(rgb(0x9ff4bc))
+                                                .w(relative(percent as f32 / 100.)),
+                                        ),
+                                )
+                            }),
+                    ),
             )
             .child(
                 div()

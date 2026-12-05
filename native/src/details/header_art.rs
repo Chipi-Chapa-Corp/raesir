@@ -5,7 +5,7 @@ use std::sync::Arc;
 pub(super) type Poster = (Arc<RenderImage>, Option<Arc<RenderImage>>);
 
 pub(super) enum Format {
-    Game,
+    Game(f32),
     Portrait(f32),
     Landscape(f32),
 }
@@ -55,7 +55,7 @@ impl Element for HeaderArt {
         let rem = window.rem_size();
         let width = (window.viewport_size().width.min(rem * 83.) - rem * 7.).max(px(1.));
         let (minimum, ratio, share, gap) = match self.format {
-            Format::Game => (18., 2. / 3., 0.35, 1.5),
+            Format::Game(ratio) => (18., ratio, 0.35, 1.5),
             Format::Portrait(ratio) => (7., ratio, 0.35, 0.65),
             Format::Landscape(ratio) => (9., ratio, 0.55, 0.65),
         };

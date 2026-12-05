@@ -547,12 +547,28 @@ impl Launcher {
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
             })
-            .children(warnings.into_iter().map(|warning| {
-                div()
-                    .text_size(rems(1.125))
-                    .whitespace_normal()
-                    .child(warning)
-            })))
+            .when(!warnings.is_empty(), |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .pt(rems(0.55))
+                        .border_t_1()
+                        .border_color(rgba(0xffffff1a))
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.4))
+                        .children(warnings.into_iter().map(|warning| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(rems(0.95))
+                                .text_color(rgb(0xd8c39b))
+                                .whitespace_normal()
+                                .child(wrap_warning_paths(&warning))
+                        })),
+                )
+            }))
     }
 
     pub fn game_actions(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -748,6 +764,17 @@ fn volume_banner_text(volume: &Volume, can_mount: bool) -> (String, Option<Strin
         }
     }
     (title.to_owned(), metadata)
+}
+
+fn wrap_warning_paths(text: &str) -> String {
+    let mut wrapped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        wrapped.push(ch);
+        if matches!(ch, '/' | '\\') {
+            wrapped.push('\u{200B}');
+        }
+    }
+    wrapped
 }
 
 #[cfg(test)]

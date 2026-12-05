@@ -644,7 +644,20 @@ impl Launcher {
         true
     }
     pub fn open_details(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(game) = self.active_games().iter().find(|g| g.source.key == key) else {
+        if self
+            .details
+            .as_ref()
+            .is_some_and(|page| page.read(cx).game.key == key)
+        {
+            self.close_downloads(cx);
+            return;
+        }
+        let Some(game) = self
+            .active_games()
+            .iter()
+            .find(|g| g.source.key == key)
+            .or_else(|| self.games.iter().find(|g| g.source.key == key))
+        else {
             return;
         };
         let store_offers = self
@@ -664,6 +677,7 @@ impl Launcher {
         self.hovered = None;
         self.game_menu = None;
         self.menu = false;
+        self.close_downloads(cx);
         if let Some(image) = background.clone() {
             backdrop.update(cx, |backdrop, cx| backdrop.retarget(image, cx));
         }
@@ -1803,10 +1817,19 @@ impl DetailsPage {
                     .children(stats_block),
             );
         }
+        let poster = self.header_image();
+        let cover_ratio = poster
+            .as_ref()
+            .map(|(image, _)| {
+                let size = image.size(0);
+                size.width.0 as f32 / size.height.0.max(1) as f32
+            })
+            .map(|ratio| ratio.clamp(0.6, 1.))
+            .unwrap_or(2. / 3.);
         HeaderArt {
-            poster: self.header_image(),
+            poster,
             metadata: Some(meta.w_full().into_any_element()),
-            format: ArtFormat::Game,
+            format: ArtFormat::Game(cover_ratio),
             // Placeholders match the loaded header height, so the cover sizes from them.
             fixed_cover: false,
         }

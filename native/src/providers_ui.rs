@@ -326,21 +326,15 @@ impl Launcher {
                             };
                             let busy = row_action.is_some()
                                 || (id == ProviderId::EpicV2 && active_task.is_some());
-                            let state_label = match (
-                                status.detected,
-                                status.managed_installed,
-                                status.signed_in,
-                            ) {
-                                (true, true, Some(true)) => "Detected · Raesir · Signed in",
-                                (true, true, Some(false)) => "Detected · Raesir · Sign in",
-                                (true, true, None) => "Detected · Raesir",
-                                (true, false, Some(true)) => "Detected · Signed in",
-                                (true, false, Some(false)) => "Detected · Sign in",
-                                (true, false, None) => "Detected",
-                                (false, _, _) => "Not detected",
+                            let state_label = match (status.detected, status.managed_installed) {
+                                (true, true) => "Installed via Raesir",
+                                (true, false) => "Detected",
+                                (false, _) => "Not detected",
                             };
                             let can_sign_in = status.detected
                                 && matches!(id, ProviderId::EpicV2 | ProviderId::Xbox);
+                            let path_detected =
+                                status.detected_path.is_some() || status.custom_path.is_some();
                             let path_text = status
                                 .detected_path
                                 .clone()
@@ -433,7 +427,11 @@ impl Launcher {
                                                 .child(
                                                     text_button(
                                                         ("provider-path", idx),
-                                                        "Change path",
+                                                        if path_detected {
+                                                            "Change path"
+                                                        } else {
+                                                            "Set path"
+                                                        },
                                                     )
                                                     .bg(rgba(0xffffff12))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -479,12 +477,9 @@ impl Launcher {
                                                     d.child(
                                                         text_button(button_id, button_label)
                                                             .bg(if signed_in {
-                                                                rgba(0xff6b6b33)
+                                                                rgba(0xff8f8f22)
                                                             } else {
                                                                 rgba(0x9ff4bc22)
-                                                            })
-                                                            .when(signed_in, |d| {
-                                                                d.text_color(rgb(0xffb4b4))
                                                             })
                                                             .when(!busy, |d| {
                                                                 d.on_click(cx.listener(
@@ -567,7 +562,8 @@ impl Launcher {
                                                             ("provider-uninstall", idx),
                                                             uninstall_label,
                                                         )
-                                                        .bg(rgba(0xff8f8f22))
+                                                        .bg(rgba(0xff6b6b33))
+                                                        .text_color(rgb(0xffb4b4))
                                                         .when(!busy, |d| {
                                                             d.on_click(cx.listener(
                                                                 move |this, _, _, cx| {

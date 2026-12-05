@@ -1,7 +1,7 @@
 use super::*;
 use crate::{discovery, epic, epic_v2, steam};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -195,7 +195,9 @@ fn read_installations(
     let source = epic::key(&profile.path.join("installations.jsonl"));
     let content = steam::read_text(&profile.path.join("installations.jsonl"))?;
     let mut expected = None;
-    let mut records = 0;
+    let mut records = 0_u64;
+    let mut active: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    let mut anonymous = Vec::new();
     for line in content.lines().filter(|l| !l.trim().is_empty()) {
         let row: serde_json::Value = serde_json::from_str(line)
             .map_err(|_| "Incomplete Epic v2 installation journal")?;
@@ -204,19 +206,33 @@ fn read_installations(
             continue;
         }
         records += 1;
+        if let Some(install_id) = text(&row, "installationId") {
+            if row.get("deleted").and_then(|v| v.as_bool()) == Some(true) {
+                active.remove(install_id);
+            } else {
+                active.insert(install_id.to_owned(), row);
+            }
+        } else {
+            anonymous.push(row);
+        }
+    }
+    if expected.is_some_and(|n| records < n) {
+        return Err("Epic v2 is rewriting its journal; previous records retained".into());
+    }
+    for row in active.values().chain(&anonymous) {
         // Epic v2 aggregates Steam/Xbox too. Only its own artifact records belong here.
-        let Some(id) = text(&row, "artifactId") else {
+        let Some(id) = text(row, "artifactId") else {
             continue;
         };
-        let Some(namespace) = text(&row, "namespace") else {
+        let Some(namespace) = text(row, "namespace") else {
             continue;
         };
         if ["ue", "steam", "xbox"].contains(&namespace.to_ascii_lowercase().as_str())
-            || text(&row, "provider").is_some_and(|p| !p.eq_ignore_ascii_case("epic"))
+            || text(row, "provider").is_some_and(|p| !p.eq_ignore_ascii_case("epic"))
         {
             continue;
         }
-        let item_id = text(&row, "itemId").ok_or("Epic v2 record has no catalog item")?;
+        let item_id = text(row, "itemId").ok_or("Epic v2 record has no catalog item")?;
         let meta = cache
             .get("items")
             .and_then(|v| v.get(item_id))
@@ -229,14 +245,14 @@ fn read_installations(
         }
         let title = meta
             .and_then(|m| text(m, "title"))
-            .or_else(|| text(&row, "displayName"))
+            .or_else(|| text(row, "displayName"))
             .unwrap_or(id);
-        let raw = text(&row, "dir").ok_or("Epic v2 record has no directory")?;
+        let raw = text(row, "dir").ok_or("Epic v2 record has no directory")?;
         let path = discovery::resolve(raw, profile, scan.report)
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or(raw.into());
         let ready = row.get("complete").and_then(|v| v.as_bool()) == Some(true)
-            && text(&row, "installationId").is_some_and(|id| {
+            && text(row, "installationId").is_some_and(|id| {
                 PathBuf::from(&path)
                     .join(".egstore")
                     .join(format!("{id}.manifest"))
@@ -262,9 +278,6 @@ fn read_installations(
             game.library = Some(epic_v2::action_for_uri(&lib_uri, custom_path));
         }
         catalog::merge(&mut scan.games, game);
-    }
-    if expected.is_some_and(|n| n != records) {
-        return Err("Epic v2 is rewriting its journal; previous records retained".into());
     }
     Ok(())
 }
