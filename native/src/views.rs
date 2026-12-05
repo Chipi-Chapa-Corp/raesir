@@ -243,9 +243,9 @@ impl Launcher {
                 Some((
                     true,
                     if busy.is_some() {
-                        "Complete Epic sign-in in Epic Games Launcher v2."
+                        "Complete Epic sign-in in your browser."
                     } else {
-                        "Sign in to Epic Games Launcher v2 to load your library and download games."
+                        "Sign in to Epic Games v2 to load your library and download games."
                     },
                     busy.unwrap_or("Sign in to Epic v2"),
                     busy.is_some(),

@@ -1,4 +1,5 @@
 pub mod downloads;
+pub mod inspector;
 
 use crate::{catalog, discovery, ferestre, http, model::GameAction, platform, storage};
 use std::{
@@ -226,6 +227,14 @@ pub fn has_account(custom_path: Option<&Path>) -> bool {
 }
 
 pub fn spawn_launcher(install: &LauncherInstall, extra_args: &[&str]) -> Result<Child, String> {
+    spawn_launcher_with_env(install, extra_args, &[])
+}
+
+pub fn spawn_launcher_with_env(
+    install: &LauncherInstall,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<Child, String> {
     let mut command = match install {
         LauncherInstall::Binary { path, .. } => {
             if in_flatpak() {
@@ -234,6 +243,9 @@ pub fn spawn_launcher(install: &LauncherInstall, extra_args: &[&str]) -> Result<
                 if needs_extract_and_run(path) {
                     cmd.arg("--env=APPIMAGE_EXTRACT_AND_RUN=1");
                 }
+                for (k, v) in extra_env {
+                    cmd.arg(format!("--env={k}={v}"));
+                }
                 cmd.arg(path);
                 cmd
             } else {
@@ -241,23 +253,37 @@ pub fn spawn_launcher(install: &LauncherInstall, extra_args: &[&str]) -> Result<
                 if needs_extract_and_run(path) {
                     cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
                 }
+                for (k, v) in extra_env {
+                    cmd.env(k, v);
+                }
                 cmd
             }
         }
         LauncherInstall::Flatpak { app_id } => {
             if in_flatpak() {
                 let mut cmd = Command::new("flatpak-spawn");
-                cmd.args(["--host", "flatpak", "run", app_id]);
+                cmd.args(["--host", "flatpak", "run"]);
+                for (k, v) in extra_env {
+                    cmd.arg(format!("--env={k}={v}"));
+                }
+                cmd.arg(app_id);
                 cmd
             } else {
                 let mut cmd = Command::new("flatpak");
-                cmd.args(["run", app_id]);
+                cmd.arg("run");
+                for (k, v) in extra_env {
+                    cmd.arg(format!("--env={k}={v}"));
+                }
+                cmd.arg(app_id);
                 cmd
             }
         }
         LauncherInstall::Desktop { program, args } => {
             let mut cmd = Command::new(program);
             cmd.args(args);
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
             cmd
         }
     };
@@ -277,6 +303,9 @@ pub fn spawn_launcher(install: &LauncherInstall, extra_args: &[&str]) -> Result<
 }
 
 pub fn sign_in(custom_path: Option<&Path>) -> Result<bool, String> {
+    if cfg!(target_os = "linux") {
+        return inspector::browser_sign_in(custom_path);
+    }
     let launcher = discover_launcher(custom_path).ok_or(
         "Epic Games Launcher v2 is not installed. Install it from Settings -> Providers.",
     )?;

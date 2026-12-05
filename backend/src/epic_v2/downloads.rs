@@ -146,6 +146,26 @@ pub fn ensure_api(custom_path: Option<&Path>) -> Result<ApiEndpoint, String> {
     {
         return Ok(api);
     }
+    if cfg!(target_os = "linux") {
+        let mut session = epic_v2::inspector::ensure_hidden_session(custom_path)?;
+        let deadline = Instant::now() + STARTUP_TIMEOUT;
+        while Instant::now() < deadline {
+            session.hide_window();
+            if let Some(api) = discover_api(custom_path)
+                && is_alive(&client, &api)
+            {
+                std::thread::spawn(move || {
+                    for _ in 0..8 {
+                        std::thread::sleep(Duration::from_millis(300));
+                        session.hide_window();
+                    }
+                });
+                return Ok(api);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        return Err("Epic Games Launcher v2 did not become ready in time".into());
+    }
     let launcher = epic_v2::discover_launcher(custom_path).ok_or(
         "Epic Games Launcher v2 is not installed. Install it from Settings -> Providers.",
     )?;
