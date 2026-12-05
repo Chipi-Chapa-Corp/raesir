@@ -171,7 +171,9 @@ fn read_library(
         if profile.local && (profile.drive_c.is_none() || cfg!(windows)) {
             let app = app_uri_token(namespace, item_id, id);
             let uri = format!("com.epicgames.launcher://apps/{app}?action=installer");
-            game.library = Some(epic_v2::action_for_uri(&uri, custom_path));
+            let action = epic_v2::action_for_uri(&uri, custom_path);
+            game.install = Some(action.clone());
+            game.library = Some(action);
         }
         catalog::merge(&mut scan.games, game);
     }

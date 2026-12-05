@@ -76,8 +76,12 @@ pub(crate) fn needs_xbox_sign_in(progress: &Progress) -> bool {
     progress.phase == Phase::Failed && progress.error == Some(Error::XboxSignInRequired)
 }
 
+pub(crate) fn needs_epic_v2_sign_in(progress: &Progress) -> bool {
+    progress.phase == Phase::Failed && progress.error == Some(Error::EpicV2SignInRequired)
+}
+
 pub fn has_primary_action(progress: &Progress) -> bool {
-    progress.blocks_play() || needs_xbox_sign_in(progress)
+    progress.blocks_play() || needs_xbox_sign_in(progress) || needs_epic_v2_sign_in(progress)
 }
 
 pub fn button_label(progress: &Progress) -> String {
@@ -91,7 +95,9 @@ pub fn button_label(progress: &Progress) -> String {
         Phase::Queued => "Queued".into(),
         Phase::Starting => "Starting…".into(),
         Phase::Paused => "Resume".into(),
-        Phase::Failed if needs_xbox_sign_in(progress) => SIGN_IN.into(),
+        Phase::Failed if needs_xbox_sign_in(progress) || needs_epic_v2_sign_in(progress) => {
+            SIGN_IN.into()
+        }
         Phase::Failed if progress.operation == Operation::Update => "Retry update".into(),
         Phase::Removing | Phase::Complete | Phase::Failed => String::new(),
         Phase::Downloading | Phase::Installing => progress
@@ -111,6 +117,8 @@ pub fn button_label(progress: &Progress) -> String {
 pub fn button_icon(progress: &Progress) -> &'static str {
     if needs_xbox_sign_in(progress) {
         "xbox"
+    } else if needs_epic_v2_sign_in(progress) {
+        "epic_v2"
     } else if matches!(
         progress.phase,
         Phase::Available | Phase::Paused | Phase::Failed
@@ -128,6 +136,9 @@ pub fn button_tip(progress: &Progress) -> String {
         Phase::Available => progress.label(),
         Phase::Paused => "Resume download".into(),
         Phase::Failed if needs_xbox_sign_in(progress) => "Sign in to Xbox to continue.".into(),
+        Phase::Failed if needs_epic_v2_sign_in(progress) => {
+            "Sign in to Epic Games Launcher v2 to continue.".into()
+        }
         Phase::Failed => "Retry update".into(),
         _ if progress.controllable && progress.operation.downloads() => "Pause download".into(),
         _ => progress.label(),
@@ -216,6 +227,8 @@ impl Launcher {
         };
         if needs_xbox_sign_in(&progress) {
             self.retry_ferestre_sign_in(key.into(), progress.operation, cx);
+        } else if needs_epic_v2_sign_in(&progress) {
+            self.sign_in_epic_v2(Some(key.into()), cx);
         } else if matches!(progress.phase, Phase::Available | Phase::Failed) {
             self.action(
                 key.into(),
@@ -471,7 +484,9 @@ impl Launcher {
             && !state.controllable;
         let update_now = state.phase == Phase::Available && state.operation == Operation::Update;
         let blocked = raesir_backend::actions::install_limitation(&game.source);
-        let sign_in = needs_xbox_sign_in(state);
+        let xbox_sign_in = needs_xbox_sign_in(state);
+        let epic_v2_sign_in = needs_epic_v2_sign_in(state);
+        let sign_in = xbox_sign_in || epic_v2_sign_in;
         let operation = state.operation;
         let label = if let Some(reason) = blocked {
             reason.into()
@@ -598,7 +613,13 @@ impl Launcher {
                             d.child(
                                 action_button(
                                     SharedString::from(format!("start-{key}")),
-                                    if sign_in { "xbox" } else { "install" },
+                                    if xbox_sign_in {
+                                        "xbox"
+                                    } else if epic_v2_sign_in {
+                                        "epic_v2"
+                                    } else {
+                                        "install"
+                                    },
                                     if sign_in {
                                         SIGN_IN
                                     } else if state.phase == Phase::Failed {
@@ -623,12 +644,14 @@ impl Launcher {
                                 })
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        if sign_in {
+                                        if xbox_sign_in {
                                             this.retry_ferestre_sign_in(
                                                 start_key.clone(),
                                                 operation,
                                                 cx,
                                             );
+                                        } else if epic_v2_sign_in {
+                                            this.sign_in_epic_v2(Some(start_key.clone()), cx);
                                         } else {
                                             this.control_download(start_key.clone(), true, cx);
                                         }

@@ -39,6 +39,7 @@ pub enum Error {
     Unavailable,
     SignedOut,
     XboxSignInRequired,
+    EpicV2SignInRequired,
     NotOwned,
     Running,
     Disk,
@@ -55,6 +56,7 @@ impl Error {
             }
             Self::SignedOut => "Sign in to the local Steam client, then try again.",
             Self::XboxSignInRequired => "Sign in to Xbox again to continue.",
+            Self::EpicV2SignInRequired => "Sign in to Epic Games Launcher v2 to continue.",
             Self::NotOwned => "This game is not available to the current Steam account.",
             Self::Running => "Close the game before changing its installation.",
             Self::Disk => {

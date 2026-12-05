@@ -1490,7 +1490,10 @@ impl DetailsPage {
         let action_error = self
             .download_progress
             .as_ref()
-            .filter(|p| !crate::downloads::needs_xbox_sign_in(p))
+            .filter(|p| {
+                !crate::downloads::needs_xbox_sign_in(p)
+                    && !crate::downloads::needs_epic_v2_sign_in(p)
+            })
             .and_then(|p| {
                 p.error.map(|e| e.message().to_owned()).or_else(|| {
                     (p.phase == raesir_backend::steam_control::Phase::Failed).then(|| p.label())

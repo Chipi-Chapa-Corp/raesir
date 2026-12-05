@@ -106,6 +106,7 @@ pub struct ProviderStatus {
     pub custom_path: Option<String>,
     pub managed_installed: bool,
     pub managed_installable: bool,
+    pub signed_in: Option<bool>,
 }
 
 fn existing_custom(pref: Option<&ProviderPreference>) -> Option<PathBuf> {
@@ -144,10 +145,13 @@ pub fn inspect(
                 .filter(|p| !p.trim().is_empty());
             let valid_custom = existing_custom(pref);
 
+            let valid_custom_str = valid_custom
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+
             let (detected_path, managed_installed, managed_installable) = match id {
                 ProviderId::Steam => {
-                    let path = valid_custom
-                        .map(|p| p.to_string_lossy().into_owned())
+                    let path = valid_custom_str
                         .or_else(|| {
                             report.and_then(|r| {
                                 r.libraries
@@ -166,8 +170,7 @@ pub fn inspect(
                     (path, false, false)
                 }
                 ProviderId::Epic => {
-                    let path = valid_custom
-                        .map(|p| p.to_string_lossy().into_owned())
+                    let path = valid_custom_str
                         .or_else(|| {
                             report.and_then(|r| {
                                 r.epic
@@ -194,12 +197,11 @@ pub fn inspect(
                     let path = launcher
                         .as_ref()
                         .map(epic_v2::LauncherInstall::display_path)
-                        .or_else(|| valid_custom.map(|p| p.to_string_lossy().into_owned()));
+                        .or(valid_custom_str);
                     (path, managed, epic_v2::managed_install_supported())
                 }
                 ProviderId::Ea => {
-                    let path = valid_custom
-                        .map(|p| p.to_string_lossy().into_owned())
+                    let path = valid_custom_str
                         .or_else(|| report.and_then(|r| first_local_install_path(r, "ea")))
                         .or_else(|| {
                             report
@@ -209,8 +211,7 @@ pub fn inspect(
                     (path, false, false)
                 }
                 ProviderId::Ubisoft => {
-                    let path = valid_custom
-                        .map(|p| p.to_string_lossy().into_owned())
+                    let path = valid_custom_str
                         .or_else(|| report.and_then(|r| first_local_install_path(r, "ubisoft")))
                         .or_else(|| {
                             report
@@ -225,8 +226,7 @@ pub fn inspect(
                 }
                 ProviderId::Xbox => {
                     let managed = ferestre::managed_installed();
-                    let path = valid_custom
-                        .map(|p| p.to_string_lossy().into_owned())
+                    let path = valid_custom_str
                         .or_else(|| ferestre::Client::discover().map(|c| c.program))
                         .or_else(|| {
                             (Os::host() == Os::Windows)
@@ -235,8 +235,7 @@ pub fn inspect(
                     (path, managed, ferestre::setup_supported())
                 }
                 ProviderId::Wargaming => {
-                    let path = valid_custom
-                        .map(|p| p.to_string_lossy().into_owned())
+                    let path = valid_custom_str
                         .or_else(|| report.and_then(|r| first_local_install_path(r, "wargaming")))
                         .or_else(|| {
                             report
@@ -251,6 +250,16 @@ pub fn inspect(
                 }
             };
 
+            let signed_in = match id {
+                ProviderId::EpicV2 => Some(epic_v2::has_account(valid_custom.as_deref())),
+                ProviderId::Xbox => report.map(|r| {
+                    r.linux_systems
+                        .iter()
+                        .any(|s| s.root == "/" && s.ferestre_library)
+                }),
+                _ => None,
+            };
+
             ProviderStatus {
                 id,
                 visible,
@@ -259,6 +268,7 @@ pub fn inspect(
                 custom_path,
                 managed_installed,
                 managed_installable,
+                signed_in,
             }
         })
         .collect()

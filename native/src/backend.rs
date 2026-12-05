@@ -45,6 +45,7 @@ pub struct Backend {
     epic: epic_online::Manager,
     downloads: raesir_backend::downloads::Manager,
     client_downloads: raesir_backend::client_downloads::Manager,
+    epic_v2_downloads: raesir_backend::epic_v2::downloads::Manager,
     handoffs: Mutex<HashMap<String, Progress>>,
     handoffs_loaded: OnceLock<()>,
     handoff_scan: Mutex<std::time::Instant>,
@@ -122,6 +123,7 @@ impl Backend {
         let mod_manager = raesir_backend::mods::Manager::new(&data, &cache);
         let downloads = raesir_backend::downloads::Manager::new(&data);
         let client_downloads = raesir_backend::client_downloads::Manager::new(&data);
+        let epic_v2_downloads = raesir_backend::epic_v2::downloads::Manager::new(&data);
         Arc::new(Self {
             data,
             cache,
@@ -145,6 +147,7 @@ impl Backend {
             epic: Default::default(),
             downloads,
             client_downloads,
+            epic_v2_downloads,
             handoffs: Default::default(),
             handoffs_loaded: OnceLock::new(),
             handoff_scan: Mutex::new(std::time::Instant::now()),
@@ -494,10 +497,17 @@ impl Backend {
         }
         if kind == "install"
             && let Some(game) = report.catalog.iter().find(|g| g.key == key)
-            && let Some(request) = raesir_backend::downloads::install_request(&report, game)
         {
-            self.downloads.start(request)?;
-            return Ok("Download started".into());
+            if game.store == "epic_v2" {
+                let custom = self.epic_v2_custom_path();
+                self.epic_v2_downloads
+                    .start_install(game, Operation::Install, custom.as_deref())?;
+                return Ok("Download started".into());
+            }
+            if let Some(request) = raesir_backend::downloads::install_request(&report, game) {
+                self.downloads.start(request)?;
+                return Ok("Download started".into());
+            }
         }
         if let ActionTarget::Steam {
             root,
@@ -742,7 +752,8 @@ impl Backend {
     }
 
     pub fn watch_client_downloads(&self) -> bool {
-        self.fixture.is_none() && self.client_downloads.observing()
+        self.fixture.is_none()
+            && (self.client_downloads.observing() || self.epic_v2_downloads.observing())
     }
 
     pub fn download_progress(&self) -> HashMap<String, Progress> {
@@ -755,6 +766,8 @@ impl Backend {
                 .clone()
             {
                 self.client_downloads.refresh(&report, false);
+                let custom = self.epic_v2_custom_path();
+                self.epic_v2_downloads.refresh(&report, custom.as_deref());
                 if self.automatic_game_updates() {
                     self.client_downloads.automatic(&report);
                 }
@@ -770,7 +783,8 @@ impl Backend {
                 .client_downloads
                 .snapshot()
                 .values()
-                .any(Progress::active);
+                .any(Progress::active)
+            || self.epic_v2_downloads.observing();
         let due = {
             let mut last = self.handoff_scan.lock().unwrap_or_else(|e| e.into_inner());
             let due = observing && last.elapsed().as_secs() >= 5;
@@ -870,6 +884,13 @@ impl Backend {
             if self.client_downloads.control(&report, key, resume)? {
                 return Ok(());
             }
+            let custom = self.epic_v2_custom_path();
+            if self
+                .epic_v2_downloads
+                .control(&report, key, resume, custom.as_deref())?
+            {
+                return Ok(());
+            }
         }
         if self.downloads.request(key).is_some() {
             return self.downloads.control(key, resume);
@@ -932,6 +953,7 @@ impl Backend {
                 .clone(),
         );
         progress.extend(self.client_downloads.snapshot());
+        progress.extend(self.epic_v2_downloads.snapshot());
         if self.fixture.is_some()
             && let Ok(bytes) = std::fs::read(self.data.join("download-progress.json"))
             && let Ok(fixture) = serde_json::from_slice::<HashMap<String, Progress>>(&bytes)
@@ -944,6 +966,7 @@ impl Backend {
     pub fn finish_download_jobs(&self) {
         self.downloads.finish();
         self.client_downloads.finish();
+        self.epic_v2_downloads.finish();
         self.handoffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -960,6 +983,7 @@ impl Backend {
     pub fn dismiss_download_failures(&self, seen: &HashMap<String, Progress>) {
         self.downloads.dismiss_failed(seen);
         self.client_downloads.dismiss_failed(seen);
+        self.epic_v2_downloads.dismiss_failed(seen);
         self.handoffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1974,6 +1998,15 @@ impl Backend {
         raesir_backend::providers::inspect(report.as_deref(), &prefs)
     }
 
+    pub fn epic_v2_custom_path(&self) -> Option<PathBuf> {
+        self.provider_preferences()
+            .get(&raesir_backend::providers::ProviderId::EpicV2)
+            .and_then(|pref| pref.path.as_deref())
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    }
+
     pub fn install_epic_v2(&self) -> Result<Arc<Report>, String> {
         let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         self.ready()?;
@@ -1992,6 +2025,20 @@ impl Backend {
         }
         raesir_backend::epic_v2::uninstall()?;
         Ok(self.scan_inventory(Vec::new()))
+    }
+
+    pub fn sign_in_epic_v2(&self) -> Result<(bool, Option<Arc<Report>>), String> {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Epic Games v2 sign-in is disabled in the fixture profile".into());
+        }
+        let custom = self.epic_v2_custom_path();
+        let signed_in = raesir_backend::epic_v2::sign_in(custom.as_deref())?;
+        if signed_in {
+            let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok((true, Some(self.scan_inventory(Vec::new()))));
+        }
+        Ok((false, None))
     }
 
     pub fn save_ui(&self) {
@@ -2091,6 +2138,8 @@ mod tests {
         backend.mod_manager = raesir_backend::mods::Manager::new(&backend.data, &backend.cache);
         backend.downloads = raesir_backend::downloads::Manager::new(&backend.data);
         backend.client_downloads = raesir_backend::client_downloads::Manager::new(&backend.data);
+        backend.epic_v2_downloads =
+            raesir_backend::epic_v2::downloads::Manager::new(&backend.data);
         let path = dir.join("library.json");
         std::fs::write(
             &path,

@@ -1,8 +1,13 @@
+pub mod downloads;
+
 use crate::{catalog, discovery, ferestre, http, model::GameAction, platform, storage};
 use std::{
+    collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
-    time::Duration,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const DOWNLOAD_URL: &str = "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncher-x86_64.AppImage";
@@ -141,19 +146,202 @@ pub fn discover_launcher(custom_path: Option<&Path>) -> Option<LauncherInstall> 
     None
 }
 
+fn fuse2_available() -> bool {
+    cfg!(target_os = "linux")
+        && Path::new("/dev/fuse").exists()
+        && discovery::program("fusermount").is_some()
+}
+
+fn is_appimage(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("appimage"))
+}
+
+fn needs_extract_and_run(path: &Path) -> bool {
+    is_appimage(path) && (in_flatpak() || !fuse2_available())
+}
+
+pub fn profile_dirs(custom_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |dir: PathBuf| {
+        if dir.is_dir() && seen.insert(crate::epic::key(&dir)) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(custom) = custom_path
+        && custom.is_dir()
+        && (custom.join("api.json").is_file()
+            || custom.join("installations.jsonl").is_file()
+            || custom.join("cache/prod").is_dir()
+            || custom.join("auth").is_dir())
+    {
+        push(custom.to_path_buf());
+    }
+    if let Some(home) = platform::home() {
+        push(ferestre::host_dir(&home, "XDG_DATA_HOME", ".local/share").join("com.epicgames.eglv2"));
+        push(ferestre::host_dir(&home, "XDG_CONFIG_HOME", ".config").join("com.epicgames.eglv2"));
+        for suffix in [
+            ".var/app/com.epicgames.eglv2/data/com.epicgames.eglv2",
+            ".var/app/com.epicgames.eglv2/config/com.epicgames.eglv2",
+            ".var/app/com.epicgames.launcher/data/com.epicgames.eglv2",
+            ".var/app/com.epicgames.launcher/config/com.epicgames.eglv2",
+            "AppData/Local/com.epicgames.eglv2",
+        ] {
+            push(home.join(suffix));
+        }
+    }
+    dirs
+}
+
+fn account_stamps(custom_path: Option<&Path>) -> Vec<(PathBuf, SystemTime)> {
+    let mut stamps = Vec::new();
+    for dir in profile_dirs(custom_path) {
+        let auth_dir = dir.join("auth");
+        if let Ok(entries) = fs::read_dir(&auth_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata()
+                    && meta.is_file()
+                    && let Ok(modified) = meta.modified()
+                {
+                    stamps.push((entry.path(), modified));
+                }
+            }
+        }
+        for account in discovery::children(&dir.join("cache/prod/account")) {
+            let library = account.join("library-cache.json");
+            if let Ok(meta) = fs::metadata(&library)
+                && let Ok(modified) = meta.modified()
+            {
+                stamps.push((library, modified));
+            }
+        }
+    }
+    stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    stamps
+}
+
+pub fn has_account(custom_path: Option<&Path>) -> bool {
+    !account_stamps(custom_path).is_empty()
+}
+
+pub fn spawn_launcher(install: &LauncherInstall, extra_args: &[&str]) -> Result<Child, String> {
+    let mut command = match install {
+        LauncherInstall::Binary { path, .. } => {
+            if in_flatpak() {
+                let mut cmd = Command::new("flatpak-spawn");
+                cmd.arg("--host");
+                if needs_extract_and_run(path) {
+                    cmd.arg("--env=APPIMAGE_EXTRACT_AND_RUN=1");
+                }
+                cmd.arg(path);
+                cmd
+            } else {
+                let mut cmd = Command::new(path);
+                if needs_extract_and_run(path) {
+                    cmd.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+                }
+                cmd
+            }
+        }
+        LauncherInstall::Flatpak { app_id } => {
+            if in_flatpak() {
+                let mut cmd = Command::new("flatpak-spawn");
+                cmd.args(["--host", "flatpak", "run", app_id]);
+                cmd
+            } else {
+                let mut cmd = Command::new("flatpak");
+                cmd.args(["run", app_id]);
+                cmd
+            }
+        }
+        LauncherInstall::Desktop { program, args } => {
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd
+        }
+    };
+    command
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map_err(|err| format!("Could not start Epic Games Launcher v2: {err}"))
+}
+
+pub fn sign_in(custom_path: Option<&Path>) -> Result<bool, String> {
+    let launcher = discover_launcher(custom_path).ok_or(
+        "Epic Games Launcher v2 is not installed. Install it from Settings -> Providers.",
+    )?;
+    let before = account_stamps(custom_path);
+    let already_running = downloads::live_api(custom_path).is_some();
+    let mut child = if already_running {
+        spawn_launcher(&launcher, &["com.epicgames.launcher://store/library"])?
+    } else {
+        spawn_launcher(&launcher, &[])?
+    };
+    let deadline = Instant::now() + Duration::from_secs(if already_running { 180 } else { 600 });
+    while Instant::now() < deadline {
+        let now = account_stamps(custom_path);
+        let library_updated = now.iter().any(|(path, mtime)| {
+            path.file_name().is_some_and(|n| n == "library-cache.json")
+                && before
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .is_none_or(|(_, old)| mtime > old)
+        });
+        if library_updated {
+            thread::sleep(Duration::from_millis(1200));
+            return Ok(true);
+        }
+        if already_running {
+            if downloads::live_api(custom_path).is_none() {
+                let final_stamps = account_stamps(custom_path);
+                return Ok(final_stamps != before);
+            }
+            thread::sleep(Duration::from_millis(400));
+            continue;
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let final_stamps = account_stamps(custom_path);
+                return Ok(final_stamps != before || !final_stamps.is_empty());
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(400)),
+            Err(_) => break,
+        }
+    }
+    Ok(has_account(custom_path))
+}
+
 pub fn action_for_uri(uri: &str, custom_path: Option<&Path>) -> GameAction {
     if let Some(launcher) = discover_launcher(custom_path) {
         match launcher {
             LauncherInstall::Binary { path, .. } => {
                 let program = path.to_string_lossy().into_owned();
                 if in_flatpak() {
-                    return catalog::command(
-                        "Epic v2",
-                        "flatpak-spawn".into(),
-                        vec!["--host".into(), program, uri.into()],
-                    );
+                    let mut args = vec!["--host".into()];
+                    if needs_extract_and_run(&path) {
+                        args.push("--env=APPIMAGE_EXTRACT_AND_RUN=1".into());
+                    }
+                    args.push(program);
+                    args.push(uri.into());
+                    return catalog::command("Epic v2", "flatpak-spawn".into(), args);
                 }
-                return catalog::command("Epic v2", program, vec![uri.into()]);
+                let mut action = catalog::command("Epic v2", program, vec![uri.into()]);
+                if needs_extract_and_run(&path)
+                    && let crate::model::ActionTarget::Command { env, .. } = &mut action.target
+                {
+                    env.insert("APPIMAGE_EXTRACT_AND_RUN".into(), "1".into());
+                }
+                return action;
             }
             LauncherInstall::Flatpak { app_id } => {
                 if in_flatpak() {

@@ -8,6 +8,23 @@ use crate::{
 use gpui::{prelude::*, *};
 use raesir_backend::providers::ProviderId;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderAction {
+    Install,
+    Uninstall,
+    SignIn,
+}
+
+impl ProviderAction {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Install => "Installing…",
+            Self::Uninstall => "Uninstalling…",
+            Self::SignIn => "Signing in…",
+        }
+    }
+}
+
 impl Launcher {
     pub(crate) fn open_providers(&mut self, cx: &mut Context<Self>) {
         self.menu = false;
@@ -102,7 +119,7 @@ impl Launcher {
                     })
                     .ok();
                 });
-                self.provider_task = Some((id, "Installing…", task));
+                self.provider_task = Some((id, ProviderAction::Install, task));
                 cx.notify();
             }
             _ => {
@@ -123,6 +140,46 @@ impl Launcher {
                 .detach();
             }
         }
+    }
+
+    pub(crate) fn sign_in_epic_v2(
+        &mut self,
+        retry_download: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || self.provider_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sign_in_epic_v2() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.provider_task = None;
+                match result {
+                    Ok((true, report)) => {
+                        if let Some(report) = report {
+                            this.apply_report(report, cx);
+                        }
+                        if let Some(key) = retry_download {
+                            this.control_download(key, true, cx);
+                        } else {
+                            this.notice("Signed in to Epic Games Launcher v2.".into(), cx);
+                        }
+                    }
+                    Ok((false, _)) => {
+                        this.notice("Epic Games Launcher v2 sign-in was closed.".into(), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.provider_task = Some((ProviderId::EpicV2, ProviderAction::SignIn, task));
+        cx.notify();
     }
 
     pub(crate) fn uninstall_provider(&mut self, id: ProviderId, cx: &mut Context<Self>) {
@@ -151,7 +208,7 @@ impl Launcher {
                     })
                     .ok();
                 });
-                self.provider_task = Some((id, "Uninstalling…", task));
+                self.provider_task = Some((id, ProviderAction::Uninstall, task));
                 cx.notify();
             }
             _ => {}
@@ -163,8 +220,8 @@ impl Launcher {
         let active_task = self
             .provider_task
             .as_ref()
-            .map(|(id, label, _)| (*id, *label));
-        let xbox_busy = self.ferestre_task.is_some();
+            .map(|(id, action, _)| (*id, *action));
+        let xbox_action = self.ferestre_task.as_ref().map(|(action, _)| *action);
 
         modal(42., |panel| {
             panel
@@ -199,20 +256,34 @@ impl Launcher {
                         .overflow_y_scroll()
                         .children(statuses.into_iter().enumerate().map(|(idx, status)| {
                             let id = status.id;
-                            let busy_label = if id == ProviderId::Xbox && xbox_busy {
-                                Some("Working…")
+                            let row_action = if id == ProviderId::Xbox {
+                                xbox_action.map(|action| match action {
+                                    FerestreSetup::SignIn => ProviderAction::SignIn,
+                                    FerestreSetup::UninstallCli => ProviderAction::Uninstall,
+                                    _ => ProviderAction::Install,
+                                })
                             } else {
-                                active_task.and_then(|(task_id, label)| (task_id == id).then_some(label))
+                                active_task.and_then(|(task_id, action)| {
+                                    (task_id == id).then_some(action)
+                                })
                             };
-                            let busy = busy_label.is_some()
+                            let busy = row_action.is_some()
                                 || (id == ProviderId::EpicV2 && active_task.is_some());
-                            let state_label = if status.managed_installed {
-                                "Detected · Raesir"
-                            } else if status.detected {
-                                "Detected"
-                            } else {
-                                "Not detected"
+                            let state_label = match (
+                                status.detected,
+                                status.managed_installed,
+                                status.signed_in,
+                            ) {
+                                (true, true, Some(true)) => "Detected · Raesir · Signed in",
+                                (true, true, Some(false)) => "Detected · Raesir · Sign in",
+                                (true, true, None) => "Detected · Raesir",
+                                (true, false, Some(true)) => "Detected · Signed in",
+                                (true, false, Some(false)) => "Detected · Sign in",
+                                (true, false, None) => "Detected",
+                                (false, _, _) => "Not detected",
                             };
+                            let can_sign_in = status.detected
+                                && matches!(id, ProviderId::EpicV2 | ProviderId::Xbox);
                             let path_text = status
                                 .detected_path
                                 .clone()
@@ -327,9 +398,54 @@ impl Launcher {
                                                         )),
                                                     )
                                                 })
+                                                .when(can_sign_in, |d| {
+                                                    let sign_in_label = if row_action
+                                                        == Some(ProviderAction::SignIn)
+                                                    {
+                                                        ProviderAction::SignIn.label()
+                                                    } else if status.signed_in == Some(true) {
+                                                        "Account"
+                                                    } else {
+                                                        "Sign in"
+                                                    };
+                                                    d.child(
+                                                        text_button(
+                                                            ("provider-sign-in", idx),
+                                                            sign_in_label,
+                                                        )
+                                                        .bg(if status.signed_in == Some(false) {
+                                                            rgba(0x9ff4bc22)
+                                                        } else {
+                                                            rgba(0xffffff12)
+                                                        })
+                                                        .when(!busy, |d| {
+                                                            d.on_click(cx.listener(
+                                                                move |this, _, _, cx| match id {
+                                                                    ProviderId::EpicV2 => {
+                                                                        this.sign_in_epic_v2(
+                                                                            None, cx,
+                                                                        );
+                                                                    }
+                                                                    ProviderId::Xbox => {
+                                                                        this.configure_ferestre(
+                                                                            FerestreSetup::SignIn,
+                                                                            cx,
+                                                                        );
+                                                                    }
+                                                                    _ => {}
+                                                                },
+                                                            ))
+                                                        }),
+                                                    )
+                                                })
                                                 .when(!status.detected, |d| {
-                                                    let install_label =
-                                                        busy_label.unwrap_or("Install");
+                                                    let install_label = if row_action
+                                                        == Some(ProviderAction::Install)
+                                                    {
+                                                        ProviderAction::Install.label()
+                                                    } else {
+                                                        "Install"
+                                                    };
                                                     d.child(
                                                         text_button(
                                                             ("provider-install", idx),
@@ -346,8 +462,13 @@ impl Launcher {
                                                     )
                                                 })
                                                 .when(status.managed_installed, |d| {
-                                                    let uninstall_label =
-                                                        busy_label.unwrap_or("Uninstall");
+                                                    let uninstall_label = if row_action
+                                                        == Some(ProviderAction::Uninstall)
+                                                    {
+                                                        ProviderAction::Uninstall.label()
+                                                    } else {
+                                                        "Uninstall"
+                                                    };
                                                     d.child(
                                                         text_button(
                                                             ("provider-uninstall", idx),

@@ -216,14 +216,70 @@ impl Launcher {
                     .collect()
             })
             .unwrap_or_default();
+        let epic_v2_status = (store == Some("epic_v2") && scope != 2).then(|| {
+            self.backend
+                .provider_statuses()
+                .into_iter()
+                .find(|s| s.id == raesir_backend::providers::ProviderId::EpicV2)
+        }).flatten();
+        let epic_v2_banner = epic_v2_status.and_then(|status| {
+            let busy = self
+                .provider_task
+                .as_ref()
+                .filter(|(id, _, _)| *id == raesir_backend::providers::ProviderId::EpicV2)
+                .map(|(_, action, _)| action.label());
+            if !status.detected && status.managed_installable {
+                Some((
+                    false,
+                    if busy.is_some() {
+                        "Downloading and installing Epic Games Launcher v2…"
+                    } else {
+                        "Install Epic Games Launcher v2 to browse, download, and play Epic v2 games."
+                    },
+                    busy.unwrap_or("Install Epic v2"),
+                    busy.is_some(),
+                ))
+            } else if status.detected && status.signed_in == Some(false) {
+                Some((
+                    true,
+                    if busy.is_some() {
+                        "Complete Epic sign-in in Epic Games Launcher v2."
+                    } else {
+                        "Sign in to Epic Games Launcher v2 to load your library and download games."
+                    },
+                    busy.unwrap_or("Sign in to Epic v2"),
+                    busy.is_some(),
+                ))
+            } else {
+                None
+            }
+        });
         div()
             .w_full()
             .pt(rems(self.header_state.bottom() + BANNER_GAP))
             .px(rems(1.5))
-            .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() { 0. } else { BANNER_GAP }))
+            .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() { 0. } else { BANNER_GAP }))
             .flex()
             .flex_col()
             .gap(rems(0.5))
+            .when_some(epic_v2_banner, |d, (is_sign_in, message, label, busy)| {
+                d.child(
+                    action_banner(message).child(
+                        banner_button("configure-epic-v2", label).when(!busy, |d| {
+                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                if is_sign_in {
+                                    this.sign_in_epic_v2(None, cx);
+                                } else {
+                                    this.install_provider(
+                                        raesir_backend::providers::ProviderId::EpicV2,
+                                        cx,
+                                    );
+                                }
+                            }))
+                        }),
+                    ),
+                )
+            })
             .when_some(ferestre_setup, |d, setup| {
                 let action = self.ferestre_task.as_ref().map(|(action, _)| *action);
                 let busy = action == Some(setup);
@@ -496,6 +552,38 @@ impl Launcher {
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
             })
+            .when(
+                self.backend
+                    .provider_statuses()
+                    .into_iter()
+                    .any(|s| s.id == raesir_backend::providers::ProviderId::EpicV2 && s.detected),
+                |d| {
+                    let epic_v2_busy = self
+                        .provider_task
+                        .as_ref()
+                        .filter(|(id, _, _)| *id == raesir_backend::providers::ProviderId::EpicV2)
+                        .map(|(_, action, _)| action.label());
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("Epic v2 account")
+                            .child(
+                                text_button(
+                                    "epic-v2-sign-in-setting",
+                                    epic_v2_busy.unwrap_or("Sign in"),
+                                )
+                                .when(epic_v2_busy.is_none(), |d| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.menu = false;
+                                        this.sign_in_epic_v2(None, cx);
+                                    }))
+                                }),
+                            ),
+                    )
+                },
+            )
             .when(xbox.is_some_and(|system| system.managed_ferestre || system.ferestre_client), |d| d.child(
                 div().flex().items_center().justify_between()
                     .child("Xbox account")

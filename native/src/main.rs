@@ -83,7 +83,11 @@ struct Launcher {
     ferestre_task: Option<(library::FerestreSetup, Task<()>)>,
     ferestre_cli_checked: Option<Instant>,
     providers_open: bool,
-    provider_task: Option<(raesir_backend::providers::ProviderId, &'static str, Task<()>)>,
+    provider_task: Option<(
+        raesir_backend::providers::ProviderId,
+        crate::providers_ui::ProviderAction,
+        Task<()>,
+    )>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
