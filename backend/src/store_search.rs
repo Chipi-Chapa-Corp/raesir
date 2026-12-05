@@ -268,11 +268,20 @@ pub fn search(
         );
         let owned_on_store = (candidate.game.in_library && !candidate.game.game_pass_only)
             || context.owned_by_key.contains_key(&exact_key);
+        if candidate.game.client_os.is_empty()
+            && ProviderId::from_id(&candidate.game.store)
+                .is_some_and(|id| context.detected_providers.contains(&id))
+            && host_os != Os::Unknown
+        {
+            candidate.game.client_os = vec![host_os];
+        }
+        let is_free = candidate.price.as_ref().is_some_and(|p| p.is_free);
         let eligibility = evaluate_eligibility(
             &candidate.game,
             candidate.coming_soon,
             candidate.windows_supported,
             candidate.linux_native,
+            is_free,
             None,
             &context,
         );
@@ -287,12 +296,68 @@ pub fn search(
         });
     }
 
+    if let Some(report) = report {
+        append_matching_owned_entries(&mut items, report, &context);
+    }
+
     let listings = group_store_items(items, host_os);
 
     SearchResponse {
         query: trimmed.to_owned(),
         listings,
         warnings,
+    }
+}
+
+fn append_matching_owned_entries(
+    items: &mut Vec<StoreItem>,
+    report: &Report,
+    context: &EligibilityContext<'_>,
+) {
+    let group_keys: HashSet<String> = items.iter().map(|i| store_group_key(&i.game)).collect();
+    if group_keys.is_empty() {
+        return;
+    }
+    let mut present: HashSet<(String, String)> = items
+        .iter()
+        .map(|i| (store_group_key(&i.game), i.game.store.clone()))
+        .collect();
+    for owned in &report.catalog {
+        if !owned.in_library || owned.game_pass_only {
+            continue;
+        }
+        let gkey = store_group_key(owned);
+        if !group_keys.contains(&gkey) || !present.insert((gkey, owned.store.clone())) {
+            continue;
+        }
+        let mut game = owned.clone();
+        if game.store_page.is_none()
+            && game.store == "xbox"
+            && crate::xbox_store::product_id(&game.id)
+        {
+            game.store_page = Some(catalog::url(
+                "Xbox",
+                format!("https://www.xbox.com/games/store/_/{}", game.id),
+            ));
+        }
+        let eligibility = evaluate_eligibility(
+            &game,
+            false,
+            !game.xbox_console_only,
+            false,
+            false,
+            None,
+            context,
+        );
+        items.push(StoreItem {
+            windows_supported: !game.xbox_console_only,
+            game,
+            price: None,
+            coming_soon: false,
+            linux_native: false,
+            owned_on_store: true,
+            eligibility,
+        });
     }
 }
 
@@ -403,6 +468,7 @@ pub fn refine_eligibility_with_proton(
         item.coming_soon,
         item.windows_supported,
         item.linux_native,
+        item.price.as_ref().is_some_and(|p| p.is_free),
         tier,
         &context,
     )
@@ -452,6 +518,7 @@ fn evaluate_eligibility(
     coming_soon: bool,
     windows_supported: bool,
     linux_native: bool,
+    is_free: bool,
     live_proton_tier: Option<Tier>,
     ctx: &EligibilityContext<'_>,
 ) -> PurchaseEligibility {
@@ -470,13 +537,21 @@ fn evaluate_eligibility(
     if !normalized_title.is_empty()
         && let Some(other_store) = ctx.owned_by_title.get(&normalized_title)
     {
+        let detail = if is_free {
+            format!(
+                "You already own {} on {other_store}. Also free on {store_name}.",
+                game.title
+            )
+        } else {
+            format!(
+                "You already own {} on {other_store}. Buying again on {store_name} is optional.",
+                game.title
+            )
+        };
         return PurchaseEligibility {
             verdict: EligibilityVerdict::AlreadyOwned,
             headline: format!("Owned on {other_store}"),
-            detail: format!(
-                "You already own {} on {other_store}. Buying again on {store_name} is optional.",
-                game.title
-            ),
+            detail,
             can_purchase: false,
         };
     }
@@ -1030,7 +1105,33 @@ fn search_xbox(
         catalog::encode(query)
     );
     let suggest = get_json(client, &suggest_url)?;
-    let ids = extract_xbox_suggest_ids(&suggest);
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(report) = report {
+        let lower = query.to_lowercase();
+        for game in &report.catalog {
+            if game.store == "xbox"
+                && crate::xbox_store::product_id(&game.id)
+                && game.title.to_lowercase().contains(&lower)
+            {
+                let upper = game.id.to_ascii_uppercase();
+                if seen.insert(upper.clone()) {
+                    ids.push(upper);
+                    if ids.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for id in extract_xbox_suggest_ids(&suggest) {
+        if seen.insert(id.clone()) {
+            ids.push(id);
+            if ids.len() >= PER_STORE_LIMIT {
+                break;
+            }
+        }
+    }
     if ids.is_empty() {
         return Ok(search_xbox_cached(query, report));
     }
@@ -1721,29 +1822,35 @@ mod tests {
         ctx.proton_ratings.insert(999999, Tier::Borked);
 
         let owned_elsewhere = catalog::entry("epic", "hades-epic", "Hades", vec![], "store:epic");
-        let res = evaluate_eligibility(&owned_elsewhere, false, true, false, None, &ctx);
+        let res = evaluate_eligibility(&owned_elsewhere, false, true, false, false, None, &ctx);
         assert_eq!(res.verdict, EligibilityVerdict::AlreadyOwned);
         assert!(!res.can_purchase);
         assert!(res.headline.contains("Steam"));
+        assert!(res.detail.contains("Buying again"));
+
+        let free_elsewhere = evaluate_eligibility(&owned_elsewhere, false, true, false, true, None, &ctx);
+        assert_eq!(free_elsewhere.verdict, EligibilityVerdict::AlreadyOwned);
+        assert!(free_elsewhere.detail.contains("Also free"));
+        assert!(!free_elsewhere.detail.contains("Buying again"));
 
         let mut gp = catalog::entry("xbox", "9MVXMVT8ZKWC", "Minecraft", vec![], "store:xbox");
         gp.game_pass = true;
         gp.ferestre_pc_package = true;
-        let res = evaluate_eligibility(&gp, false, true, false, None, &ctx);
+        let res = evaluate_eligibility(&gp, false, true, false, false, None, &ctx);
         assert_eq!(res.verdict, EligibilityVerdict::IncludedInGamePass);
         assert!(res.can_purchase);
 
         let mut console_only =
             catalog::entry("xbox", "9CONSOLEONLY", "Console Exclusive", vec![], "store:xbox");
         console_only.xbox_console_only = true;
-        let res = evaluate_eligibility(&console_only, false, false, false, None, &ctx);
+        let res = evaluate_eligibility(&console_only, false, false, false, false, None, &ctx);
         assert_eq!(res.verdict, EligibilityVerdict::Unavailable);
         assert!(!res.can_purchase);
 
         let mut unsupported_xbox =
             catalog::entry("xbox", "9UNSUPP00000", "UWP Game", vec![], "store:xbox");
         unsupported_xbox.ferestre_unsupported_package = true;
-        let res = evaluate_eligibility(&unsupported_xbox, false, true, false, None, &ctx);
+        let res = evaluate_eligibility(&unsupported_xbox, false, true, false, false, None, &ctx);
         assert_eq!(res.verdict, EligibilityVerdict::Incompatible);
         assert!(!res.can_purchase);
 
@@ -1755,22 +1862,22 @@ mod tests {
             last_verified: Some("2026-01-01".into()),
             summary: None,
         });
-        let res = evaluate_eligibility(&verified_xbox, false, true, false, None, &ctx);
+        let res = evaluate_eligibility(&verified_xbox, false, true, false, false, None, &ctx);
         assert_eq!(res.verdict, EligibilityVerdict::Eligible);
         assert!(res.can_purchase);
 
         let steam_gold = catalog::entry("steam", "1091500", "Cyberpunk 2077", vec![], "store:steam");
-        let res = evaluate_eligibility(&steam_gold, false, true, false, None, &ctx);
+        let res = evaluate_eligibility(&steam_gold, false, true, false, false, None, &ctx);
         assert_eq!(res.verdict, EligibilityVerdict::Eligible);
         assert!(res.headline.contains("Gold"));
 
         let steam_borked = catalog::entry("steam", "999999", "Anticheat Game", vec![], "store:steam");
-        let res = evaluate_eligibility(&steam_borked, false, true, false, None, &ctx);
+        let res = evaluate_eligibility(&steam_borked, false, true, false, false, None, &ctx);
         assert_eq!(res.verdict, EligibilityVerdict::Incompatible);
         assert!(!res.can_purchase);
 
         let win_ctx = empty_context(Os::Windows);
-        let res = evaluate_eligibility(&steam_borked, false, true, false, None, &win_ctx);
+        let res = evaluate_eligibility(&steam_borked, false, true, false, false, None, &win_ctx);
         assert_eq!(res.verdict, EligibilityVerdict::Eligible);
         assert!(res.can_purchase);
     }
@@ -1847,7 +1954,7 @@ mod tests {
             game.game_pass = gp;
             game.in_library = owned;
             StoreItem {
-                eligibility: evaluate_eligibility(&game, false, true, false, None, &ctx),
+                eligibility: evaluate_eligibility(&game, false, true, false, false, None, &ctx),
                 game,
                 price: Some(StorePrice {
                     formatted: price.into(),
@@ -1877,5 +1984,46 @@ mod tests {
         assert!(!listings[0].offers[1].owned_on_store);
         assert!(listings[0].primary.game_pass);
         assert_eq!(listings[1].offers.len(), 1);
+    }
+
+    #[test]
+    fn appends_owned_library_platforms_even_when_store_search_omits_them() {
+        let mut owned_xbox = catalog::entry("xbox", "BT5P2X999VH2", "Fortnite", vec![], "ferestre");
+        owned_xbox.in_library = true;
+        owned_xbox.game_pass = true;
+        let report: Report = serde_json::from_value(json!({
+            "host_os": "linux",
+            "games": [],
+            "libraries": [],
+            "volumes": [],
+            "warnings": [],
+            "owned_account": null,
+            "catalog": [owned_xbox],
+        }))
+        .unwrap();
+        let ctx = EligibilityContext::build(Os::Linux, Some(&report), &[], Path::new("/nonexistent"));
+        let epic_game = catalog::entry("epic_v2", "fortnite-epic", "Fortnite", vec![], "store:epic_v2");
+        let mut items = vec![StoreItem {
+            eligibility: evaluate_eligibility(&epic_game, false, true, false, true, None, &ctx),
+            game: epic_game,
+            price: Some(StorePrice {
+                formatted: "Free".into(),
+                original: None,
+                discount_percent: None,
+                is_free: true,
+            }),
+            coming_soon: false,
+            windows_supported: true,
+            linux_native: false,
+            owned_on_store: false,
+        }];
+        append_matching_owned_entries(&mut items, &report, &ctx);
+        let listings = group_store_items(items, Os::Linux);
+        assert_eq!(listings.len(), 1);
+        assert_eq!(listings[0].offers.len(), 2);
+        assert_eq!(listings[0].offers[0].game.store, "xbox");
+        assert!(listings[0].offers[0].owned_on_store);
+        assert_eq!(listings[0].offers[1].game.store, "epic_v2");
+        assert!(!listings[0].offers[1].owned_on_store);
     }
 }

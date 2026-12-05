@@ -1302,7 +1302,8 @@ impl DetailsPage {
                     .child(self.game.title.clone()),
             );
         let client = raesir_backend::catalog::client_label(&self.game.client);
-        let handoff = raesir_backend::actions::library_handoff_allowed(&self.game);
+        let handoff =
+            self.game.in_library && raesir_backend::actions::library_handoff_allowed(&self.game);
         let platform = bubble()
             .id("details-client")
             .when(handoff, |platform| {
@@ -1647,6 +1648,7 @@ impl DetailsPage {
                     let store_icon = client_icon(&offer.game.client, &offer.game.store);
                     let unavailable =
                         matches!(offer.eligibility.verdict, Incompatible | Unavailable);
+                    let is_free = offer.price.as_ref().is_some_and(|p| p.is_free);
                     let (label, label_color) = if offer.owned_on_store {
                         (format!("Owned on {store_name}"), rgb(0x9ff4bc))
                     } else if unavailable {
@@ -1654,6 +1656,8 @@ impl DetailsPage {
                             format!("{} · {store_name}", offer.eligibility.headline),
                             rgb(0xff9c9c),
                         )
+                    } else if is_free {
+                        (format!("Get on {store_name}"), rgb(0xf0f8f3))
                     } else {
                         (format!("Buy on {store_name}"), rgb(0xf0f8f3))
                     };
