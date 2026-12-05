@@ -1567,20 +1567,86 @@ impl DetailsPage {
                 detail_badges = Some(badges);
             }
         }
-        let store_offer_cards = (!self.store_offers.is_empty()).then(|| {
-            use raesir_backend::store_search::EligibilityVerdict::*;
+        meta = meta
+            .child(title)
+            .when(show_mods || show_primary || show_modded, |d| {
+                d.child(actions)
+            })
+            .when_some(action_error, |d, error| {
+                d.child(
+                    div()
+                        .text_size(rems(0.95))
+                        .text_color(rgb(0xe6c58d))
+                        .whitespace_normal()
+                        .child(error),
+                )
+            })
+            .children(detail_badges);
+        let metadata_loading = info.is_none() && self.loading;
+        if metadata_loading {
+            meta = meta.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(rems(0.65))
+                    .child(skeleton_block(10.65, 3.3).rounded_full())
+                    .child(skeleton_block(15., 3.3).rounded_full()),
+            );
+        }
+        let rating = info
+            .map(|data| data.age_rating.as_str())
+            .filter(|r| !r.is_empty());
+        let stats_block = self.stats_block(cx);
+        if metadata_loading || !facts.is_empty() || rating.is_some() || stats_block.is_some() {
+            let facts = if metadata_loading {
+                Some(
+                    facts_panel()
+                        .w(rems(15.))
+                        .children([0.95, 0.86, 0.71].map(skeleton_line)),
+                )
+            } else {
+                (!facts.is_empty())
+                    .then(|| facts_panel().children(facts.into_iter().map(paragraph)))
+            };
+            let age_only = rating.is_some() && facts.is_none() && stats_block.is_none();
+            meta = meta.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_stretch()
+                    .self_start()
+                    .w_full()
+                    .max_w_full()
+                    .gap(rems(0.9))
+                    .when(age_only, |d| d.min_h(rems(8.7)))
+                    .children(facts)
+                    .when_some(rating, |d, rating| d.child(age_badge(rating)))
+                    .children(stats_block),
+            );
+        }
+        HeaderArt {
+            poster: self.header_image(),
+            metadata: Some(meta.w_full().into_any_element()),
+            format: ArtFormat::Game,
+            // Placeholders match the loaded header height, so the cover sizes from them.
+            fixed_cover: false,
+        }
+    }
+
+    fn store_offer_cards(&self, info: Option<&Details>) -> Option<Div> {
+        use raesir_backend::store_search::EligibilityVerdict::*;
+        (!self.store_offers.is_empty()).then(|| {
             div()
                 .flex()
                 .flex_col()
                 .gap(rems(0.55))
+                .w_full()
                 .children(self.store_offers.iter().enumerate().map(|(idx, offer)| {
                     let store_name =
                         raesir_backend::store_search::store_display_name(&offer.game.store);
                     let store_icon = client_icon(&offer.game.client, &offer.game.store);
-                    let unavailable = matches!(
-                        offer.eligibility.verdict,
-                        Incompatible | Unavailable
-                    );
+                    let unavailable =
+                        matches!(offer.eligibility.verdict, Incompatible | Unavailable);
                     let (label, label_color) = if offer.owned_on_store {
                         (format!("Owned on {store_name}"), rgb(0x9ff4bc))
                     } else if unavailable {
@@ -1592,9 +1658,7 @@ impl DetailsPage {
                         (format!("Buy on {store_name}"), rgb(0xf0f8f3))
                     };
                     let buy_url = match offer.game.store_page.as_ref().map(|a| &a.target) {
-                        Some(raesir_backend::model::ActionTarget::Url { url }) => {
-                            Some(url.clone())
-                        }
+                        Some(raesir_backend::model::ActionTarget::Url { url }) => Some(url.clone()),
                         _ => (offer.game.key == self.game.key)
                             .then(|| info.and_then(|v| v.store_url.clone()))
                             .flatten(),
@@ -1618,9 +1682,9 @@ impl DetailsPage {
                         .items_center()
                         .justify_between()
                         .gap(rems(0.9))
-                        .px(rems(1.1))
-                        .py(rems(0.7))
-                        .rounded(rems(1.1))
+                        .px(rems(1.25))
+                        .py(rems(0.75))
+                        .rounded(rems(1.2))
                         .bg(rgba(0x101010b3))
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
                         .child(
@@ -1715,72 +1779,7 @@ impl DetailsPage {
                                 }),
                         )
                 }))
-        });
-        meta = meta
-            .child(title)
-            .when(show_mods || show_primary || show_modded, |d| {
-                d.child(actions)
-            })
-            .children(store_offer_cards)
-            .when_some(action_error, |d, error| {
-                d.child(
-                    div()
-                        .text_size(rems(0.95))
-                        .text_color(rgb(0xe6c58d))
-                        .whitespace_normal()
-                        .child(error),
-                )
-            })
-            .children(detail_badges);
-        let metadata_loading = info.is_none() && self.loading;
-        if metadata_loading {
-            meta = meta.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(rems(0.65))
-                    .child(skeleton_block(10.65, 3.3).rounded_full())
-                    .child(skeleton_block(15., 3.3).rounded_full()),
-            );
-        }
-        let rating = info
-            .map(|data| data.age_rating.as_str())
-            .filter(|r| !r.is_empty());
-        let stats_block = self.stats_block(cx);
-        if metadata_loading || !facts.is_empty() || rating.is_some() || stats_block.is_some() {
-            let facts = if metadata_loading {
-                Some(
-                    facts_panel()
-                        .w(rems(15.))
-                        .children([0.95, 0.86, 0.71].map(skeleton_line)),
-                )
-            } else {
-                (!facts.is_empty())
-                    .then(|| facts_panel().children(facts.into_iter().map(paragraph)))
-            };
-            let age_only = rating.is_some() && facts.is_none() && stats_block.is_none();
-            meta = meta.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_stretch()
-                    .self_start()
-                    .w_full()
-                    .max_w_full()
-                    .gap(rems(0.9))
-                    .when(age_only, |d| d.min_h(rems(8.7)))
-                    .children(facts)
-                    .when_some(rating, |d, rating| d.child(age_badge(rating)))
-                    .children(stats_block),
-            );
-        }
-        HeaderArt {
-            poster: self.header_image(),
-            metadata: Some(meta.w_full().into_any_element()),
-            format: ArtFormat::Game,
-            // Placeholders match the loaded header height, so the cover sizes from them.
-            fixed_cover: false,
-        }
+        })
     }
 }
 
@@ -1849,6 +1848,7 @@ impl Render for DetailsPage {
             body.child(self.mod_header(cx))
         } else {
             body.child(self.game_header(info.as_deref(), cx))
+                .children(self.store_offer_cards(info.as_deref()))
         };
         if let Some(error) = &self.error {
             body = body.child(
