@@ -42,7 +42,7 @@ pub const fn managed_install_supported() -> bool {
     cfg!(all(target_os = "linux", target_arch = "x86_64"))
 }
 
-fn in_flatpak() -> bool {
+pub(crate) fn in_flatpak() -> bool {
     cfg!(target_os = "linux") && Path::new("/.flatpak-info").is_file()
 }
 
@@ -52,6 +52,15 @@ fn managed_data_dir() -> Option<PathBuf> {
     }
     let home = platform::home()?;
     Some(ferestre::host_dir(&home, "XDG_DATA_HOME", ".local/share"))
+}
+
+pub(crate) fn inspector_port_file() -> Option<PathBuf> {
+    Some(
+        managed_data_dir()?
+            .join(storage::APP_ID)
+            .join("epic-v2")
+            .join("inspector.port"),
+    )
 }
 
 fn install_directories(data_dir: &Path) -> impl Iterator<Item = PathBuf> {

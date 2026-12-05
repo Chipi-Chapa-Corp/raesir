@@ -94,45 +94,21 @@ impl Launcher {
         self.steam_claim_available = self.backend.steam_claim_available();
         self.epic_v2_checkout_available = self.backend.epic_v2_checkout_available();
         for entry in &mut self.store_games {
-            if let Some(updated) = self.games.iter().find(|g| g.source.key == entry.source.key) {
-                let cover = entry.source.cover.clone();
-                let store_page = entry.source.store_page.clone();
-                entry.source = updated.source.clone();
-                if entry.source.cover.is_none() {
-                    entry.source.cover = cover;
-                }
-                if entry.source.store_page.is_none() {
-                    entry.source.store_page = store_page;
-                }
+            if let Some(updated) = crate::details::find_library_match(&self.games, &entry.source) {
+                entry.source = crate::details::merge_store_game(&entry.source, updated);
             }
         }
         for listing in self.store_listings.values_mut() {
-            if let Some(updated) = self
-                .games
-                .iter()
-                .find(|g| g.source.key == listing.primary.key)
+            if let Some(updated) =
+                crate::details::find_library_match(&self.games, &listing.primary)
             {
-                let cover = listing.primary.cover.clone();
-                let store_page = listing.primary.store_page.clone();
-                listing.primary = updated.source.clone();
-                if listing.primary.cover.is_none() {
-                    listing.primary.cover = cover;
-                }
-                if listing.primary.store_page.is_none() {
-                    listing.primary.store_page = store_page;
-                }
+                listing.primary = crate::details::merge_store_game(&listing.primary, updated);
             }
             for offer in &mut listing.offers {
-                if let Some(updated) = self.games.iter().find(|g| g.source.key == offer.game.key) {
-                    let cover = offer.game.cover.clone();
-                    let store_page = offer.game.store_page.clone();
-                    offer.game = updated.source.clone();
-                    if offer.game.cover.is_none() {
-                        offer.game.cover = cover;
-                    }
-                    if offer.game.store_page.is_none() {
-                        offer.game.store_page = store_page;
-                    }
+                if let Some(updated) =
+                    crate::details::find_library_match(&self.games, &offer.game)
+                {
+                    offer.game = crate::details::merge_store_game(&offer.game, updated);
                     offer.owned_on_store = offer.game.in_library && !offer.game.game_pass_only;
                 }
             }
@@ -140,17 +116,10 @@ impl Launcher {
         if let Some(page) = &self.details {
             let steam_claim = self.steam_claim_available;
             let epic_checkout = self.epic_v2_checkout_available;
-            let details_key = page.read(cx).game().key.clone();
-            let updated_game = self
-                .games
-                .iter()
-                .find(|g| g.source.key == details_key)
-                .map(|g| g.source.clone());
+            let games = &self.games;
             page.update(cx, |page, cx| {
                 page.sync_store_capabilities(steam_claim, epic_checkout, cx);
-                if let Some(updated) = &updated_game {
-                    page.sync_from_library(updated, cx);
-                }
+                page.sync_from_games(games, cx);
             });
         }
         self.report = Some(report);
@@ -979,17 +948,33 @@ impl Launcher {
     }
 
     fn mark_store_offer_owned(&mut self, offer_key: &str, cx: &mut Context<Self>) {
-        let updated = self
-            .games
-            .iter()
-            .find(|g| g.source.key == offer_key)
-            .map(|g| g.source.clone());
+        let matched_offer_game = self
+            .store_listings
+            .values()
+            .flat_map(|listing| listing.offers.iter())
+            .find(|offer| offer.game.key == offer_key)
+            .map(|offer| offer.game.clone())
+            .or_else(|| {
+                self.details
+                    .as_ref()
+                    .and_then(|page| page.read(cx).store_offer_game(offer_key).cloned())
+            });
+        let updated = matched_offer_game
+            .as_ref()
+            .and_then(|target| crate::details::find_library_match(&self.games, target))
+            .or_else(|| {
+                self.games
+                    .iter()
+                    .find(|g| g.source.key == offer_key)
+                    .map(|g| &g.source)
+            })
+            .cloned();
         for listing in self.store_listings.values_mut() {
             for offer in &mut listing.offers {
                 if offer.game.key == offer_key {
                     offer.owned_on_store = true;
                     if let Some(game) = &updated {
-                        offer.game = game.clone();
+                        offer.game = crate::details::merge_store_game(&offer.game, game);
                     } else {
                         offer.game.in_library = true;
                     }
@@ -1006,7 +991,7 @@ impl Launcher {
             }
             if listing.primary.key == offer_key {
                 if let Some(game) = &updated {
-                    listing.primary = game.clone();
+                    listing.primary = crate::details::merge_store_game(&listing.primary, game);
                 } else {
                     listing.primary.in_library = true;
                 }
@@ -1018,7 +1003,7 @@ impl Launcher {
                 .iter_mut()
                 .find(|g| g.source.key == offer_key)
         {
-            entry.source = game.clone();
+            entry.source = crate::details::merge_store_game(&entry.source, game);
         }
         if let Some(page) = &self.details {
             page.update(cx, |page, cx| {

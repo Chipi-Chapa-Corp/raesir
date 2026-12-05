@@ -488,6 +488,20 @@ pub fn hydrate_install_actions(report: &mut Report) {
     for game in &mut report.catalog {
         if game.store == "epic" {
             game.install = epic_installs.remove(&game.key);
+        } else if game.store == "epic_v2" {
+            if game.install.is_none()
+                && !local(&game.installations)
+                && game.in_library
+                && game.client_os.contains(&Os::host())
+                && let Some(library) = &game.library
+                && library.client == "Epic v2"
+                && matches!(library.target, ActionTarget::Command { .. })
+            {
+                game.install = Some(library.clone());
+            }
+            if !crate::actions::can_install(game) {
+                game.install = None;
+            }
         } else if game.store != "xbox" || !crate::actions::can_install(game) {
             game.install = None;
         }
@@ -536,6 +550,36 @@ mod tests {
         hydrate_install_actions(&mut report);
         assert!(report.catalog[0].install.is_none());
         assert!(report.catalog[0].uninstall.is_none());
+    }
+
+    #[test]
+    fn hydrate_install_actions_preserves_and_restores_epic_v2_installs() {
+        let mut report = crate::steam::scan_sources(
+            &[],
+            &[],
+            &[],
+            &OwnedLibrary::default(),
+            None,
+            vec![],
+            vec![],
+        );
+        let mut game = entry("epic_v2", "Samorost3", "Samorost 3", vec![], "epic_v2");
+        game.in_library = true;
+        game.client = "Epic v2".into();
+        game.client_os.push(Os::host());
+        let action = command(
+            "Epic v2",
+            "/fixture/EpicGamesLauncher.AppImage".into(),
+            vec!["com.epicgames.launcher://apps/ns%3Aitem%3ASamorost3?action=installer".into()],
+        );
+        game.library = Some(action.clone());
+        report.catalog.push(game);
+        hydrate_install_actions(&mut report);
+        assert_eq!(
+            report.catalog[0].install.as_ref().map(|a| a.client.as_str()),
+            Some("Epic v2")
+        );
+        assert!(crate::actions::can_install(&report.catalog[0]));
     }
 
     #[test]

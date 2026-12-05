@@ -207,7 +207,7 @@ pub fn can_install(game: &LibraryGame) -> bool {
                 ActionTarget::Steam { .. } => game.store == "steam",
                 ActionTarget::Command { .. } => matches!(
                     (game.store.as_str(), action.client.as_str()),
-                    ("epic", "Legendary") | ("xbox", "Ferestre")
+                    ("epic", "Legendary") | ("epic_v2", "Epic v2") | ("xbox", "Ferestre")
                 ),
                 ActionTarget::Url { .. } => false,
             })
@@ -686,6 +686,29 @@ mod tests {
             vec!["install".into(), game.id.clone()],
         ));
         assert!(can_install(&game));
+    }
+
+    #[test]
+    fn epic_v2_command_actions_are_installable_until_installed() {
+        let mut game = crate::catalog::entry("epic_v2", "BusSim21", "Bus Simulator 21", vec![], "fixture");
+        game.in_library = true;
+        game.client = "Epic v2".into();
+        game.client_os.push(Os::host());
+        game.install = Some(crate::catalog::command(
+            "Epic v2",
+            "/fixture/EpicGamesLauncher.AppImage".into(),
+            vec!["com.epicgames.launcher://apps/ns%3Aitem%3ABusSim21?action=installer".into()],
+        ));
+        assert!(can_install(&game));
+
+        game.installations.push(crate::model::Installation {
+            library: "fixture".into(),
+            path: "/tmp/bussim".into(),
+            os: Os::host(),
+            state: "installed".into(),
+            last_seen: 0,
+        });
+        assert!(!can_install(&game));
     }
 
     #[test]

@@ -24,9 +24,82 @@ mod player_stats;
 mod reviews;
 use unicode_segmentation::UnicodeSegmentation;
 
+pub(crate) fn find_library_match<'a>(
+    games: &'a [crate::Game],
+    target: &LibraryGame,
+) -> Option<&'a LibraryGame> {
+    games
+        .iter()
+        .find(|g| g.source.key == target.key)
+        .or_else(|| {
+            let group = raesir_backend::store_search::store_group_key(target);
+            games.iter().find(|g| {
+                g.source.store == target.store
+                    && raesir_backend::store_search::store_group_key(&g.source) == group
+            })
+        })
+        .map(|g| &g.source)
+}
+
+pub(crate) fn merge_store_game(current: &LibraryGame, updated: &LibraryGame) -> LibraryGame {
+    let mut next = updated.clone();
+    if next.cover.is_none() {
+        next.cover = current.cover.clone();
+    }
+    if next.store_page.is_none() {
+        next.store_page = current.store_page.clone();
+    }
+    next
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwnedOfferAction {
+    PlayButton(PlayButton),
+    Download { label: String, tip: String },
+    Play,
+    Install { tip: String },
+}
+
+fn owned_offer_action(
+    offer: &raesir_backend::store_search::StoreItem,
+    play_button: Option<PlayButton>,
+    download: Option<&raesir_backend::steam_control::Progress>,
+) -> Option<OwnedOfferAction> {
+    if !offer.owned_on_store {
+        return None;
+    }
+    if let Some(button) = play_button {
+        return Some(OwnedOfferAction::PlayButton(button));
+    }
+    if let Some(progress) = download.filter(|p| {
+        raesir_backend::actions::install_limitation(&offer.game).is_none()
+            && crate::downloads::has_primary_action(p)
+    }) {
+        return Some(OwnedOfferAction::Download {
+            label: progress.label(),
+            tip: crate::downloads::button_tip(progress),
+        });
+    }
+    if raesir_backend::catalog::local(&offer.game.installations) && offer.game.launch.is_some() {
+        return Some(OwnedOfferAction::Play);
+    }
+    if raesir_backend::actions::can_install(&offer.game) {
+        let tip = offer
+            .game
+            .install
+            .as_ref()
+            .and_then(|a| a.note.clone())
+            .unwrap_or_else(|| "Install".into());
+        return Some(OwnedOfferAction::Install { tip });
+    }
+    None
+}
+
 pub struct DetailsPage {
     game: LibraryGame,
     store_offers: Vec<raesir_backend::store_search::StoreItem>,
+    offer_downloads: HashMap<String, raesir_backend::steam_control::Progress>,
+    offer_play_buttons: HashMap<String, PlayButton>,
     pending_store_offer: Option<String>,
     steam_claim_available: bool,
     epic_v2_checkout_available: bool,
@@ -105,6 +178,8 @@ impl DetailsPage {
         Self {
             game: source,
             store_offers: Vec::new(),
+            offer_downloads: HashMap::new(),
+            offer_play_buttons: HashMap::new(),
             pending_store_offer: None,
             steam_claim_available: false,
             epic_v2_checkout_available: false,
@@ -594,6 +669,13 @@ impl Launcher {
         }
         let return_focus = self.focus.clone();
         let download_progress = self.display_progress(key);
+        let offer_downloads: HashMap<_, _> = store_offers
+            .iter()
+            .filter_map(|offer| {
+                self.display_progress(&offer.game.key)
+                    .map(|progress| (offer.game.key.clone(), progress))
+            })
+            .collect();
         let poster_source = source.clone();
         let poster_backend = backend.clone();
         let steam_claim_available = self.steam_claim_available;
@@ -611,6 +693,7 @@ impl Launcher {
                 cx,
             );
             page.store_offers = store_offers;
+            page.offer_downloads = offer_downloads;
             page.steam_claim_available = steam_claim_available;
             page.epic_v2_checkout_available = epic_v2_checkout_available;
             page.pending_store_offer = pending_store_offer;
@@ -669,6 +752,13 @@ impl DetailsPage {
         self.store_offers.iter().any(|offer| offer.game.key == key)
     }
 
+    pub(crate) fn store_offer_game(&self, key: &str) -> Option<&LibraryGame> {
+        self.store_offers
+            .iter()
+            .find(|offer| offer.game.key == key)
+            .map(|offer| &offer.game)
+    }
+
     pub(crate) fn update_compatibility(&mut self, launcher: &Launcher, cx: &mut Context<Self>) {
         let status = launcher
             .compatibility
@@ -690,8 +780,18 @@ impl DetailsPage {
 
     pub(crate) fn update_play_button(&mut self, launcher: &Launcher, cx: &mut Context<Self>) {
         let play_button = launcher.play_button(&self.game.key);
-        if self.play_button != play_button {
+        let offer_play_buttons: HashMap<_, _> = self
+            .store_offers
+            .iter()
+            .filter_map(|offer| {
+                launcher
+                    .play_button(&offer.game.key)
+                    .map(|button| (offer.game.key.clone(), button))
+            })
+            .collect();
+        if self.play_button != play_button || self.offer_play_buttons != offer_play_buttons {
             self.play_button = play_button;
+            self.offer_play_buttons = offer_play_buttons;
             cx.notify();
         }
     }
@@ -702,10 +802,28 @@ impl DetailsPage {
             .iter()
             .find(|g| g.source.key == self.game.key)
         {
-            self.game = game.source.clone();
+            self.game = merge_store_game(&self.game, &game.source);
             self.game.title.clone_from(&game.title);
         }
+        for offer in &mut self.store_offers {
+            if let Some(updated) = find_library_match(&launcher.games, &offer.game) {
+                offer.game = merge_store_game(&offer.game, updated);
+                offer.owned_on_store = offer.game.in_library && !offer.game.game_pass_only;
+            }
+        }
         self.download_progress = launcher.download_operations.get(&self.game.key).cloned();
+        self.offer_downloads = self
+            .store_offers
+            .iter()
+            .filter_map(|offer| {
+                launcher
+                    .download_operations
+                    .get(&offer.game.key)
+                    .cloned()
+                    .map(|progress| (offer.game.key.clone(), progress))
+            })
+            .collect();
+        self.update_play_button(launcher, cx);
         self.update_compatibility(launcher, cx);
         cx.notify();
     }
@@ -1717,38 +1835,20 @@ impl DetailsPage {
         }
     }
 
-    pub(crate) fn sync_from_library(
+    pub(crate) fn sync_from_games(
         &mut self,
-        updated: &LibraryGame,
+        games: &[crate::Game],
         cx: &mut Context<Self>,
     ) {
         let mut changed = false;
-        if self.game.key == updated.key {
-            let store_cover = self.game.cover.clone();
-            let store_page = self.game.store_page.clone();
-            let mut next = updated.clone();
-            if next.cover.is_none() {
-                next.cover = store_cover;
-            }
-            if next.store_page.is_none() {
-                next.store_page = store_page;
-            }
-            self.game = next;
+        if let Some(updated) = find_library_match(games, &self.game) {
+            self.game = merge_store_game(&self.game, updated);
             changed = true;
         }
         for offer in &mut self.store_offers {
-            if offer.game.key == updated.key {
-                let store_cover = offer.game.cover.clone();
-                let store_page = offer.game.store_page.clone();
-                let mut next = updated.clone();
-                if next.cover.is_none() {
-                    next.cover = store_cover;
-                }
-                if next.store_page.is_none() {
-                    next.store_page = store_page;
-                }
-                offer.owned_on_store = next.in_library && !next.game_pass_only;
-                offer.game = next;
+            if let Some(updated) = find_library_match(games, &offer.game) {
+                offer.game = merge_store_game(&offer.game, updated);
+                offer.owned_on_store = offer.game.in_library && !offer.game.game_pass_only;
                 changed = true;
             }
         }
@@ -1768,7 +1868,7 @@ impl DetailsPage {
             if offer.game.key == offer_key {
                 offer.owned_on_store = true;
                 if let Some(game) = updated_game {
-                    offer.game = game.clone();
+                    offer.game = merge_store_game(&offer.game, game);
                 } else {
                     offer.game.in_library = true;
                 }
@@ -1786,7 +1886,7 @@ impl DetailsPage {
         }
         if self.game.key == offer_key {
             if let Some(game) = updated_game {
-                self.game = game.clone();
+                self.game = merge_store_game(&self.game, game);
             } else {
                 self.game.in_library = true;
             }
@@ -1807,6 +1907,11 @@ impl DetailsPage {
                         let unavailable =
                             matches!(offer.eligibility.verdict, Incompatible | Unavailable);
                         let is_free = offer.price.as_ref().is_some_and(|p| p.is_free);
+                        let owned_action = owned_offer_action(
+                            offer,
+                            self.offer_play_buttons.get(&offer.game.key).copied(),
+                            self.offer_downloads.get(&offer.game.key),
+                        );
                         let steam_free = offer.game.store == "steam"
                             && !offer.owned_on_store
                             && !unavailable
@@ -1818,10 +1923,21 @@ impl DetailsPage {
                             && !unavailable
                             && self.epic_v2_checkout_available
                             && offer.epic_namespace.is_some();
-                        if steam_free {
+                        if let Some(action) = owned_action {
+                            match action {
+                                OwnedOfferAction::Download { label, .. } => {
+                                    5.2_f32 + label.chars().count() as f32 * 0.62
+                                }
+                                OwnedOfferAction::PlayButton(button) => {
+                                    5.2_f32 + button.label().chars().count() as f32 * 0.62
+                                }
+                                OwnedOfferAction::Install { .. } => 8.4_f32,
+                                OwnedOfferAction::Play => 7.4_f32,
+                            }
+                        } else if steam_free {
                             12.6_f32
                         } else if epic_direct {
-                            8.2_f32
+                            8.4_f32
                         } else {
                             let store_name =
                                 raesir_backend::store_search::store_display_name(&offer.game.store);
@@ -1863,6 +1979,11 @@ impl DetailsPage {
                     let is_pending =
                         self.pending_store_offer.as_deref() == Some(offer.game.key.as_str());
                     let any_pending = self.pending_store_offer.is_some();
+                    let owned_action = owned_offer_action(
+                        offer,
+                        self.offer_play_buttons.get(&offer.game.key).copied(),
+                        self.offer_downloads.get(&offer.game.key),
+                    );
                     let steam_free_appid = (offer.game.store == "steam"
                         && !offer.owned_on_store
                         && !unavailable
@@ -1876,7 +1997,9 @@ impl DetailsPage {
                         && self.epic_v2_checkout_available)
                         .then(|| offer.epic_namespace.clone())
                         .flatten();
-                    let has_direct_action = steam_free_appid.is_some() || epic_v2_ns.is_some();
+                    let has_direct_action = owned_action.is_some()
+                        || steam_free_appid.is_some()
+                        || epic_v2_ns.is_some();
                     let primary_view = !offer.owned_on_store && !unavailable && !has_direct_action;
                     let tip = format!(
                         "{}\n{}",
@@ -1974,6 +2097,74 @@ impl DetailsPage {
                                         .justify_end()
                                         .gap(rems(0.55))
                                         .when_some(action_col_width, |d, w| d.min_w(rems(w)))
+                                        .when_some(owned_action, |d, action| {
+                                            let act_owner = owner.clone();
+                                            let act_key = offer_key.clone();
+                                            let (text, tip, clickable, kind) = match action {
+                                                OwnedOfferAction::PlayButton(button) => (
+                                                    button.label().to_owned(),
+                                                    button.label().to_owned(),
+                                                    button == PlayButton::Quit,
+                                                    Some("quit"),
+                                                ),
+                                                OwnedOfferAction::Download { label, tip } => {
+                                                    (label, tip, true, None)
+                                                }
+                                                OwnedOfferAction::Play => (
+                                                    "Play".into(),
+                                                    format!("Play on {store_name}"),
+                                                    true,
+                                                    Some("launch"),
+                                                ),
+                                                OwnedOfferAction::Install { tip } => (
+                                                    "Install".into(),
+                                                    if tip == "Install" {
+                                                        format!("Install on {store_name}")
+                                                    } else {
+                                                        tip
+                                                    },
+                                                    true,
+                                                    Some("install"),
+                                                ),
+                                            };
+                                            d.child(
+                                                div()
+                                                    .id(("details-owned-action", idx))
+                                                    .px(rems(0.95))
+                                                    .py(rems(0.45))
+                                                    .rounded_full()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(rgba(0xdcece4f2))
+                                                    .text_color(rgb(0x181c1a))
+                                                    .tooltip(move |_, cx| {
+                                                        cx.new(|_| Tooltip(tip.clone())).into()
+                                                    })
+                                                    .when(clickable, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
+                                                            .on_click(move |_, _, cx| {
+                                                                act_owner
+                                                                    .update(cx, |this, cx| {
+                                                                        if let Some(kind) = kind {
+                                                                            this.action(
+                                                                                act_key.clone(),
+                                                                                kind,
+                                                                                cx,
+                                                                            );
+                                                                        } else {
+                                                                            this.primary_download_action(
+                                                                                &act_key,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                    })
+                                                                    .ok();
+                                                            })
+                                                    })
+                                                    .when(!clickable, |d| d.opacity(0.65))
+                                                    .child(text),
+                                            )
+                                        })
                                         .when_some(steam_free_appid, |d, appid| {
                                             let add_owner = owner.clone();
                                             let add_key = offer_key.clone();
@@ -2424,5 +2615,77 @@ impl Render for DetailsPage {
                     )
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{OwnedOfferAction, PlayButton, owned_offer_action};
+    use raesir_backend::{
+        catalog,
+        model::{LibraryGame, Os},
+        store_search::{EligibilityVerdict, PurchaseEligibility, StoreItem},
+    };
+
+    fn offer(game: LibraryGame, owned_on_store: bool) -> StoreItem {
+        StoreItem {
+            game,
+            price: None,
+            coming_soon: false,
+            windows_supported: true,
+            linux_native: false,
+            owned_on_store,
+            eligibility: PurchaseEligibility {
+                verdict: EligibilityVerdict::AlreadyOwned,
+                headline: "Owned".into(),
+                detail: String::new(),
+                can_purchase: false,
+            },
+            epic_namespace: None,
+        }
+    }
+
+    #[test]
+    fn owned_offer_exposes_install_or_play_for_epic_v2() {
+        let mut game = catalog::entry("epic_v2", "Samorost3", "Samorost 3", vec![], "epic_v2");
+        game.in_library = true;
+        game.client = "Epic v2".into();
+        game.client_os.push(Os::host());
+        game.install = Some(catalog::command(
+            "Epic v2",
+            "/fixture/EpicGamesLauncher.AppImage".into(),
+            vec!["com.epicgames.launcher://apps/ns%3Aitem%3ASamorost3?action=installer".into()],
+        ));
+        assert_eq!(
+            owned_offer_action(&offer(game.clone(), false), None, None),
+            None
+        );
+        assert_eq!(
+            owned_offer_action(&offer(game.clone(), true), None, None),
+            Some(OwnedOfferAction::Install {
+                tip: "Install".into()
+            })
+        );
+
+        game.installations.push(raesir_backend::model::Installation {
+            library: "epic_v2".into(),
+            path: "/tmp/samorost3".into(),
+            os: Os::host(),
+            state: "installed".into(),
+            last_seen: 0,
+        });
+        game.launch = Some(catalog::command(
+            "Epic v2",
+            "/fixture/EpicGamesLauncher.AppImage".into(),
+            vec!["com.epicgames.launcher://apps/ns%3Aitem%3ASamorost3?action=launch".into()],
+        ));
+        assert_eq!(
+            owned_offer_action(&offer(game.clone(), true), None, None),
+            Some(OwnedOfferAction::Play)
+        );
+        assert_eq!(
+            owned_offer_action(&offer(game, true), Some(PlayButton::Quit), None),
+            Some(OwnedOfferAction::PlayButton(PlayButton::Quit))
+        );
     }
 }

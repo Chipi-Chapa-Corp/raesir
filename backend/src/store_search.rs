@@ -371,7 +371,7 @@ fn append_matching_owned_entries(
     }
 }
 
-fn store_group_key(game: &LibraryGame) -> String {
+pub fn store_group_key(game: &LibraryGame) -> String {
     let mut key = catalog::title_key(&game.title);
     for suffix in ["standardedition", "forwindows", "windowsedition", "pcedition"] {
         if let Some(stripped) = key.strip_suffix(suffix)

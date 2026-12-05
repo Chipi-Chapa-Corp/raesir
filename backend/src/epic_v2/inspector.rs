@@ -1,8 +1,10 @@
 use crate::epic_v2::{self, LauncherInstall};
 use serde_json::{Value, json};
 use std::{
+    fs,
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
+    process::Command,
     sync::Mutex,
     thread,
     time::{Duration, Instant},
@@ -14,6 +16,141 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(6);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 
 static INSPECTOR_PORT: Mutex<Option<u16>> = Mutex::new(None);
+
+#[derive(Debug, PartialEq, Eq)]
+enum RunningLauncher {
+    NotRunning,
+    WithInspector(u16),
+    WithoutInspector,
+}
+
+fn parse_inspector_port(value: &str) -> Option<u16> {
+    let trimmed = value.trim();
+    if let Ok(port) = trimmed.parse::<u16>()
+        && port > 0
+    {
+        return Some(port);
+    }
+    let (_, port_str) = trimmed.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    (port > 0).then_some(port)
+}
+
+fn parse_inspector_port_from_environ(environ: &[u8]) -> Option<u16> {
+    environ
+        .split(|&b| b == 0)
+        .filter_map(|entry| std::str::from_utf8(entry).ok())
+        .find_map(|entry| entry.strip_prefix("WEBKIT_INSPECTOR_HTTP_SERVER="))
+        .and_then(parse_inspector_port)
+}
+
+fn read_port_file(path: &Path) -> Option<u16> {
+    let text = fs::read_to_string(path).ok()?;
+    parse_inspector_port(&text)
+}
+
+fn write_port_file(path: &Path, port: u16) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(path, port.to_string());
+}
+
+fn load_saved_port() -> Option<u16> {
+    read_port_file(&epic_v2::inspector_port_file()?)
+}
+
+fn save_port(port: u16) {
+    *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+    if let Some(path) = epic_v2::inspector_port_file() {
+        write_port_file(&path, port);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn scan_proc_for_launcher() -> RunningLauncher {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return RunningLauncher::NotRunning;
+    };
+    let mut found_without_port = false;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str() else {
+            continue;
+        };
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let dir = entry.path();
+        let Ok(comm) = fs::read_to_string(dir.join("comm")) else {
+            continue;
+        };
+        if !comm.trim().starts_with("EpicGamesLaunch") {
+            continue;
+        }
+        if let Ok(environ) = fs::read(dir.join("environ"))
+            && let Some(port) = parse_inspector_port_from_environ(&environ)
+        {
+            return RunningLauncher::WithInspector(port);
+        }
+        found_without_port = true;
+    }
+    if found_without_port {
+        RunningLauncher::WithoutInspector
+    } else {
+        RunningLauncher::NotRunning
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn discover_running_launcher() -> RunningLauncher {
+    if epic_v2::in_flatpak() {
+        let script = r#"
+found=0
+for d in /proc/[0-9]*; do
+    [ -r "$d/comm" ] || continue
+    case "$(cat "$d/comm" 2>/dev/null)" in
+        EpicGamesLaunch*)
+            found=1
+            if [ -r "$d/environ" ]; then
+                val=$(tr '\0' '\n' < "$d/environ" 2>/dev/null | sed -n 's/^WEBKIT_INSPECTOR_HTTP_SERVER=//p' | head -n1)
+                if [ -n "$val" ]; then
+                    printf 'port:%s\n' "$val"
+                    exit 0
+                fi
+            fi
+            ;;
+    esac
+done
+if [ "$found" -eq 1 ]; then
+    printf 'running\n'
+fi
+"#;
+        let Ok(output) = Command::new("/app/bin/host-command")
+            .args(["sh", "-c", script])
+            .output()
+        else {
+            return RunningLauncher::NotRunning;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.trim();
+        if let Some(rest) = line.strip_prefix("port:")
+            && let Some(port) = parse_inspector_port(rest)
+        {
+            return RunningLauncher::WithInspector(port);
+        }
+        if line == "running" {
+            return RunningLauncher::WithoutInspector;
+        }
+        return RunningLauncher::NotRunning;
+    }
+    scan_proc_for_launcher()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn discover_running_launcher() -> RunningLauncher {
+    RunningLauncher::NotRunning
+}
 
 fn reserve_port() -> Result<u16, String> {
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -230,11 +367,42 @@ impl Session {
 }
 
 pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, String> {
-    if let Some(port) = *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner())
+    let mem_port = *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(port) = mem_port
         && let Ok(mut session) = Session::connect(port)
     {
         session.hide_window();
         return Ok(session);
+    }
+
+    if let Some(port) = load_saved_port()
+        && Some(port) != mem_port
+        && let Ok(mut session) = Session::connect(port)
+    {
+        *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+        session.hide_window();
+        return Ok(session);
+    }
+
+    match discover_running_launcher() {
+        RunningLauncher::WithInspector(port) => {
+            if let Ok(mut session) = Session::connect(port) {
+                save_port(port);
+                session.hide_window();
+                return Ok(session);
+            }
+            return Err(
+                "Epic Games Launcher v2 is already running and its background inspector did not respond. Close it and retry."
+                    .into(),
+            );
+        }
+        RunningLauncher::WithoutInspector => {
+            return Err(
+                "Epic Games Launcher v2 is already running without Raesir background control. Close it and retry."
+                    .into(),
+            );
+        }
+        RunningLauncher::NotRunning => {}
     }
 
     let launcher = epic_v2::discover_launcher(custom_path).ok_or(
@@ -244,6 +412,7 @@ pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, Stri
         return Err("Epic Games Launcher v2 is already running without Raesir background control. Close it and retry.".into());
     }
     let port = reserve_port()?;
+    save_port(port);
     spawn_hidden(&launcher, port)?;
 
     let deadline = Instant::now() + STARTUP_TIMEOUT;
@@ -257,7 +426,7 @@ pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, Stri
         thread::sleep(Duration::from_millis(120));
     }
     let mut session = session.ok_or("Epic Games Launcher v2 did not become ready in time")?;
-    *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
+    save_port(port);
 
     // Wait until Tauri internals are mounted and main-window:ready settles,
     // keeping the window hidden so the full launcher UI never flashes.
@@ -365,7 +534,13 @@ pub fn browser_sign_in(custom_path: Option<&Path>) -> Result<bool, String> {
 }
 
 pub fn sign_out() -> bool {
-    let Some(port) = *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) else {
+    let port = (*INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()))
+        .or_else(load_saved_port)
+        .or_else(|| match discover_running_launcher() {
+            RunningLauncher::WithInspector(port) => Some(port),
+            _ => None,
+        });
+    let Some(port) = port else {
         return false;
     };
     let Ok(mut session) = Session::connect(port) else {
@@ -586,6 +761,12 @@ fn build_checkout_prepare_script() -> String {
                         revealOnLoad: false
                     });
                 } catch (_) {}
+                try {
+                    await internals.invoke('store_set_bounds', {
+                        bounds: { x: 0, y: 0, width: 540, height: 740 }
+                    });
+                } catch (_) {}
+                await hide();
                 window.__raesirCheckoutPrep = 'ready';
             } catch (e) {
                 const msg = typeof e === 'string' ? e : (e && e.message ? e.message : JSON.stringify(e));
@@ -670,5 +851,26 @@ mod tests {
         assert!(invoke.contains("bridge_request_purchase"));
         assert!(invoke.contains(r#"offerNamespace: "fn""#));
         assert!(invoke.contains(r#"offerId: "09176f4ff7564bbbb499bbe20bd6348f""#));
+    }
+
+    #[test]
+    fn parses_and_persists_inspector_port() {
+        assert_eq!(parse_inspector_port("32931\n"), Some(32931));
+        assert_eq!(parse_inspector_port("127.0.0.1:32931"), Some(32931));
+        assert_eq!(parse_inspector_port("0"), None);
+        assert_eq!(parse_inspector_port("invalid"), None);
+        assert_eq!(
+            parse_inspector_port_from_environ(
+                b"HOME=/tmp\0WEBKIT_INSPECTOR_HTTP_SERVER=127.0.0.1:41234\0DISPLAY=:0\0"
+            ),
+            Some(41234)
+        );
+        assert_eq!(parse_inspector_port_from_environ(b"HOME=/tmp\0"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("epic-v2/inspector.port");
+        assert_eq!(read_port_file(&file), None);
+        write_port_file(&file, 32931);
+        assert_eq!(read_port_file(&file), Some(32931));
     }
 }
