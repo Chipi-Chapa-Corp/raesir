@@ -450,55 +450,115 @@ fn parse_xbox_reviews(value: &Value, out: &mut Details) {
         .collect();
 }
 
-fn epic_product(client: &Client, game: &LibraryGame) -> Result<(Value, String, String), String> {
+enum EpicProduct {
+    Cms {
+        data: Value,
+        namespace: String,
+        url: String,
+    },
+    Offer {
+        offer: Value,
+        namespace: String,
+        url: String,
+    },
+}
+
+fn epic_search_offer(client: &Client, game: &LibraryGame) -> Result<Value, String> {
+    let query = format!(
+        "query {{ Catalog {{ searchStore(keywords:{},country:\"US\",locale:\"en-US\",count:20) {{ elements {{ title id namespace productSlug urlSlug description effectiveDate seller {{ name }} developerDisplayName publisherDisplayName keyImages {{ type url }} catalogNs {{ mappings {{ pageSlug pageType }} }} }} }} }} }}",
+        json!(game.title)
+    );
+    let value = post_json(
+        client,
+        "https://store.epicgames.com/graphql",
+        json!({"query":query}),
+    )?;
+    array(&value["data"]["Catalog"]["searchStore"], "elements")
+        .iter()
+        .find(|v| text(v, "id") == game.id || same_title(&text(v, "title"), &game.title))
+        .cloned()
+        .ok_or("This Epic edition could not be matched to a public product page".into())
+}
+
+fn epic_slug_from_offer(offer: &Value) -> String {
+    let raw = array(&offer["catalogNs"], "mappings")
+        .iter()
+        .find(|v| text(v, "pageType") == "productHome")
+        .map(|v| text(v, "pageSlug"))
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = text(offer, "productSlug");
+            (!s.is_empty()).then_some(s)
+        })
+        .unwrap_or_else(|| text(offer, "urlSlug"));
+    raw.trim_end_matches("/home").to_owned()
+}
+
+fn epic_product(client: &Client, game: &LibraryGame) -> Result<EpicProduct, String> {
     let page = store_url(game)
         .and_then(|u| u.split("/p/").nth(1))
-        .map(|s| s.split('?').next().unwrap_or(s).to_owned());
+        .map(|s| {
+            s.split('?')
+                .next()
+                .unwrap_or(s)
+                .trim_end_matches("/home")
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty());
+    let mut cached_offer: Option<Value> = None;
     let mut namespace = String::new();
     let slug = if let Some(page) = page {
         page
     } else {
-        let query = format!(
-            "query {{ Catalog {{ searchStore(keywords:{},country:\"US\",locale:\"en-US\",count:20) {{ elements {{ title id namespace productSlug catalogNs {{ mappings {{ pageSlug pageType }} }} }} }} }} }}",
-            json!(game.title)
-        );
-        let value = post_json(
-            client,
-            "https://store.epicgames.com/graphql",
-            json!({"query":query}),
-        )?;
-        let offer = array(&value["data"]["Catalog"]["searchStore"], "elements")
-            .iter()
-            .find(|v| text(v, "id") == game.id || same_title(&text(v, "title"), &game.title))
-            .ok_or("This Epic edition could not be matched to a public product page")?;
-        namespace = text(offer, "namespace");
-        array(&offer["catalogNs"], "mappings")
-            .iter()
-            .find(|v| text(v, "pageType") == "productHome")
-            .map(|v| text(v, "pageSlug"))
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| text(offer, "productSlug"))
+        let offer = epic_search_offer(client, game)?;
+        namespace = text(&offer, "namespace");
+        let slug = epic_slug_from_offer(&offer);
+        cached_offer = Some(offer);
+        slug
     };
-    if slug.is_empty() {
-        return Err("Epic product page ID is missing".into());
+    if !slug.is_empty()
+        && let Ok(value) = get_json(
+            client,
+            &format!(
+                "https://store-content.ak.epicgames.com/api/en-US/content/products/{}",
+                crate::catalog::encode(&slug)
+            ),
+        )
+        && let Some(data) = array(&value, "pages")
+            .iter()
+            .find(|p| text(p, "type") == "productHome")
+            .map(|p| &p["data"])
+    {
+        return Ok(EpicProduct::Cms {
+            data: data.clone(),
+            namespace,
+            url: format!("https://store.epicgames.com/p/{slug}"),
+        });
     }
-    let value = get_json(
-        client,
-        &format!(
-            "https://store-content.ak.epicgames.com/api/en-US/content/products/{}",
-            crate::catalog::encode(&slug)
-        ),
-    )?;
-    let data = array(&value, "pages")
-        .iter()
-        .find(|p| text(p, "type") == "productHome")
-        .map(|p| &p["data"])
-        .ok_or("Epic returned no product information")?;
-    Ok((
-        data.clone(),
+    let offer = match cached_offer {
+        Some(offer) => offer,
+        None => epic_search_offer(client, game)?,
+    };
+    if namespace.is_empty() {
+        namespace = text(&offer, "namespace");
+    }
+    let final_slug = if slug.is_empty() {
+        epic_slug_from_offer(&offer)
+    } else {
+        slug
+    };
+    let url = if !final_slug.is_empty() {
+        format!("https://store.epicgames.com/p/{final_slug}")
+    } else {
+        store_url(game)
+            .unwrap_or("https://store.epicgames.com/")
+            .to_owned()
+    };
+    Ok(EpicProduct::Offer {
+        offer,
         namespace,
-        format!("https://store.epicgames.com/p/{slug}"),
-    ))
+        url,
+    })
 }
 
 fn epic_portrait(data: &Value) -> Option<String> {
@@ -506,52 +566,87 @@ fn epic_portrait(data: &Value) -> Option<String> {
     safe_url(&url).then_some(url)
 }
 
+fn epic_offer_portrait(offer: &Value) -> Option<String> {
+    let images = array(offer, "keyImages");
+    ["OfferImageTall", "DieselStoreFrontTall", "Thumbnail", "OfferImageWide"]
+        .into_iter()
+        .find_map(|kind| {
+            images.iter().find_map(|img| {
+                let url = text(img, "url");
+                (text(img, "type") == kind && safe_url(&url)).then_some(url)
+            })
+        })
+}
+
 pub(crate) fn epic_cover(client: &Client, game: &LibraryGame) -> Result<String, String> {
-    let (data, _, _) = epic_product(client, game)?;
-    epic_portrait(&data).ok_or("Epic returned no portrait artwork".into())
+    match epic_product(client, game)? {
+        EpicProduct::Cms { data, .. } => {
+            epic_portrait(&data).ok_or("Epic returned no portrait artwork".into())
+        }
+        EpicProduct::Offer { offer, .. } => {
+            epic_offer_portrait(&offer).ok_or("Epic returned no portrait artwork".into())
+        }
+    }
 }
 
 pub(super) fn epic(client: &Client, game: &LibraryGame, out: &mut Details) -> Result<(), String> {
-    let (data, namespace, url) = epic_product(client, game)?;
-    out.store_url = Some(url);
-    let data = &data;
-    parse_epic(data, out);
-    for item in array(&data["carousel"], "items").iter().take(8) {
-        let video = &item["video"];
-        if let Ok(recipes) = serde_json::from_str::<Value>(&text(video, "recipes")) {
-            let recipes = array(&recipes, "en-US");
-            let recipe = recipes
-                .iter()
-                .find(|r| text(r, "recipe") == "video-hls")
-                .or_else(|| recipes.first());
-            if let Some(recipe) = recipe {
-                let id = text(recipe, "mediaRefId");
-                let query = format!(
-                    "query {{ Media {{ getMediaRef(mediaRefId:{}) {{ outputs {{ url }} }} }} }}",
-                    json!(id)
-                );
-                if let Ok(value) = post_json(
-                    client,
-                    "https://store.epicgames.com/graphql",
-                    json!({"query":query}),
-                ) && let Some(url) = array(&value["data"]["Media"]["getMediaRef"], "outputs")
-                    .iter()
-                    .map(|v| text(v, "url"))
-                    .find(|s| safe_url(s))
-                {
-                    out.media.insert(
-                        0,
-                        Media {
-                            url,
-                            preview: text(&item["image"], "src"),
-                            title: text(video, "title"),
-                            video: true,
-                        },
-                    );
+    let namespace = match epic_product(client, game)? {
+        EpicProduct::Cms {
+            data,
+            namespace,
+            url,
+        } => {
+            out.store_url = Some(url);
+            parse_epic(&data, out);
+            for item in array(&data["carousel"], "items").iter().take(8) {
+                let video = &item["video"];
+                if let Ok(recipes) = serde_json::from_str::<Value>(&text(video, "recipes")) {
+                    let recipes = array(&recipes, "en-US");
+                    let recipe = recipes
+                        .iter()
+                        .find(|r| text(r, "recipe") == "video-hls")
+                        .or_else(|| recipes.first());
+                    if let Some(recipe) = recipe {
+                        let id = text(recipe, "mediaRefId");
+                        let query = format!(
+                            "query {{ Media {{ getMediaRef(mediaRefId:{}) {{ outputs {{ url }} }} }} }}",
+                            json!(id)
+                        );
+                        if let Ok(value) = post_json(
+                            client,
+                            "https://store.epicgames.com/graphql",
+                            json!({"query":query}),
+                        ) && let Some(url) =
+                            array(&value["data"]["Media"]["getMediaRef"], "outputs")
+                                .iter()
+                                .map(|v| text(v, "url"))
+                                .find(|s| safe_url(s))
+                        {
+                            out.media.insert(
+                                0,
+                                Media {
+                                    url,
+                                    preview: text(&item["image"], "src"),
+                                    title: text(video, "title"),
+                                    video: true,
+                                },
+                            );
+                        }
+                    }
                 }
             }
+            namespace
         }
-    }
+        EpicProduct::Offer {
+            offer,
+            namespace,
+            url,
+        } => {
+            out.store_url = Some(url);
+            parse_epic_offer(&offer, out);
+            namespace
+        }
+    };
     if !namespace.is_empty() {
         let query = format!(
             "query {{ RatingsPolls {{ getProductResult(sandboxId:{},locale:\"en-US\") {{ averageRating }} }} }}",
@@ -569,6 +664,51 @@ pub(super) fn epic(client: &Client, game: &LibraryGame, out: &mut Details) -> Re
     }
     out.sources.push("Epic Games Store".into());
     Ok(())
+}
+
+fn parse_epic_offer(offer: &Value, out: &mut Details) {
+    let description = text(offer, "description");
+    if !description.is_empty() {
+        out.set_description(description);
+    }
+    let seller = text(&offer["seller"], "name");
+    let developer = text(offer, "developerDisplayName");
+    let publisher = text(offer, "publisherDisplayName");
+    if !developer.is_empty() {
+        out.developers = vec![developer];
+    } else if !seller.is_empty() {
+        out.developers = vec![seller.clone()];
+    }
+    if !publisher.is_empty() {
+        out.publishers = vec![publisher];
+    } else if !seller.is_empty() {
+        out.publishers = vec![seller];
+    }
+    let released = text(offer, "effectiveDate");
+    if !released.is_empty() {
+        out.released = released;
+    }
+    for img in array(offer, "keyImages") {
+        let kind = text(img, "type");
+        if matches!(
+            kind.as_str(),
+            "OfferImageWide"
+                | "DieselStoreFrontWide"
+                | "featuredMedia"
+                | "DieselGameBox"
+                | "Thumbnail"
+        ) {
+            let url = text(img, "url");
+            if safe_url(&url) && !out.media.iter().any(|m| m.url == url) {
+                out.media.push(Media {
+                    preview: url.clone(),
+                    url,
+                    title: "Screenshot".into(),
+                    video: false,
+                });
+            }
+        }
+    }
 }
 fn parse_epic(data: &Value, out: &mut Details) {
     let about = &data["about"];
@@ -1075,5 +1215,28 @@ mod tests {
         assert_eq!(out.review_source, "Microsoft Store customers");
         assert_eq!(out.reviews[0].platform, "Console");
         assert_eq!(out.reviews[0].recommended(), Some(true));
+    }
+
+    #[test]
+    fn epic_offer_fallback_populates_details_when_cms_returns_404() {
+        let mut out = Details::default();
+        parse_epic_offer(
+            &json!({
+                "description": "Companion assistant for matches.",
+                "seller": {"name": "Example Studio"},
+                "effectiveDate": "2025-11-10T00:00:00.000Z",
+                "keyImages": [
+                    {"type": "OfferImageTall", "url": "https://cdn.example/tall.jpg"},
+                    {"type": "OfferImageWide", "url": "https://cdn.example/wide.jpg"}
+                ]
+            }),
+            &mut out,
+        );
+        assert_eq!(out.description, "Companion assistant for matches.");
+        assert_eq!(out.developers, vec!["Example Studio"]);
+        assert_eq!(out.publishers, vec!["Example Studio"]);
+        assert_eq!(out.released, "2025-11-10T00:00:00.000Z");
+        assert_eq!(out.media.len(), 1);
+        assert_eq!(out.media[0].url, "https://cdn.example/wide.jpg");
     }
 }

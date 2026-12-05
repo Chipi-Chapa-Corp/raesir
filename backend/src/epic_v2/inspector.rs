@@ -553,6 +553,19 @@ pub fn sign_out() -> bool {
     true
 }
 
+fn close_stale_checkout_overlay(port: u16) {
+    let Some(path) = find_websocket_path_for(port, "launcher.store.epicgames.com") else {
+        return;
+    };
+    let Ok(mut checkout_session) = Session::connect_path(port, &path) else {
+        return;
+    };
+    let _ = checkout_session.eval_string(
+        "(() => { try { window.ue?.purchaseflow?.requestclose?.('UserCanceled'); } catch (_) {} return 'ok'; })()",
+    );
+    thread::sleep(Duration::from_millis(250));
+}
+
 pub fn checkout_offer(
     custom_path: Option<&Path>,
     namespace: &str,
@@ -571,6 +584,7 @@ pub fn checkout_offer(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .ok_or("Epic Games Launcher v2 inspector port is unavailable")?;
+    close_stale_checkout_overlay(port);
 
     main_session.eval_string(&build_checkout_prepare_script())?;
     let prep_deadline = Instant::now() + Duration::from_secs(12);
@@ -637,6 +651,14 @@ pub fn checkout_offer(
     let deadline = Instant::now() + Duration::from_secs(600);
     let outcome = loop {
         if Instant::now() >= deadline {
+            close_stale_checkout_overlay(port);
+            break Ok(false);
+        }
+        if main_session
+            .eval_string("window.__raesirCheckoutClosed ? 'closed' : 'open'")
+            .is_ok_and(|s| s == "closed")
+        {
+            close_stale_checkout_overlay(port);
             break Ok(false);
         }
         let state = match store_session.eval_string("window.__raesirCheckoutState || 'pending'") {
@@ -680,9 +702,38 @@ fn build_checkout_prepare_script() -> String {
             try { window.__raesirCheckoutCleanup(); } catch (_) {}
         }
         window.__raesirCheckoutPrep = 'pending';
+        window.__raesirCheckoutClosed = false;
         const internals = window.__TAURI_INTERNALS__;
         const hide = async () => {
             try { await internals.invoke('plugin:window|hide', { label: 'main' }); } catch (_) {}
+        };
+        const pushFullHole = async () => {
+            const cw = Math.max(1, Math.round(window.innerWidth || 540));
+            const ch = Math.max(1, Math.round(window.innerHeight || 740));
+            try {
+                await internals.invoke('set_layout', {
+                    contentHole: { x: 0, y: 0, width: cw, height: ch },
+                    socialHole: null,
+                    interactive: [],
+                    devicePixelRatio: window.devicePixelRatio || 1,
+                    cssViewportWidth: cw,
+                    cssViewportHeight: ch
+                });
+            } catch (_) {}
+        };
+        const clearHole = async () => {
+            const cw = Math.max(1, Math.round(window.innerWidth || 540));
+            const ch = Math.max(1, Math.round(window.innerHeight || 740));
+            try {
+                await internals.invoke('set_layout', {
+                    contentHole: null,
+                    socialHole: null,
+                    interactive: [],
+                    devicePixelRatio: window.devicePixelRatio || 1,
+                    cssViewportWidth: cw,
+                    cssViewportHeight: ch
+                });
+            } catch (_) {}
         };
         const sizeCompact = async () => {
             const w = 540, h = 740;
@@ -695,14 +746,35 @@ fn build_checkout_prepare_script() -> String {
         };
         let unlistenId = null;
         let overlayVisible = false;
-        const keepHidden = setInterval(() => {
-            if (!overlayVisible) hide();
-        }, 120);
+        let shownAt = 0;
+        const onResize = () => {
+            if (overlayVisible) pushFullHole();
+        };
+        window.addEventListener('resize', onResize);
+        const tick = setInterval(() => {
+            if (!overlayVisible) {
+                hide();
+                return;
+            }
+            pushFullHole();
+            if (shownAt > 0 && Date.now() - shownAt > 1500) {
+                internals.invoke('plugin:window|is_visible', { label: 'main' })
+                    .then((vis) => {
+                        if (vis === false && overlayVisible) {
+                            window.__raesirCheckoutClosed = true;
+                        }
+                    })
+                    .catch(() => {});
+            }
+        }, 180);
         const prevVisibility = document.documentElement.style.visibility;
         const prevBg = document.documentElement.style.background;
         window.__raesirCheckoutCleanup = () => {
             overlayVisible = false;
-            clearInterval(keepHidden);
+            shownAt = 0;
+            clearInterval(tick);
+            window.removeEventListener('resize', onResize);
+            clearHole();
             hide();
             if (unlistenId !== null) {
                 const id = unlistenId;
@@ -739,12 +811,17 @@ fn build_checkout_prepare_script() -> String {
                     const visible = ev && (ev.payload === true || (ev.payload && ev.payload.visible === true));
                     overlayVisible = Boolean(visible);
                     if (overlayVisible) {
-                        sizeCompact().then(() => {
+                        sizeCompact().then(async () => {
                             if (!overlayVisible) return;
-                            internals.invoke('plugin:window|show', { label: 'main' }).catch(() => {});
-                            internals.invoke('plugin:window|set_focus', { label: 'main' }).catch(() => {});
+                            await pushFullHole();
+                            try { await internals.invoke('plugin:window|show', { label: 'main' }); } catch (_) {}
+                            try { await internals.invoke('plugin:window|set_focus', { label: 'main' }); } catch (_) {}
+                            await pushFullHole();
+                            shownAt = Date.now();
                         });
                     } else {
+                        shownAt = 0;
+                        clearHole();
                         hide();
                     }
                 });
@@ -845,6 +922,9 @@ mod tests {
         let prep = build_checkout_prepare_script();
         assert!(prep.contains("checkout-overlay-visibility-event"));
         assert!(prep.contains("store_create_webview"));
+        assert!(prep.contains("set_layout"));
+        assert!(prep.contains("contentHole"));
+        assert!(prep.contains("plugin:window|is_visible"));
         let ns = serde_json::to_string("fn").unwrap();
         let id = serde_json::to_string("09176f4ff7564bbbb499bbe20bd6348f").unwrap();
         let invoke = build_checkout_invoke_script(&ns, &id);
