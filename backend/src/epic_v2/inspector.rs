@@ -331,6 +331,20 @@ pub fn browser_sign_in(custom_path: Option<&Path>) -> Result<bool, String> {
     Ok(false)
 }
 
+pub fn sign_out() -> bool {
+    let Some(port) = *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) else {
+        return false;
+    };
+    let Ok(mut session) = Session::connect(port) else {
+        return false;
+    };
+    let _ = session.eval_string(
+        "(() => { try { window.__TAURI_INTERNALS__.invoke('auth_sign_out'); } catch (_) {} return 'ok'; })()",
+    );
+    thread::sleep(Duration::from_millis(250));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

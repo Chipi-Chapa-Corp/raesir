@@ -426,7 +426,7 @@ impl Header {
             [
                 ("all", "All games"),
                 ("wallet", "Purchased"),
-                ("game-pass", "Game Pass"),
+                ("app-grid", "Store"),
             ]
             .into_iter()
             .enumerate()
@@ -637,7 +637,11 @@ impl Render for Header {
                         "search-games",
                         &self.search,
                         SearchSize::for_width(layout.search_width),
-                        "Search games",
+                        if self.state.access == 2 {
+                            "Search stores"
+                        } else {
+                            "Search games"
+                        },
                         window,
                         cx,
                     ))

@@ -142,6 +142,53 @@ pub fn sign_in() -> Result<bool, String> {
     Ok(true)
 }
 
+pub fn sign_out() -> Result<bool, String> {
+    check_setup_enabled()?;
+    let home = platform::home().ok_or("Could not find Xbox account storage")?;
+    let config = config_dir(&home);
+    let state = state_dir(&home);
+    let selected = roles(&config)?;
+    if let Ok(client) = xodus_client() {
+        let mut command = host_command(&client);
+        if let Some(roles) = &selected {
+            command.args(["--profile", &roles.store]);
+        }
+        command.arg("logout");
+        let _ = wait_for_command(command, Duration::from_secs(10));
+    }
+    clear_local_session(&state, &config, selected.as_ref())?;
+    Ok(true)
+}
+
+fn clear_local_session(state: &Path, config: &Path, selected: Option<&Roles>) -> Result<(), String> {
+    let cache = cache_path(state, selected);
+    if cache.is_file() {
+        std::fs::remove_file(&cache).map_err(|error| {
+            format!(
+                "Could not remove cached Xbox library at {} ({error})",
+                cache.display()
+            )
+        })?;
+    }
+    let default_cache = cache_path(state, None);
+    if default_cache != cache && default_cache.is_file() {
+        let _ = std::fs::remove_file(&default_cache);
+    }
+    let roles_file = roles_path(config);
+    if roles_file.is_file() {
+        std::fs::remove_file(&roles_file).map_err(|error| {
+            format!(
+                "Could not clear Xbox account selection at {} ({error})",
+                roles_file.display()
+            )
+        })?;
+    }
+    *SIGNED_OUT_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+    Ok(())
+}
+
 fn sign_in_reply(mut command: Command, timeout: Duration) -> Result<Option<Value>, String> {
     let could_not_start = "Could not open Xbox sign-in.";
     let invalid_reply = "Xbox sign-in returned an unexpected response.";
@@ -598,5 +645,27 @@ mod tests {
             Some("/org/freedesktop/secrets/collection/login")
         );
         assert!(keyring_collection("(objectpath '/org/freedesktop/new',)").is_none());
+    }
+
+    #[test]
+    fn clear_local_session_removes_roles_and_library_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let config = dir.path().join("config");
+        let id = "a".repeat(32);
+        let selected = Roles {
+            store: id.clone(),
+            player: id,
+            generation: 1,
+        };
+        let cache = cache_path(&state, Some(&selected));
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, r#"{"count":0,"items":[]}"#).unwrap();
+        storage::write_json(&roles_path(&config), &selected).unwrap();
+
+        clear_local_session(&state, &config, Some(&selected)).unwrap();
+
+        assert!(!cache.exists());
+        assert!(!roles_path(&config).exists());
     }
 }

@@ -5,6 +5,8 @@ Additional filter icons:
   placeholder, respectively. See `adwaita/COPYING` for license and attribution.
 - `adwaita/document-open-symbolic.svg` comes from the GNOME Adwaita Icon Theme
   and opens the local installation folder. See `adwaita/COPYING` for license and attribution.
+- `adwaita/view-app-grid-symbolic.svg` comes from the GNOME Adwaita Icon Theme
+  and toggles multi-platform Store search. See `adwaita/COPYING` for license and attribution.
 - `adwaita/cloud-deploy-symbolic.svg`: [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit/-/blob/main/icons/cloud-deploy.svg),
   by Jakub Steiner, CC0-1.0, used for the Not installed filter. Stroke color
   adjusted to match the existing symbolic icons.

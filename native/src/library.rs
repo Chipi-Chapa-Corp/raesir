@@ -125,6 +125,7 @@ pub fn xbox_runtime_notice(
 pub enum FerestreSetup {
     Install,
     SignIn,
+    SignOut,
     Runtime,
     UpdateCli,
     MaintainCli,
@@ -249,7 +250,7 @@ impl Game {
                     && !self.source.is_demo
                     && !raesir_backend::catalog::demo_title(&self.title)
             }
-            2 => self.source.game_pass,
+            2 => false,
             _ => false,
         }
     }
@@ -700,7 +701,7 @@ mod tests {
                     ..filters
                 }
             ),
-            [1]
+            Vec::<usize>::new()
         );
         assert_eq!(
             matching(&games, crate::backend::LibraryFilters { os: 2, ..filters }),
@@ -738,14 +739,14 @@ mod tests {
         game.source.game_pass_only = true;
         assert!(game.matches_access(0));
         assert!(!game.matches_access(1));
-        assert!(game.matches_access(2));
+        assert!(!game.matches_access(2));
         assert!(game.matches("test", None, 1, 1, Os::Linux));
         assert!(
             !game.matches_access(1),
             "search does not bypass the access filter"
         );
         game.source.game_pass_only = false;
-        assert!(game.matches_access(1) && game.matches_access(2));
+        assert!(game.matches_access(1) && !game.matches_access(2));
         game.source.is_demo = true;
         assert!(!game.matches_access(1));
         assert!(game.matches_access(0));

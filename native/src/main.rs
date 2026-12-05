@@ -119,6 +119,12 @@ struct Launcher {
     artwork_cache: artwork::Cache,
     compatibility: compatibility::Ratings,
     games: Vec<Game>,
+    store_games: Vec<Game>,
+    store_offers: HashMap<String, raesir_backend::store_search::StoreItem>,
+    store_loading: bool,
+    store_error: Option<String>,
+    store_search_task: Option<Task<()>>,
+    store_search_key: Option<(String, Vec<String>)>,
     search: Entity<EditableTextState>,
     _search_subscription: Subscription,
     header: Entity<Header>,
@@ -174,7 +180,12 @@ impl Launcher {
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search_subscription = cx.subscribe(&search, |this, search, _: &TextChanged, cx| {
             this.query = search.read(cx).as_str().to_owned();
-            this.filter(cx);
+            if this.in_store_mode() {
+                this.trigger_store_search(280, cx);
+                cx.notify();
+            } else {
+                this.filter(cx);
+            }
         });
         let visible_stores = backend.visible_stores();
         let store = store.filter(|i| visible_stores.len() > 1 && visible_stores.contains(i));
@@ -261,6 +272,12 @@ impl Launcher {
             artwork_cache: artwork::Cache::default(),
             compatibility: compatibility::Ratings::default(),
             games: vec![],
+            store_games: vec![],
+            store_offers: HashMap::new(),
+            store_loading: false,
+            store_error: None,
+            store_search_task: None,
+            store_search_key: None,
             search,
             _search_subscription: search_subscription,
             header,
@@ -296,6 +313,128 @@ impl Launcher {
         }
     }
 
+    pub(crate) fn in_store_mode(&self) -> bool {
+        self.access == 2
+    }
+
+    pub(crate) fn active_games(&self) -> &[Game] {
+        if self.in_store_mode() {
+            &self.store_games
+        } else {
+            &self.games
+        }
+    }
+
+    pub(crate) fn active_games_mut(&mut self) -> &mut [Game] {
+        if self.in_store_mode() {
+            &mut self.store_games
+        } else {
+            &mut self.games
+        }
+    }
+
+    fn store_search_targets(&self) -> Vec<String> {
+        if let Some(store) = self.store {
+            vec![STORES[store].to_owned()]
+        } else {
+            self.backend
+                .visible_stores()
+                .into_iter()
+                .map(|i| STORES[i].to_owned())
+                .collect()
+        }
+    }
+
+    pub(crate) fn trigger_store_search(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
+        if !self.in_store_mode() || self.closing {
+            return;
+        }
+        let query = self.query.trim().to_owned();
+        let targets = self.store_search_targets();
+        if targets.is_empty() {
+            self.store_search_task = None;
+            self.store_search_key = None;
+            self.store_loading = false;
+            self.store_error = None;
+            self.store_games.clear();
+            self.store_offers.clear();
+            self.matching_games.clear();
+            self.visible.clear();
+            self.reset_rows();
+            cx.notify();
+            return;
+        }
+        let request_key = (query.clone(), targets.clone());
+        if self.store_search_key.as_ref() == Some(&request_key)
+            && (self.store_loading || !self.store_games.is_empty() || self.store_error.is_some())
+        {
+            return;
+        }
+        self.store_search_key = Some(request_key.clone());
+        self.store_loading = true;
+        self.store_error = None;
+        let backend = self.backend.clone();
+        self.store_search_task = Some(cx.spawn(async move |this, cx| {
+            if debounce_ms > 0 {
+                cx.background_executor().timer(millis(debounce_ms)).await;
+            }
+            let search_query = query.clone();
+            let search_targets = targets.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.search_stores(&search_query, &search_targets) })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.store_search_key.as_ref() != Some(&request_key) {
+                    return;
+                }
+                this.store_loading = false;
+                this.store_search_task = None;
+                match result {
+                    Ok(response) => {
+                        this.store_games.clear();
+                        this.store_offers.clear();
+                        for item in response.items {
+                            let key = item.game.key.clone();
+                            if let Some(game) = Game::new(item.game.clone()) {
+                                this.store_offers.insert(key, item);
+                                this.store_games.push(game);
+                            }
+                        }
+                        if this.store_games.is_empty() && !response.warnings.is_empty() {
+                            this.store_error = Some(response.warnings.join(" · "));
+                        } else {
+                            this.store_error = None;
+                        }
+                        if this.in_store_mode() {
+                            this.matching_games = (0..this.store_games.len()).collect();
+                            this.visible = this.sorted_matches();
+                            this.compatibility.scan_offset = 0;
+                            compatibility::request_filtered(this, cx);
+                            this.reset_rows();
+                        }
+                    }
+                    Err(error) => {
+                        this.store_error = Some(error);
+                        this.store_games.clear();
+                        this.store_offers.clear();
+                        if this.in_store_mode() {
+                            this.matching_games.clear();
+                            this.visible.clear();
+                            this.reset_rows();
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        if self.store_games.is_empty() {
+            self.reset_rows();
+        }
+        cx.notify();
+    }
+
     fn filter(&mut self, cx: &mut Context<Self>) {
         if self.store.is_some_and(|store| STORES[store] == "xbox")
             && self.status == 1
@@ -317,6 +456,18 @@ impl Launcher {
             cx.background_executor()
                 .spawn(async move { backend.save_ui() })
                 .detach();
+        }
+        if self.in_store_mode() {
+            self.matching_games = (0..self.store_games.len()).collect();
+            self.visible = self.sorted_matches();
+            self.compatibility.scan_offset = 0;
+            compatibility::request_filtered(self, cx);
+            self.reset_rows();
+            self.hover_task = None;
+            self.hovered = None;
+            self.trigger_store_search(0, cx);
+            cx.notify();
+            return;
         }
         self.matching_games = self.matching_games_for_filters();
         self.visible = self.sorted_matches();
@@ -369,6 +520,20 @@ impl Launcher {
 
     fn sorted_matches(&self) -> Vec<usize> {
         let selected = self.active_verification();
+        if self.in_store_mode() {
+            return self
+                .matching_games
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    selected.is_none_or(|badge| {
+                        self.store_games
+                            .get(i)
+                            .is_some_and(|g| self.compatibility.matches_badge(g, self.host, badge))
+                    })
+                })
+                .collect();
+        }
         let mut visible: Vec<_> = self
             .matching_games
             .iter()
@@ -424,8 +589,10 @@ impl Launcher {
     fn reset_rows(&mut self) {
         self.wheel.reset(0.);
         self.wheel_needs_sync = false;
+        let show_skeletons = (self.starting && self.games.is_empty())
+            || (self.in_store_mode() && self.store_loading && self.store_games.is_empty());
         self.rows.reset_with_uniform_height(
-            1 + (if self.starting && self.games.is_empty() {
+            1 + (if show_skeletons {
                 24
             } else {
                 self.visible.len()
@@ -517,7 +684,11 @@ impl Launcher {
                 cx.background_executor().timer(millis(180)).await;
                 this.update(cx, |this, cx| {
                     if this.hovered == Some(i) {
-                        if let Some(image) = this.games[i].background.clone() {
+                        if let Some(image) = this
+                            .active_games()
+                            .get(i)
+                            .and_then(|game| game.background.clone())
+                        {
                             this.backdrop
                                 .update(cx, |backdrop, cx| backdrop.retarget(image, cx));
                         }
@@ -533,11 +704,17 @@ impl Launcher {
     }
 
     fn load_background(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.background_pending || self.games[index].background_checked {
+        if self.background_pending {
             return;
         }
+        let Some(entry) = self.active_games().get(index) else {
+            return;
+        };
+        if entry.background_checked {
+            return;
+        }
+        let game = entry.source.clone();
         self.background_pending = true;
-        let game = self.games[index].source.clone();
         let key = game.key.clone();
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
@@ -547,7 +724,11 @@ impl Launcher {
                 .await;
             this.update(cx, |this, cx| {
                 this.background_pending = false;
-                if let Some(game) = this.games.iter_mut().find(|game| game.source.key == key) {
+                if let Some(game) = this
+                    .active_games_mut()
+                    .iter_mut()
+                    .find(|game| game.source.key == key)
+                {
                     game.background_checked = true;
                     if let Ok(image) = result {
                         game.background = Some(image);
@@ -563,7 +744,11 @@ impl Launcher {
     }
 
     fn card(&self, i: usize, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let g = &self.games[i];
+        let g = &self.active_games()[i];
+        let store_offer = self
+            .in_store_mode()
+            .then(|| self.store_offers.get(&g.source.key))
+            .flatten();
         let scope = self.library_scope();
         let installed = g.installed(scope, self.host);
         let installed_here = installed == 1;
@@ -618,6 +803,55 @@ impl Launcher {
         let details_key = key.clone();
         let has_primary = playable || installable || working.is_some() || play_button.is_some();
         let show_modded = modded && working.is_none() && play_button.is_none();
+        let store_buy_url = (!has_primary)
+            .then(|| {
+                store_offer.and_then(|_| match g.source.store_page.as_ref().map(|a| &a.target) {
+                    Some(raesir_backend::model::ActionTarget::Url { url }) => Some(url.clone()),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let store_buy_tip = store_offer.map(|offer| {
+            let store_name = raesir_backend::store_search::store_display_name(&g.source.store);
+            if let Some(price) = &offer.price {
+                if price.is_free {
+                    format!("Get free on {store_name}")
+                } else {
+                    format!("Buy on {store_name} · {}", price.formatted)
+                }
+            } else {
+                format!("Open on {store_name}")
+            }
+        });
+        let store_badge = store_offer.map(|offer| {
+            use raesir_backend::store_search::EligibilityVerdict::*;
+            let (glyph, color) = match offer.eligibility.verdict {
+                Eligible | IncludedInGamePass => ("check", 0x9ff4bc),
+                AlreadyOwned => ("check", 0x68d4ff),
+                Caution => ("warning", 0xf6d48b),
+                Incompatible | Unavailable => ("close", 0xff9c9c),
+            };
+            let tip = format!(
+                "{}\n{}",
+                offer.eligibility.headline, offer.eligibility.detail
+            );
+            let discount = offer
+                .price
+                .as_ref()
+                .and_then(|p| p.discount_percent)
+                .map(|pct| format!("-{pct}%"));
+            let price_text = offer.price.as_ref().map(|p| p.formatted.clone());
+            (glyph, color, tip, discount, price_text)
+        });
+        let dimmed = if let Some(offer) = store_offer {
+            matches!(
+                offer.eligibility.verdict,
+                raesir_backend::store_search::EligibilityVerdict::Incompatible
+                    | raesir_backend::store_search::EligibilityVerdict::Unavailable
+            )
+        } else {
+            !installed_here
+        };
         let badges = div()
             .absolute()
             .inset_0()
@@ -656,7 +890,56 @@ impl Launcher {
                         )
                     }),
             )
-            .when(!duplicate_systems.is_empty(), |d| {
+            .when(g.source.game_pass, |d| {
+                let overlap = width * CARD_POSTER_RATIO * CARD_TITLE_OVERLAP;
+                d.child(
+                    div()
+                        .id(("game-pass-badge", i))
+                        .absolute()
+                        .bottom(px(self.zoom * 0.55 + overlap))
+                        .left(rems(0.5))
+                        .size(rems(1.9))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x101010b3))
+                        .child(icon("game-pass"))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| crate::header::Tooltip("Game Pass".into())).into()
+                        }),
+                )
+            })
+            .when_some(store_badge, |d, (glyph, color, tip, discount, price_text)| {
+                d.child(
+                    div()
+                        .id(("store-offer-badge", i))
+                        .absolute()
+                        .top(rems(0.5))
+                        .right(rems(0.5))
+                        .h(rems(1.9))
+                        .px(rems(0.55))
+                        .gap(rems(0.35))
+                        .rounded_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x101010cc))
+                        .text_size(rems(0.85))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when_some(discount, |d, pct| {
+                            d.child(div().text_color(rgb(0x9ff4bc)).child(pct))
+                        })
+                        .when_some(price_text, |d, text| {
+                            d.child(div().text_color(rgb(0xf0f8f3)).child(text))
+                        })
+                        .child(icon(glyph).size(rems(1.05)).text_color(rgb(color)))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| crate::header::Tooltip(tip.clone())).into()
+                        }),
+                )
+            })
+            .when(!duplicate_systems.is_empty() && store_offer.is_none(), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -706,61 +989,83 @@ impl Launcher {
                     )
                 },
             );
-        let actions = (can_uninstall || show_modded || has_primary).then(|| {
-            div()
-                .when(can_uninstall, |d| {
-                    d.child(
-                        action_button(("uninstall", i), "trash", "Uninstall")
-                            .size(rems(header::BUTTON_WIDTH))
+        let actions =
+            (can_uninstall || show_modded || has_primary || store_buy_url.is_some()).then(|| {
+                div()
+                    .when(can_uninstall, |d| {
+                        d.child(
+                            action_button(("uninstall", i), "trash", "Uninstall")
+                                .size(rems(header::BUTTON_WIDTH))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.action(uninstall_key.to_string(), "uninstall", cx);
+                                })),
+                        )
+                    })
+                    .when(show_modded, |d| {
+                        d.child(
+                            game_action_button(
+                                ("launch-modded", i),
+                                None,
+                                None,
+                                "mods",
+                                Some("Launch modded".into()),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.action(uninstall_key.to_string(), "uninstall", cx);
+                                this.action(modded_key.to_string(), "launch-modded", cx);
                             })),
-                    )
-                })
-                .when(show_modded, |d| {
-                    d.child(
-                        game_action_button(
-                            ("launch-modded", i),
-                            None,
-                            None,
-                            "mods",
-                            Some("Launch modded".into()),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.action(modded_key.to_string(), "launch-modded", cx);
-                        })),
-                    )
-                })
-                .when(has_primary, |d| {
-                    d.child(
-                        game_action_button(
-                            (play_button.map_or("action", PlayButton::element_id), i),
-                            play_button,
-                            working,
-                            if playable { "play" } else { "install" },
-                            action_tip,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            match play_button {
-                                Some(PlayButton::Quit) => this.action(key.to_string(), "quit", cx),
-                                None if !this.primary_download_action(&key, cx) => {
-                                    this.action(key.to_string(), action, cx);
+                    })
+                    .when(has_primary, |d| {
+                        d.child(
+                            game_action_button(
+                                (play_button.map_or("action", PlayButton::element_id), i),
+                                play_button,
+                                working,
+                                if playable { "play" } else { "install" },
+                                action_tip,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                match play_button {
+                                    Some(PlayButton::Quit) => {
+                                        this.action(key.to_string(), "quit", cx)
+                                    }
+                                    None if !this.primary_download_action(&key, cx) => {
+                                        this.action(key.to_string(), action, cx);
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
-                            }
-                        })),
-                    )
-                })
-        });
+                            })),
+                        )
+                    })
+                    .when_some(store_buy_url, |d, url| {
+                        let tip = store_buy_tip
+                            .clone()
+                            .unwrap_or_else(|| "Open store page".into());
+                        d.child(
+                            header::button_tooltip(
+                                header::item_action(("store-buy", i), false)
+                                    .size(rems(header::BUTTON_WIDTH))
+                                    .child(icon("store").text_color(rgb(0xf0f0f0))),
+                                tip,
+                            )
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
+                                    cx.open_url(&url);
+                                }
+                            }),
+                        )
+                    })
+            });
         views::ArtworkCard {
             width,
             ratio: CARD_POSTER_RATIO,
             title: g.title.clone(),
             cover: g.card_poster.clone(),
-            dimmed: !installed_here,
+            dimmed,
         }
         .render(("poster", i), Some(badges), actions, self.zoom)
         .id(("card", i))
@@ -969,12 +1274,18 @@ impl Render for Launcher {
                     .gap(rems(1.25))
                     .px(rems(1.5))
                     .pb(rems(1.15))
-                    .when(this.starting && this.games.is_empty(), |d| {
-                        d.children(
-                            (0..columns)
-                                .map(|_| views::ArtworkCard::skeleton(width, CARD_POSTER_RATIO)),
-                        )
-                    })
+                    .when(
+                        (this.starting && this.games.is_empty())
+                            || (this.in_store_mode()
+                                && this.store_loading
+                                && this.store_games.is_empty()),
+                        |d| {
+                            d.children(
+                                (0..columns)
+                                    .map(|_| views::ArtworkCard::skeleton(width, CARD_POSTER_RATIO)),
+                            )
+                        },
+                    )
                     .children(indices.into_iter().map(|i| this.card(i, width, cx)))
                     .into_any_element()
             })
@@ -1135,11 +1446,22 @@ impl Render for Launcher {
                 d.child(scroll_input).child(rows)
             })
             .when(
-                self.details.is_none() && !self.starting && self.visible.is_empty(),
+                self.details.is_none()
+                    && !self.starting
+                    && self.visible.is_empty()
+                    && !(self.in_store_mode() && self.store_loading),
                 |d| {
                     let xbox = self.store.is_some_and(|index| STORES[index] == "xbox");
+                    let store_mode = self.in_store_mode();
+                    let no_enabled_stores = store_mode && self.store_search_targets().is_empty();
                     let title = if checking_verification {
                         "Checking game compatibility…"
+                    } else if no_enabled_stores {
+                        "No platforms enabled"
+                    } else if store_mode && self.store_error.is_some() {
+                        "Could not search stores"
+                    } else if store_mode {
+                        "No store results"
                     } else if self.load_error.is_some() {
                         "Could not load library"
                     } else if xbox && self.status == 1 {
@@ -1151,6 +1473,12 @@ impl Render for Launcher {
                     };
                     let hint = if checking_verification {
                         None
+                    } else if no_enabled_stores {
+                        Some("Enable at least one platform in Settings → Providers.")
+                    } else if store_mode && self.store_error.is_some() {
+                        Some("Check your network connection or try a different search.")
+                    } else if store_mode {
+                        Some("Try a different search term or enable more providers.")
                     } else if self.load_error.is_some() {
                         Some("Refresh to try again.")
                     } else if !self.games.is_empty() {

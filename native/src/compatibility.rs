@@ -61,6 +61,14 @@ impl Ratings {
         })
     }
 
+    pub fn steam_tier(&self, game: &LibraryGame) -> Option<Tier> {
+        let id = app_id(game)?;
+        self.by_app
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| self.cached_by_app.get(&id).copied())
+    }
+
     pub fn matches_badge(&self, game: &Game, host: Os, selected: CompatibilityBadge) -> bool {
         self.card_badge(game, host)
             .is_some_and(|(badge, _)| badge == selected)
@@ -146,7 +154,12 @@ pub fn request_filtered(this: &mut Launcher, cx: &mut Context<Launcher>) {
         };
         this.compatibility.scan_offset += 1;
         // A Steam match can provide an Xbox compatibility hint, but never verifies the Xbox edition.
-        if selected != CompatibilityBadge::Tick || this.games[index].source.store != "xbox" {
+        if selected != CompatibilityBadge::Tick
+            || this
+                .active_games()
+                .get(index)
+                .is_some_and(|game| game.source.store != "xbox")
+        {
             request(this, index, cx);
         }
     }
@@ -156,7 +169,9 @@ pub fn request(this: &mut Launcher, index: usize, cx: &mut Context<Launcher>) {
     if this.host != Os::Linux || this.closing || !this.compatibility.can_request() {
         return;
     }
-    let game = &this.games[index];
+    let Some(game) = this.active_games().get(index) else {
+        return;
+    };
     if this
         .compatibility
         .needs_xbox_edition(&game.source, &game.title)
@@ -182,6 +197,13 @@ fn request_steam(this: &mut Launcher, id: u32, cx: &mut Context<Launcher>) {
         this.update(cx, |this, cx| {
             this.compatibility.pending.remove(&id);
             this.compatibility.by_app.insert(id, result);
+            let steam_key = format!("steam:{id}");
+            if let Some(offer) = this.store_offers.get(&steam_key).cloned() {
+                let updated = this.backend.refine_store_eligibility(&offer, result);
+                if let Some(entry) = this.store_offers.get_mut(&steam_key) {
+                    entry.eligibility = updated;
+                }
+            }
             if should_resort_visible(
                 this.active_verification().is_some(),
                 this.rows.logical_scroll_top().item_ix > 0,

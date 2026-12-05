@@ -297,6 +297,7 @@ impl Launcher {
                     (FerestreSetup::MaintainRuntime, true) => ("Checking the Xbox runtime release…", "Checking…"),
                     (FerestreSetup::MaintainCli | FerestreSetup::UpdateCli, _) => ("Checking the Xbox CLI release…", "Checking…"),
                     (FerestreSetup::UninstallCli, _) => ("Uninstalling the Xbox CLI…", "Uninstalling…"),
+                    (FerestreSetup::SignOut, _) => ("Signing out of Xbox…", "Signing out…"),
                 };
                 let (message, label) = if let Some(state) = runtime_progress
                     .filter(|state| runtime_setup && !busy

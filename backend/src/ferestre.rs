@@ -299,7 +299,11 @@ pub(crate) fn package_support(product: &serde_json::Value) -> PackageSupport {
 }
 
 pub fn mark_tested_titles(report: &mut Report) {
-    if report.host_os != Os::Linux || !report.catalog.iter().any(|game| game.store == "xbox") {
+    mark_tested_games(report.host_os, &mut report.catalog);
+}
+
+pub fn mark_tested_games(host_os: Os, games: &mut [crate::model::LibraryGame]) {
+    if host_os != Os::Linux || !games.iter().any(|game| game.store == "xbox") {
         return;
     }
     let Some(client) = Client::discover() else {
@@ -312,7 +316,7 @@ pub fn mark_tested_titles(report: &mut Report) {
     if let Some((fetched, value)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
         && fetched.elapsed() < std::time::Duration::from_secs(300)
     {
-        apply_tested_titles(report, value);
+        apply_tested_titles_slice(games, value);
         return;
     }
     let mut command = client.command();
@@ -322,13 +326,18 @@ pub fn mark_tested_titles(report: &mut Report) {
         std::time::Duration::from_secs(3),
         "Ferestre compatibility data could not be read",
     ) {
-        apply_tested_titles(report, &value);
+        apply_tested_titles_slice(games, &value);
         *cache.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((std::time::Instant::now(), value));
     }
 }
 
+#[cfg(test)]
 fn apply_tested_titles(report: &mut Report, value: &serde_json::Value) {
+    apply_tested_titles_slice(&mut report.catalog, value);
+}
+
+fn apply_tested_titles_slice(games: &mut [crate::model::LibraryGame], value: &serde_json::Value) {
     let Some(titles) = value["titles"].as_array().filter(|_| value["schema"] == 1) else {
         return;
     };
@@ -350,11 +359,7 @@ fn apply_tested_titles(report: &mut Report, value: &serde_json::Value) {
             Some((id.to_ascii_uppercase(), test))
         })
         .collect();
-    for game in report
-        .catalog
-        .iter_mut()
-        .filter(|game| game.store == "xbox")
-    {
+    for game in games.iter_mut().filter(|game| game.store == "xbox") {
         game.ferestre_test = tested.get(&game.id.to_ascii_uppercase()).cloned();
     }
 }
@@ -623,7 +628,7 @@ fn check_setup_enabled() -> Result<(), String> {
 
 pub(crate) mod account;
 pub(crate) use account::{library_cache_path, library_cached, library_signed_out};
-pub use account::{refresh_library, sign_in};
+pub use account::{refresh_library, sign_in, sign_out};
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod install {

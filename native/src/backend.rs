@@ -1541,6 +1541,7 @@ impl Backend {
             FerestreSetup::MaintainCli => manage(CliOperation::Repair),
             FerestreSetup::UninstallCli => manage(CliOperation::Uninstall),
             FerestreSetup::SignIn => ferestre::sign_in(),
+            FerestreSetup::SignOut => ferestre::sign_out(),
             FerestreSetup::Runtime => ferestre::start_runtime(&self.downloads, false).map(|()| true),
             FerestreSetup::MaintainRuntime => {
                 ferestre::start_runtime(&self.downloads, true).map(|()| true)
@@ -2068,6 +2069,52 @@ impl Backend {
             return Ok((true, Some(self.scan_inventory(Vec::new()))));
         }
         Ok((false, None))
+    }
+
+    pub fn sign_out_epic_v2(&self) -> Result<Arc<Report>, String> {
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Epic Games v2 sign-out is disabled in the fixture profile".into());
+        }
+        let custom = self.epic_v2_custom_path();
+        raesir_backend::epic_v2::sign_out(custom.as_deref())?;
+        Ok(self.scan_inventory(Vec::new()))
+    }
+
+    pub fn search_stores(
+        &self,
+        query: &str,
+        stores: &[String],
+    ) -> Result<raesir_backend::store_search::SearchResponse, String> {
+        self.ready()?;
+        let report = self.latest_report();
+        let providers = self.provider_statuses();
+        Ok(raesir_backend::store_search::search(
+            query,
+            stores,
+            Os::host(),
+            report.as_deref(),
+            &providers,
+            &self.cache,
+        ))
+    }
+
+    pub fn refine_store_eligibility(
+        &self,
+        item: &raesir_backend::store_search::StoreItem,
+        tier: Option<raesir_backend::protondb::Tier>,
+    ) -> raesir_backend::store_search::PurchaseEligibility {
+        let report = self.latest_report();
+        let providers = self.provider_statuses();
+        raesir_backend::store_search::refine_eligibility_with_proton(
+            item,
+            Os::host(),
+            tier,
+            report.as_deref(),
+            &providers,
+            &self.cache,
+        )
     }
 
     pub fn save_ui(&self) {

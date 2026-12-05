@@ -1,0 +1,1732 @@
+use crate::{
+    catalog,
+    ferestre::{self, PackageSupport},
+    http,
+    model::{FerestreState, LibraryGame, Os, Report},
+    protondb::{self, SteamEdition, Tier},
+    providers::{ProviderId, ProviderStatus},
+    util,
+};
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::Path,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
+const PER_STORE_LIMIT: usize = 16;
+
+static UBISOFT_ALGOLIA: LazyLock<Mutex<Option<(String, String)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EligibilityVerdict {
+    Eligible,
+    AlreadyOwned,
+    IncludedInGamePass,
+    Caution,
+    Incompatible,
+    Unavailable,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PurchaseEligibility {
+    pub verdict: EligibilityVerdict,
+    pub headline: String,
+    pub detail: String,
+    pub can_purchase: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorePrice {
+    pub formatted: String,
+    pub original: Option<String>,
+    pub discount_percent: Option<u8>,
+    pub is_free: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoreItem {
+    pub game: LibraryGame,
+    pub price: Option<StorePrice>,
+    pub coming_soon: bool,
+    pub windows_supported: bool,
+    pub linux_native: bool,
+    pub eligibility: PurchaseEligibility,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SearchResponse {
+    pub query: String,
+    pub items: Vec<StoreItem>,
+    pub warnings: Vec<String>,
+}
+
+struct RawCandidate {
+    game: LibraryGame,
+    price: Option<StorePrice>,
+    coming_soon: bool,
+    windows_supported: bool,
+    linux_native: bool,
+}
+
+struct EligibilityContext<'a> {
+    host_os: Os,
+    owned_by_key: HashMap<(String, String), String>,
+    owned_by_title: HashMap<String, String>,
+    game_pass_ids: HashSet<String>,
+    game_pass_titles: HashSet<String>,
+    detected_providers: HashSet<ProviderId>,
+    proton_ratings: HashMap<u32, Tier>,
+    xbox_steam_editions: HashMap<String, SteamEdition>,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> EligibilityContext<'a> {
+    fn build(
+        host_os: Os,
+        report: Option<&'a Report>,
+        providers: &[ProviderStatus],
+        cache_dir: &Path,
+    ) -> Self {
+        let mut owned_by_key = HashMap::new();
+        let mut owned_by_title = HashMap::new();
+        let mut game_pass_ids = HashSet::new();
+        let mut game_pass_titles = HashSet::new();
+        if let Some(report) = report {
+            for game in &report.catalog {
+                if game.game_pass && !game.xbox_console_only {
+                    game_pass_ids.insert(game.id.to_ascii_uppercase());
+                    let key = catalog::title_key(&game.title);
+                    if !key.is_empty() {
+                        game_pass_titles.insert(key);
+                    }
+                }
+                if game.in_library && !game.game_pass_only {
+                    let store_label = store_display_name(&game.store).to_owned();
+                    owned_by_key.insert(
+                        (game.store.clone(), game.id.to_ascii_uppercase()),
+                        store_label.clone(),
+                    );
+                    let key = catalog::title_key(&game.title);
+                    if !key.is_empty() {
+                        owned_by_title.entry(key).or_insert(store_label);
+                    }
+                }
+            }
+        }
+        let detected_providers = providers
+            .iter()
+            .filter(|status| status.detected)
+            .map(|status| status.id)
+            .collect();
+        let proton_ratings = if host_os == Os::Linux {
+            protondb::cached_ratings(cache_dir)
+        } else {
+            HashMap::new()
+        };
+        let xbox_steam_editions = if host_os == Os::Linux {
+            protondb::cached_xbox_editions(cache_dir, &proton_ratings)
+        } else {
+            HashMap::new()
+        };
+        Self {
+            host_os,
+            owned_by_key,
+            owned_by_title,
+            game_pass_ids,
+            game_pass_titles,
+            detected_providers,
+            proton_ratings,
+            xbox_steam_editions,
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+
+pub fn store_display_name(store: &str) -> &'static str {
+    match store {
+        "steam" => "Steam",
+        "epic" => "Epic Games",
+        "epic_v2" => "Epic Games v2",
+        "ea" => "EA",
+        "ubisoft" => "Ubisoft Connect",
+        "xbox" => "Xbox",
+        "wargaming" => "Wargaming",
+        _ => "Store",
+    }
+}
+
+pub fn search(
+    query: &str,
+    stores: &[String],
+    host_os: Os,
+    report: Option<&Report>,
+    providers: &[ProviderStatus],
+    cache_dir: &Path,
+) -> SearchResponse {
+    let trimmed = query.trim();
+    if stores.is_empty() {
+        return SearchResponse {
+            query: trimmed.to_owned(),
+            items: Vec::new(),
+            warnings: Vec::new(),
+        };
+    }
+
+    let targets = deduplicate_store_targets(stores);
+    let mut all_candidates = Vec::new();
+    let mut warnings = Vec::new();
+
+    if http::network_disabled() {
+        for store in &targets {
+            if store == "wargaming" {
+                all_candidates.extend(search_wargaming(trimmed));
+            } else if store == "xbox" {
+                all_candidates.extend(search_xbox_cached(trimmed, report));
+            }
+        }
+    } else if let Ok(client) = http::client() {
+        let per_store: Vec<(String, Result<Vec<RawCandidate>, String>)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .iter()
+                    .map(|store| {
+                        let store = store.clone();
+                        scope.spawn(move || {
+                            let res = match store.as_str() {
+                                "steam" => search_steam(client, trimmed),
+                                "xbox" => search_xbox(client, trimmed, report),
+                                "epic" | "epic_v2" => search_epic(client, trimmed, &store),
+                                "ea" => search_ea(client, trimmed),
+                                "ubisoft" => search_ubisoft(client, trimmed),
+                                "wargaming" => Ok(search_wargaming(trimmed)),
+                                _ => Ok(Vec::new()),
+                            };
+                            (store, res)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok())
+                    .collect()
+            });
+
+        let mut buckets: Vec<Vec<RawCandidate>> = Vec::new();
+        for (store, result) in per_store {
+            match result {
+                Ok(items) => {
+                    if !items.is_empty() {
+                        buckets.push(items);
+                    }
+                }
+                Err(error) => {
+                    warnings.push(format!("{}: {error}", store_display_name(&store)));
+                }
+            }
+        }
+        all_candidates = interleave_and_rank(buckets, trimmed);
+    }
+
+    let mut games_for_ferestre: Vec<LibraryGame> =
+        all_candidates.iter().map(|c| c.game.clone()).collect();
+    ferestre::mark_tested_games(host_os, &mut games_for_ferestre);
+    for (candidate, updated) in all_candidates.iter_mut().zip(games_for_ferestre) {
+        candidate.game.ferestre_test = updated.ferestre_test;
+    }
+
+    let context = EligibilityContext::build(host_os, report, providers, cache_dir);
+    let mut items = Vec::with_capacity(all_candidates.len());
+    for mut candidate in all_candidates {
+        if let Some(report) = report {
+            merge_library_state(&mut candidate.game, report);
+        }
+        if candidate.game.store == "xbox"
+            && context
+                .game_pass_ids
+                .contains(&candidate.game.id.to_ascii_uppercase())
+        {
+            candidate.game.game_pass = true;
+        }
+        let eligibility = evaluate_eligibility(
+            &candidate.game,
+            candidate.coming_soon,
+            candidate.windows_supported,
+            candidate.linux_native,
+            None,
+            &context,
+        );
+        items.push(StoreItem {
+            game: candidate.game,
+            price: candidate.price,
+            coming_soon: candidate.coming_soon,
+            windows_supported: candidate.windows_supported,
+            linux_native: candidate.linux_native,
+            eligibility,
+        });
+    }
+
+    SearchResponse {
+        query: trimmed.to_owned(),
+        items,
+        warnings,
+    }
+}
+
+pub fn refine_eligibility_with_proton(
+    item: &StoreItem,
+    host_os: Os,
+    tier: Option<Tier>,
+    report: Option<&Report>,
+    providers: &[ProviderStatus],
+    cache_dir: &Path,
+) -> PurchaseEligibility {
+    let context = EligibilityContext::build(host_os, report, providers, cache_dir);
+    evaluate_eligibility(
+        &item.game,
+        item.coming_soon,
+        item.windows_supported,
+        item.linux_native,
+        tier,
+        &context,
+    )
+}
+
+fn deduplicate_store_targets(stores: &[String]) -> Vec<String> {
+    let mut targets = Vec::new();
+    let has_epic = stores.iter().any(|s| s == "epic");
+    let has_epic_v2 = stores.iter().any(|s| s == "epic_v2");
+    for store in stores {
+        if store == "epic" && has_epic && has_epic_v2 {
+            continue;
+        }
+        if !targets.contains(store) {
+            targets.push(store.clone());
+        }
+    }
+    targets
+}
+
+fn merge_library_state(game: &mut LibraryGame, report: &Report) {
+    let Some(existing) = report
+        .catalog
+        .iter()
+        .find(|entry| entry.store == game.store && entry.id.eq_ignore_ascii_case(&game.id))
+    else {
+        return;
+    };
+    game.in_library = existing.in_library;
+    game.game_pass |= existing.game_pass;
+    game.game_pass_only = existing.game_pass_only;
+    game.installations = existing.installations.clone();
+    game.client_os = existing.client_os.clone();
+    game.launch = existing.launch.clone();
+    game.install = existing.install.clone();
+    game.library = existing.library.clone();
+    game.uninstall = existing.uninstall.clone();
+    game.mods = existing.mods.clone();
+    game.modded_launch = existing.modded_launch;
+    if existing.ferestre_test.is_some() {
+        game.ferestre_test = existing.ferestre_test.clone();
+    }
+}
+
+fn evaluate_eligibility(
+    game: &LibraryGame,
+    coming_soon: bool,
+    windows_supported: bool,
+    linux_native: bool,
+    live_proton_tier: Option<Tier>,
+    ctx: &EligibilityContext<'_>,
+) -> PurchaseEligibility {
+    let store_name = store_display_name(&game.store);
+    let exact_key = (game.store.clone(), game.id.to_ascii_uppercase());
+    if (game.in_library && !game.game_pass_only) || ctx.owned_by_key.contains_key(&exact_key) {
+        return PurchaseEligibility {
+            verdict: EligibilityVerdict::AlreadyOwned,
+            headline: "Already in your library".into(),
+            detail: format!("You already own this edition on {store_name}."),
+            can_purchase: false,
+        };
+    }
+
+    let normalized_title = catalog::title_key(&game.title);
+    if !normalized_title.is_empty()
+        && let Some(other_store) = ctx.owned_by_title.get(&normalized_title)
+    {
+        return PurchaseEligibility {
+            verdict: EligibilityVerdict::AlreadyOwned,
+            headline: format!("Owned on {other_store}"),
+            detail: format!(
+                "You already own {} on {other_store}. Buying again on {store_name} is optional.",
+                game.title
+            ),
+            can_purchase: false,
+        };
+    }
+
+    if game.xbox_console_only {
+        return PurchaseEligibility {
+            verdict: EligibilityVerdict::Unavailable,
+            headline: "Console only".into(),
+            detail: "This Xbox Store edition only includes console packages and cannot run on PC."
+                .into(),
+            can_purchase: false,
+        };
+    }
+
+    if !windows_supported && !linux_native {
+        return PurchaseEligibility {
+            verdict: EligibilityVerdict::Unavailable,
+            headline: "Not available for PC".into(),
+            detail: "This store listing does not include a Windows or Linux PC edition.".into(),
+            can_purchase: false,
+        };
+    }
+
+    if ctx.host_os == Os::Linux && game.store == "xbox" && game.ferestre_unsupported_package {
+        return PurchaseEligibility {
+            verdict: EligibilityVerdict::Incompatible,
+            headline: "Not compatible with Linux".into(),
+            detail: "This Xbox Store edition uses a package format Ferestre cannot install on Linux."
+                .into(),
+            can_purchase: false,
+        };
+    }
+
+    if ctx.host_os == Os::Linux
+        && game.store == "xbox"
+        && let Some(test) = &game.ferestre_test
+    {
+        match test.state {
+            FerestreState::Broken => {
+                return PurchaseEligibility {
+                    verdict: EligibilityVerdict::Incompatible,
+                    headline: "Doesn't run on Linux".into(),
+                    detail: "Ferestre compatibility testing marks this Xbox edition as broken on Linux."
+                        .into(),
+                    can_purchase: false,
+                };
+            }
+            FerestreState::Menus => {
+                return PurchaseEligibility {
+                    verdict: EligibilityVerdict::Incompatible,
+                    headline: "Menus only on Linux".into(),
+                    detail: "Ferestre testing reports this Xbox edition only reaches menus on Linux."
+                        .into(),
+                    can_purchase: false,
+                };
+            }
+            _ => {}
+        }
+    }
+
+    if game.game_pass
+        || (!normalized_title.is_empty() && ctx.game_pass_titles.contains(&normalized_title))
+    {
+        return PurchaseEligibility {
+            verdict: EligibilityVerdict::IncludedInGamePass,
+            headline: "Included with Game Pass".into(),
+            detail: "Available in PC Game Pass. You can play via Game Pass or purchase to own permanently."
+                .into(),
+            can_purchase: true,
+        };
+    }
+
+    if coming_soon {
+        return PurchaseEligibility {
+            verdict: EligibilityVerdict::Caution,
+            headline: "Pre-order / Coming soon".into(),
+            detail: "Not yet released. Compatibility and final requirements may change before launch."
+                .into(),
+            can_purchase: true,
+        };
+    }
+
+    let provider_id = ProviderId::from_id(&game.store);
+    let provider_detected = provider_id.is_some_and(|id| ctx.detected_providers.contains(&id));
+
+    if ctx.host_os == Os::Windows {
+        if !windows_supported {
+            return PurchaseEligibility {
+                verdict: EligibilityVerdict::Incompatible,
+                headline: "Not supported on Windows".into(),
+                detail: "This edition does not list Windows support.".into(),
+                can_purchase: false,
+            };
+        }
+        return if provider_detected {
+            PurchaseEligibility {
+                verdict: EligibilityVerdict::Eligible,
+                headline: "Eligible for Windows".into(),
+                detail: format!("Compatible with Windows and ready to manage with {store_name}."),
+                can_purchase: true,
+            }
+        } else {
+            PurchaseEligibility {
+                verdict: EligibilityVerdict::Caution,
+                headline: "Eligible · Client not detected".into(),
+                detail: format!(
+                    "Compatible with Windows. Install {store_name} in Providers to download after purchase."
+                ),
+                can_purchase: true,
+            }
+        };
+    }
+
+    if ctx.host_os == Os::Linux {
+        match game.store.as_str() {
+            "steam" => {
+                let tier = live_proton_tier.or_else(|| {
+                    game.id
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(|id| ctx.proton_ratings.get(&id).copied())
+                });
+                if linux_native || tier == Some(Tier::Native) {
+                    return PurchaseEligibility {
+                        verdict: EligibilityVerdict::Eligible,
+                        headline: "Eligible · Native Linux".into(),
+                        detail: "Runs natively on Linux via Steam.".into(),
+                        can_purchase: true,
+                    };
+                }
+                return match tier {
+                    Some(Tier::Platinum) => PurchaseEligibility {
+                        verdict: EligibilityVerdict::Eligible,
+                        headline: "Eligible · ProtonDB Platinum".into(),
+                        detail: "Runs out of the box on Linux with Steam Proton.".into(),
+                        can_purchase: true,
+                    },
+                    Some(Tier::Gold) => PurchaseEligibility {
+                        verdict: EligibilityVerdict::Eligible,
+                        headline: "Eligible · ProtonDB Gold".into(),
+                        detail: "Runs well on Linux with Steam Proton.".into(),
+                        can_purchase: true,
+                    },
+                    Some(Tier::Silver) => PurchaseEligibility {
+                        verdict: EligibilityVerdict::Caution,
+                        headline: "Partial Linux support · Silver".into(),
+                        detail: "Rated ProtonDB Silver. Playable on Linux with minor issues or tweaks."
+                            .into(),
+                        can_purchase: true,
+                    },
+                    Some(Tier::Bronze) => PurchaseEligibility {
+                        verdict: EligibilityVerdict::Caution,
+                        headline: "Partial Linux support · Bronze".into(),
+                        detail: "Rated ProtonDB Bronze. Expect rough edges or manual tweaks on Linux."
+                            .into(),
+                        can_purchase: true,
+                    },
+                    Some(Tier::Borked) => PurchaseEligibility {
+                        verdict: EligibilityVerdict::Incompatible,
+                        headline: "Incompatible · ProtonDB Borked".into(),
+                        detail: "Rated ProtonDB Borked and does not run reliably on Linux.".into(),
+                        can_purchase: false,
+                    },
+                    Some(Tier::Native) => unreachable!(),
+                    None => PurchaseEligibility {
+                        verdict: EligibilityVerdict::Eligible,
+                        headline: "Eligible · Windows via Proton".into(),
+                        detail: "Steam PC edition. ProtonDB has no cached rating yet; check details before buying."
+                            .into(),
+                        can_purchase: true,
+                    },
+                };
+            }
+            "xbox" => {
+                if let Some(test) = &game.ferestre_test {
+                    match test.state {
+                        FerestreState::Playable => {
+                            return PurchaseEligibility {
+                                verdict: EligibilityVerdict::Eligible,
+                                headline: "Eligible · Verified on Linux".into(),
+                                detail: "PC MSIXVC package verified playable on Linux via Ferestre."
+                                    .into(),
+                                can_purchase: true,
+                            };
+                        }
+                        FerestreState::PlayableWithIssues => {
+                            return PurchaseEligibility {
+                                verdict: EligibilityVerdict::Caution,
+                                headline: "Playable with issues on Linux".into(),
+                                detail: "PC MSIXVC package runs on Linux via Ferestre with known issues."
+                                    .into(),
+                                can_purchase: true,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(edition) = ctx.xbox_steam_editions.get(&game.title).copied() {
+                    match edition {
+                        SteamEdition::Listed(Some(Tier::Borked)) => {
+                            return PurchaseEligibility {
+                                verdict: EligibilityVerdict::Incompatible,
+                                headline: "Likely incompatible on Linux".into(),
+                                detail: "Steam edition is Borked on ProtonDB and Xbox edition is untested."
+                                    .into(),
+                                can_purchase: false,
+                            };
+                        }
+                        SteamEdition::Listed(Some(Tier::Native | Tier::Platinum | Tier::Gold)) => {
+                            return PurchaseEligibility {
+                                verdict: EligibilityVerdict::Caution,
+                                headline: "Eligible · Untested Xbox PC build".into(),
+                                detail: "Installable PC package (MSIXVC); Steam edition runs well on ProtonDB."
+                                    .into(),
+                                can_purchase: true,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                return if game.ferestre_pc_package {
+                    PurchaseEligibility {
+                        verdict: EligibilityVerdict::Caution,
+                        headline: "Eligible · Untested on Linux".into(),
+                        detail: "Uses an installable PC package (MSIXVC) for Ferestre, but Linux playability is untested."
+                            .into(),
+                        can_purchase: true,
+                    }
+                } else {
+                    PurchaseEligibility {
+                        verdict: EligibilityVerdict::Caution,
+                        headline: "Check Linux package support".into(),
+                        detail: "Xbox Store package support on Linux could not be confirmed."
+                            .into(),
+                        can_purchase: true,
+                    }
+                };
+            }
+            "epic" | "epic_v2" => {
+                if linux_native {
+                    return PurchaseEligibility {
+                        verdict: EligibilityVerdict::Eligible,
+                        headline: "Eligible · Native Linux".into(),
+                        detail: format!("Native Linux release available on {store_name}."),
+                        can_purchase: true,
+                    };
+                }
+                return if provider_detected {
+                    PurchaseEligibility {
+                        verdict: EligibilityVerdict::Eligible,
+                        headline: "Eligible · Via Wine/Proton".into(),
+                        detail: format!(
+                            "Windows PC edition on {store_name}; playable on Linux through Wine/Proton."
+                        ),
+                        can_purchase: true,
+                    }
+                } else {
+                    PurchaseEligibility {
+                        verdict: EligibilityVerdict::Caution,
+                        headline: "Eligible · Client not detected".into(),
+                        detail: format!(
+                            "Install {store_name} in Providers to download and launch on Linux."
+                        ),
+                        can_purchase: true,
+                    }
+                };
+            }
+            _ => {
+                return PurchaseEligibility {
+                    verdict: EligibilityVerdict::Caution,
+                    headline: "Eligible · Windows client".into(),
+                    detail: format!(
+                        "{store_name} PC edition. Requires Wine/Proton compatibility setup on Linux."
+                    ),
+                    can_purchase: true,
+                };
+            }
+        }
+    }
+
+    PurchaseEligibility {
+        verdict: EligibilityVerdict::Eligible,
+        headline: "Eligible to purchase".into(),
+        detail: format!("Available on {store_name}."),
+        can_purchase: true,
+    }
+}
+
+fn interleave_and_rank(buckets: Vec<Vec<RawCandidate>>, query: &str) -> Vec<RawCandidate> {
+    if query.is_empty() {
+        let mut out = Vec::new();
+        let max_len = buckets.iter().map(Vec::len).max().unwrap_or(0);
+        let mut iters: Vec<_> = buckets.into_iter().map(Vec::into_iter).collect();
+        for _ in 0..max_len {
+            for iter in &mut iters {
+                if let Some(item) = iter.next() {
+                    out.push(item);
+                }
+            }
+        }
+        return out;
+    }
+
+    let q_lower = query.to_lowercase();
+    let q_key = catalog::title_key(query);
+    let mut ranked: Vec<(u8, usize, RawCandidate)> = Vec::new();
+    for bucket in buckets {
+        for (pos, item) in bucket.into_iter().enumerate() {
+            let t_lower = item.game.title.to_lowercase();
+            let t_key = catalog::title_key(&item.game.title);
+            let score = if t_lower == q_lower || (!q_key.is_empty() && t_key == q_key) {
+                0
+            } else if t_lower.starts_with(&q_lower) || (!q_key.is_empty() && t_key.starts_with(&q_key))
+            {
+                1
+            } else if t_lower.contains(&q_lower) || (!q_key.is_empty() && t_key.contains(&q_key)) {
+                2
+            } else {
+                3
+            };
+            ranked.push((score, pos, item));
+        }
+    }
+    ranked.sort_by_key(|(score, pos, _)| (*score, *pos));
+    ranked.into_iter().map(|(_, _, item)| item).collect()
+}
+
+fn get_json(client: &Client, url: &str) -> Result<Value, String> {
+    let response = client
+        .get(url)
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("request failed: {e}"))?;
+    let bytes = util::read_limited(response, RESPONSE_LIMIT)
+        .map_err(|e| e.to_string())?
+        .ok_or("response too large")?;
+    serde_json::from_slice(&bytes).map_err(|_| "invalid JSON response".into())
+}
+
+fn format_cents(cents: u64, currency: &str) -> String {
+    if cents == 0 {
+        return "Free".into();
+    }
+    let symbol = match currency {
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        _ => "",
+    };
+    if symbol.is_empty() {
+        format!("{:.2} {currency}", cents as f64 / 100.0)
+    } else {
+        format!("{symbol}{:.2}", cents as f64 / 100.0)
+    }
+}
+
+fn format_float_price(amount: f64, currency: &str) -> String {
+    if amount <= 0.004 {
+        return "Free".into();
+    }
+    let symbol = match currency {
+        "USD" => "$",
+        "EUR" => "€",
+        "GBP" => "£",
+        _ => "",
+    };
+    if symbol.is_empty() {
+        format!("{amount:.2} {currency}")
+    } else {
+        format!("{symbol}{amount:.2}")
+    }
+}
+
+fn search_steam(client: &Client, query: &str) -> Result<Vec<RawCandidate>, String> {
+    if query.is_empty() {
+        let value = get_json(
+            client,
+            "https://store.steampowered.com/api/featuredcategories/?cc=US&l=english",
+        )?;
+        return Ok(parse_steam_featured(&value));
+    }
+    let url = format!(
+        "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
+        catalog::encode(query)
+    );
+    let value = get_json(client, &url)?;
+    Ok(parse_steam_search(&value))
+}
+
+fn parse_steam_search(value: &Value) -> Vec<RawCandidate> {
+    let Some(items) = value["items"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter().take(PER_STORE_LIMIT) {
+        if item["type"].as_str().is_some_and(|t| t != "app") {
+            continue;
+        }
+        let Some(id) = item["id"].as_u64().filter(|id| *id > 0) else {
+            continue;
+        };
+        let Some(title) = item["name"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let id_str = id.to_string();
+        let mut game = catalog::entry("steam", &id_str, title, vec![], "store:steam");
+        game.in_library = false;
+        game.is_game = Some(true);
+        game.client = "Steam".into();
+        game.cover = Some(format!(
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900_2x.jpg"
+        ));
+        game.store_page = Some(catalog::url(
+            "Steam",
+            format!("https://store.steampowered.com/app/{id}/"),
+        ));
+
+        let price = item.get("price").filter(|p| p.is_object()).map(|p| {
+            let currency = p["currency"].as_str().unwrap_or("USD");
+            let initial = p["initial"].as_u64().unwrap_or(0);
+            let final_price = p["final"].as_u64().unwrap_or(initial);
+            let discount = (initial > final_price && initial > 0)
+                .then(|| (((initial - final_price) * 100) / initial).min(99) as u8);
+            StorePrice {
+                formatted: format_cents(final_price, currency),
+                original: discount.map(|_| format_cents(initial, currency)),
+                discount_percent: discount,
+                is_free: final_price == 0,
+            }
+        });
+
+        let windows_supported = item["platforms"]["windows"].as_bool().unwrap_or(true);
+        let linux_native = item["platforms"]["linux"].as_bool().unwrap_or(false);
+        out.push(RawCandidate {
+            game,
+            price,
+            coming_soon: false,
+            windows_supported,
+            linux_native,
+        });
+    }
+    out
+}
+
+fn parse_steam_featured(value: &Value) -> Vec<RawCandidate> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for section in ["top_sellers", "specials", "new_releases"] {
+        let Some(items) = value[section]["items"].as_array() else {
+            continue;
+        };
+        for item in items {
+            if out.len() >= PER_STORE_LIMIT {
+                return out;
+            }
+            if item["type"].as_u64().is_some_and(|t| t != 0) {
+                continue;
+            }
+            let Some(id) = item["id"].as_u64().filter(|id| *id > 0) else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(title) = item["name"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            let lower = title.to_lowercase();
+            if lower.starts_with("steam deck")
+                || lower.starts_with("steam controller")
+                || lower.starts_with("steam machine")
+                || lower.starts_with("steam frame")
+                || lower.starts_with("valve index")
+            {
+                continue;
+            }
+            let id_str = id.to_string();
+            let mut game = catalog::entry("steam", &id_str, title, vec![], "store:steam");
+            game.in_library = false;
+            game.is_game = Some(true);
+            game.client = "Steam".into();
+            game.cover = Some(format!(
+                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900_2x.jpg"
+            ));
+            game.store_page = Some(catalog::url(
+                "Steam",
+                format!("https://store.steampowered.com/app/{id}/"),
+            ));
+            let currency = item["currency"].as_str().unwrap_or("USD");
+            let final_price = item["final_price"].as_u64();
+            let original_price = item["original_price"].as_u64();
+            let discount = item["discount_percent"]
+                .as_u64()
+                .filter(|d| *d > 0)
+                .map(|d| d.min(99) as u8);
+            let price = final_price.map(|fp| StorePrice {
+                formatted: format_cents(fp, currency),
+                original: discount
+                    .and(original_price)
+                    .filter(|orig| *orig > fp)
+                    .map(|orig| format_cents(orig, currency)),
+                discount_percent: discount,
+                is_free: fp == 0,
+            });
+            let windows_supported = item["windows_available"].as_bool().unwrap_or(true);
+            let linux_native = item["linux_available"].as_bool().unwrap_or(false);
+            out.push(RawCandidate {
+                game,
+                price,
+                coming_soon: false,
+                windows_supported,
+                linux_native,
+            });
+        }
+    }
+    out
+}
+
+fn search_xbox_cached(query: &str, report: Option<&Report>) -> Vec<RawCandidate> {
+    let Some(report) = report else {
+        return Vec::new();
+    };
+    let lower = query.to_lowercase();
+    report
+        .catalog
+        .iter()
+        .filter(|g| g.store == "xbox" && !g.xbox_console_only)
+        .filter(|g| lower.is_empty() || g.title.to_lowercase().contains(&lower))
+        .take(PER_STORE_LIMIT)
+        .map(|g| RawCandidate {
+            game: g.clone(),
+            price: None,
+            coming_soon: false,
+            windows_supported: !g.xbox_console_only,
+            linux_native: false,
+        })
+        .collect()
+}
+
+fn search_xbox(
+    client: &Client,
+    query: &str,
+    report: Option<&Report>,
+) -> Result<Vec<RawCandidate>, String> {
+    if query.is_empty() {
+        return Ok(search_xbox_cached(query, report));
+    }
+    let suggest_url = format!(
+        "https://www.microsoft.com/msstoreapiprod/api/autosuggest?market=en-US&clientId=7F27B536-CF6B-4C65-8638-A0F8CBDFCA65&sources=DCatAll-Products&filter=%2BClientType%3AStoreWeb&counts=16&query={}",
+        catalog::encode(query)
+    );
+    let suggest = get_json(client, &suggest_url)?;
+    let ids = extract_xbox_suggest_ids(&suggest);
+    if ids.is_empty() {
+        return Ok(search_xbox_cached(query, report));
+    }
+    let catalog_url = format!(
+        "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={}&market=US&languages=en-US",
+        ids.join(",")
+    );
+    let data = get_json(client, &catalog_url)?;
+    Ok(parse_xbox_products(&data, &ids))
+}
+
+fn extract_xbox_suggest_ids(value: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(sets) = value["ResultSets"].as_array() else {
+        return ids;
+    };
+    for set in sets {
+        let Some(suggests) = set["Suggests"].as_array() else {
+            continue;
+        };
+        for item in suggests {
+            let is_game = item["Source"].as_str() == Some("Game")
+                || item["Metas"].as_array().is_some_and(|metas| {
+                    metas.iter().any(|m| {
+                        m["Key"] == "ProductType"
+                            && m["Value"]
+                                .as_str()
+                                .is_some_and(|v| v.eq_ignore_ascii_case("Games"))
+                    })
+                });
+            if !is_game {
+                continue;
+            }
+            let id = item["Metas"]
+                .as_array()
+                .and_then(|metas| {
+                    metas
+                        .iter()
+                        .find(|m| m["Key"] == "BigCatalogId")
+                        .and_then(|m| m["Value"].as_str())
+                })
+                .filter(|id| crate::xbox_store::product_id(id));
+            if let Some(id) = id {
+                let upper = id.to_ascii_uppercase();
+                if seen.insert(upper.clone()) {
+                    ids.push(upper);
+                    if ids.len() >= PER_STORE_LIMIT {
+                        return ids;
+                    }
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn parse_xbox_products(value: &Value, order: &[String]) -> Vec<RawCandidate> {
+    let Some(products) = value["Products"].as_array() else {
+        return Vec::new();
+    };
+    let mut by_id: BTreeMap<String, RawCandidate> = BTreeMap::new();
+    let now = util::unix_now();
+    for product in products {
+        let Some(id) = product["ProductId"]
+            .as_str()
+            .filter(|id| crate::xbox_store::product_id(id))
+        else {
+            continue;
+        };
+        if product["ProductKind"].as_str() != Some("Game") {
+            continue;
+        }
+        let Some(local) = product["LocalizedProperties"].as_array().and_then(|a| a.first()) else {
+            continue;
+        };
+        let Some(title) = local["ProductTitle"]
+            .as_str()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        let mut game = catalog::entry("xbox", id, title, vec![], "store:xbox");
+        game.in_library = false;
+        game.is_game = Some(true);
+        game.client = "Xbox".into();
+        let support = ferestre::package_support(product);
+        game.xbox_console_only = support == PackageSupport::ConsoleOnly;
+        game.ferestre_unsupported_package =
+            cfg!(target_os = "linux") && support == PackageSupport::Unsupported;
+        game.ferestre_pc_package = support == PackageSupport::Msixvc;
+
+        game.cover = local["Images"]
+            .as_array()
+            .and_then(|images| {
+                images
+                    .iter()
+                    .find(|image| image["ImagePurpose"] == "Poster")
+                    .or_else(|| images.iter().find(|image| image["ImagePurpose"] == "BoxArt"))
+            })
+            .and_then(|image| image["Uri"].as_str())
+            .and_then(|uri| {
+                let uri = if uri.starts_with("//") {
+                    format!("https:{uri}")
+                } else {
+                    uri.to_owned()
+                };
+                let mut url = reqwest::Url::parse(&uri).ok()?;
+                if url.scheme() != "https" {
+                    return None;
+                }
+                url.query_pairs_mut().append_pair("w", "272");
+                Some(url.into())
+            });
+        game.store_page = Some(catalog::url(
+            "Xbox",
+            format!("https://www.xbox.com/games/store/_/{id}"),
+        ));
+
+        let mut best_price: Option<StorePrice> = None;
+        let mut game_pass = false;
+        if let Some(skus) = product["DisplaySkuAvailabilities"].as_array() {
+            for sku in skus {
+                for avail in sku["Availabilities"].as_array().into_iter().flatten() {
+                    if avail["RemediationRequired"] == true {
+                        game_pass = true;
+                        continue;
+                    }
+                    let actions = avail["Actions"].as_array();
+                    let can_buy = actions.is_some_and(|a| {
+                        a.iter().any(|x| x.as_str() == Some("Purchase"))
+                    });
+                    if !can_buy {
+                        continue;
+                    }
+                    let price_obj = &avail["OrderManagementData"]["Price"];
+                    let Some(list_price) = price_obj["ListPrice"].as_f64() else {
+                        continue;
+                    };
+                    let msrp = price_obj["MSRP"].as_f64().unwrap_or(list_price);
+                    let currency = price_obj["CurrencyCode"].as_str().unwrap_or("USD");
+                    let discount = (msrp > list_price + 0.01 && msrp > 0.0)
+                        .then(|| (((msrp - list_price) / msrp) * 100.0).round().min(99.0) as u8);
+                    let candidate_price = StorePrice {
+                        formatted: format_float_price(list_price, currency),
+                        original: discount.map(|_| format_float_price(msrp, currency)),
+                        discount_percent: discount,
+                        is_free: list_price <= 0.004,
+                    };
+                    if best_price.is_none() || (!candidate_price.is_free && best_price.as_ref().is_some_and(|p| p.is_free)) {
+                        best_price = Some(candidate_price);
+                    }
+                }
+            }
+        }
+        game.game_pass = game_pass;
+
+        let coming_soon = product["MarketProperties"]
+            .as_array()
+            .and_then(|m| m.first())
+            .and_then(|m| m["OriginalReleaseDate"].as_str())
+            .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
+            .is_some_and(|dt| dt.timestamp() > now as i64);
+
+        by_id.insert(
+            id.to_ascii_uppercase(),
+            RawCandidate {
+                game,
+                price: best_price,
+                coming_soon,
+                windows_supported: support != PackageSupport::ConsoleOnly,
+                linux_native: false,
+            },
+        );
+    }
+
+    let mut out = Vec::new();
+    for id in order {
+        if let Some(item) = by_id.remove(&id.to_ascii_uppercase()) {
+            out.push(item);
+        }
+    }
+    out.extend(by_id.into_values());
+    out
+}
+
+fn search_epic(
+    client: &Client,
+    query: &str,
+    store_key: &str,
+) -> Result<Vec<RawCandidate>, String> {
+    let sort_by = if query.is_empty() {
+        "effectiveDate"
+    } else {
+        "relevancy"
+    };
+    let gql = r#"query searchStoreQuery($keywords: String, $count: Int, $country: String!, $locale: String, $sortBy: String) {
+      Catalog {
+        searchStore(keywords: $keywords, count: $count, country: $country, locale: $locale, category: "games/edition/base", sortBy: $sortBy, sortDir: "DESC") {
+          elements {
+            title id namespace productSlug urlSlug prePurchase effectiveDate
+            catalogNs { mappings(pageType: "productHome") { pageSlug } }
+            keyImages { type url }
+            price(country: $country) {
+              totalPrice {
+                discountPrice originalPrice currencyCode
+                fmtPrice { originalPrice discountPrice }
+              }
+            }
+          }
+        }
+      }
+    }"#;
+    let body = json!({
+        "query": gql,
+        "variables": {
+            "keywords": query,
+            "count": PER_STORE_LIMIT,
+            "country": "US",
+            "locale": "en-US",
+            "sortBy": sort_by,
+        }
+    });
+    let response = client
+        .post("https://store.epicgames.com/graphql")
+        .timeout(REQUEST_TIMEOUT)
+        .json(&body)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Epic search failed: {e}"))?;
+    let bytes = util::read_limited(response, RESPONSE_LIMIT)
+        .map_err(|e| e.to_string())?
+        .ok_or("Epic response too large")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid Epic response")?;
+    Ok(parse_epic_search(&value, store_key))
+}
+
+fn parse_epic_search(value: &Value, store_key: &str) -> Vec<RawCandidate> {
+    let Some(elements) = value["data"]["Catalog"]["searchStore"]["elements"].as_array() else {
+        return Vec::new();
+    };
+    let now = util::unix_now();
+    let client_label = if store_key == "epic_v2" {
+        "Epic v2"
+    } else {
+        "Epic"
+    };
+    let mut out = Vec::new();
+    for el in elements.iter().take(PER_STORE_LIMIT) {
+        let Some(id) = el["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(title) = el["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let slug = el["catalogNs"]["mappings"]
+            .as_array()
+            .and_then(|m| m.first())
+            .and_then(|m| m["pageSlug"].as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| el["productSlug"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| el["urlSlug"].as_str().filter(|s| !s.is_empty()));
+        let cover = el["keyImages"]
+            .as_array()
+            .and_then(|images| {
+                ["OfferImageTall", "DieselStoreFrontTall", "Thumbnail", "OfferImageWide"]
+                    .into_iter()
+                    .find_map(|kind| {
+                        images.iter().find_map(|img| {
+                            (img["type"].as_str() == Some(kind))
+                                .then(|| img["url"].as_str())
+                                .flatten()
+                                .filter(|u| u.starts_with("https://"))
+                        })
+                    })
+            })
+            .map(str::to_owned);
+
+        let mut game = catalog::entry(store_key, id, title, vec![], &format!("store:{store_key}"));
+        game.in_library = false;
+        game.is_game = Some(true);
+        game.client = client_label.into();
+        game.cover = cover;
+        if let Some(slug) = slug {
+            let slug = slug.trim_end_matches("/home");
+            game.store_page = Some(catalog::url(
+                client_label,
+                format!("https://store.epicgames.com/p/{slug}"),
+            ));
+        }
+
+        let price = el["price"]["totalPrice"].as_object().and_then(|tp| {
+            let discount_price = tp.get("discountPrice")?.as_u64()?;
+            let original_price = tp.get("originalPrice").and_then(Value::as_u64).unwrap_or(discount_price);
+            let fmt = tp.get("fmtPrice");
+            let fmt_discount = fmt
+                .and_then(|f| f["discountPrice"].as_str())
+                .filter(|s| !s.is_empty());
+            let fmt_original = fmt
+                .and_then(|f| f["originalPrice"].as_str())
+                .filter(|s| !s.is_empty());
+            let currency = tp.get("currencyCode").and_then(Value::as_str).unwrap_or("USD");
+            let is_free = discount_price == 0;
+            let formatted = if is_free {
+                "Free".into()
+            } else {
+                fmt_discount
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format_cents(discount_price, currency))
+            };
+            let discount = (original_price > discount_price && original_price > 0)
+                .then(|| (((original_price - discount_price) * 100) / original_price).min(99) as u8);
+            Some(StorePrice {
+                formatted,
+                original: discount.map(|_| {
+                    fmt_original
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format_cents(original_price, currency))
+                }),
+                discount_percent: discount,
+                is_free,
+            })
+        });
+
+        let coming_soon = el["prePurchase"].as_bool().unwrap_or(false)
+            || el["effectiveDate"]
+                .as_str()
+                .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
+                .is_some_and(|dt| dt.timestamp() > now as i64);
+
+        out.push(RawCandidate {
+            game,
+            price,
+            coming_soon,
+            windows_supported: true,
+            linux_native: false,
+        });
+    }
+    out
+}
+
+fn search_ea(client: &Client, query: &str) -> Result<Vec<RawCandidate>, String> {
+    let body = json!({
+        "query": query,
+        "context": {
+            "address_country": "US",
+            "language": "en-US",
+            "currency": "USD"
+        },
+        "pagination": {
+            "limit": 24
+        }
+    });
+    let response = client
+        .post("https://store.ea.com/commerce/api/catalog/search")
+        .timeout(REQUEST_TIMEOUT)
+        .header("request-id", format!("raesir-store-{}", util::unix_now()))
+        .header("ucp-agent", "Raesir/0.1")
+        .json(&body)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("EA search failed: {e}"))?;
+    let bytes = util::read_limited(response, RESPONSE_LIMIT)
+        .map_err(|e| e.to_string())?
+        .ok_or("EA response too large")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid EA response")?;
+    Ok(parse_ea_search(&value))
+}
+
+fn parse_ea_search(value: &Value) -> Vec<RawCandidate> {
+    let Some(products) = value["products"].as_array() else {
+        return Vec::new();
+    };
+    let mut base_games = Vec::new();
+    let mut extras = Vec::new();
+    for product in products {
+        let Some(id) = product["id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(title) = product["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let lower = title.to_lowercase();
+        let is_addon = lower.contains("shortcut kit")
+            || lower.contains("upgrade")
+            || lower.contains("points")
+            || lower.contains("coins")
+            || lower.contains("expansion pack")
+            || lower.contains("stuff pack")
+            || lower.contains("premium pass");
+
+        let images: Vec<&str> = product["media"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["type"].as_str() == Some("image"))
+            .filter_map(|m| m["url"].as_str())
+            .filter(|u| u.starts_with("https://"))
+            .collect();
+        let cover = images
+            .iter()
+            .find(|u| u.contains("9x16") || u.contains("pack-front"))
+            .or_else(|| images.first())
+            .map(|s| (*s).to_owned());
+
+        let mut game = catalog::entry("ea", id, title, vec![], "store:ea");
+        game.in_library = false;
+        game.is_game = Some(true);
+        game.client = "EA app".into();
+        game.cover = cover;
+        game.store_page = Some(catalog::url(
+            "EA app",
+            format!(
+                "https://store.ea.com/commerce/app/products/{}",
+                catalog::encode(id)
+            ),
+        ));
+
+        let price = product["price_range"]["min"]
+            .as_object()
+            .or_else(|| {
+                product["variants"]
+                    .as_array()
+                    .and_then(|v| v.first())
+                    .and_then(|v| v["price"].as_object())
+            })
+            .and_then(|p| {
+                let amount = p.get("amount")?.as_u64()?;
+                let currency = p.get("currency").and_then(Value::as_str).unwrap_or("USD");
+                Some(StorePrice {
+                    formatted: format_cents(amount, currency),
+                    original: None,
+                    discount_percent: None,
+                    is_free: amount == 0,
+                })
+            });
+
+        let candidate = RawCandidate {
+            game,
+            price,
+            coming_soon: false,
+            windows_supported: true,
+            linux_native: false,
+        };
+        if is_addon {
+            extras.push(candidate);
+        } else {
+            base_games.push(candidate);
+        }
+    }
+    if base_games.len() >= 4 {
+        base_games.truncate(PER_STORE_LIMIT);
+        base_games
+    } else {
+        base_games.extend(extras);
+        base_games.truncate(PER_STORE_LIMIT);
+        base_games
+    }
+}
+
+fn ubisoft_algolia_creds(client: &Client) -> Result<(String, String), String> {
+    if let Some(creds) = UBISOFT_ALGOLIA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return Ok(creds);
+    }
+    let response = client
+        .get("https://store.ubisoft.com/us/search?q=&lang=en_US")
+        .timeout(REQUEST_TIMEOUT)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Ubisoft store page unavailable: {e}"))?;
+    let bytes = util::read_limited(response, RESPONSE_LIMIT)
+        .map_err(|e| e.to_string())?
+        .ok_or("Ubisoft store page too large")?;
+    let html = String::from_utf8_lossy(&bytes);
+    let key = html
+        .split_once("apiKey: \"")
+        .and_then(|(_, s)| s.split('"').next())
+        .filter(|s| !s.is_empty())
+        .ok_or("Ubisoft search key missing")?
+        .to_owned();
+    let app = html
+        .split_once("appId: \"")
+        .and_then(|(_, s)| s.split('"').next())
+        .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric()))
+        .ok_or("Ubisoft search app ID missing")?
+        .to_owned();
+    *UBISOFT_ALGOLIA.lock().unwrap_or_else(|e| e.into_inner()) = Some((app.clone(), key.clone()));
+    Ok((app, key))
+}
+
+fn search_ubisoft(client: &Client, query: &str) -> Result<Vec<RawCandidate>, String> {
+    let (app, key) = ubisoft_algolia_creds(client)?;
+    let url = format!(
+        "https://{}-dsn.algolia.net/1/indexes/production__us_ubisoft__products__en_US__best_sellers?query={}&hitsPerPage=24&facetFilters=%5B%22product_type%3AGames%22%5D",
+        app.to_lowercase(),
+        catalog::encode(query)
+    );
+    let response = client
+        .get(&url)
+        .timeout(REQUEST_TIMEOUT)
+        .header("X-Algolia-Application-Id", &app)
+        .header("X-Algolia-API-Key", &key)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Ubisoft search failed: {e}"))?;
+    let bytes = util::read_limited(response, RESPONSE_LIMIT)
+        .map_err(|e| e.to_string())?
+        .ok_or("Ubisoft search response too large")?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "Invalid Ubisoft response")?;
+    Ok(parse_ubisoft_search(&value))
+}
+
+fn parse_ubisoft_search(value: &Value) -> Vec<RawCandidate> {
+    let Some(hits) = value["hits"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for hit in hits {
+        if out.len() >= PER_STORE_LIMIT {
+            break;
+        }
+        if hit["product_type"].as_str().is_some_and(|t| t != "Games") {
+            continue;
+        }
+        let Some(id) = hit["objectID"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(title) = hit["name"]
+            .as_str()
+            .or_else(|| hit["title"].as_str())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        let platform = hit["Platform"].as_str().unwrap_or("");
+        let windows_supported = platform.is_empty()
+            || platform.to_ascii_lowercase().contains("pc")
+            || platform.to_ascii_lowercase().contains("windows");
+
+        let mut game = catalog::entry("ubisoft", id, title, vec![], "store:ubisoft");
+        game.in_library = false;
+        game.is_game = Some(true);
+        game.client = "Ubisoft Connect".into();
+        game.cover = hit["image_link"]
+            .as_str()
+            .filter(|u| u.starts_with("https://"))
+            .map(str::to_owned);
+        if let Some(url) = hit["url"].as_str().filter(|u| !u.is_empty()) {
+            let full = if url.starts_with("https://") {
+                url.to_owned()
+            } else if url.starts_with('/') {
+                format!("https://store.ubisoft.com{url}")
+            } else {
+                format!("https://store.ubisoft.com/{url}")
+            };
+            game.store_page = Some(catalog::url("Ubisoft Connect", full));
+        }
+
+        let is_free = hit["Free_offer"].as_bool().unwrap_or(false);
+        let current = hit["price"]["USD"].as_f64();
+        let default_price = hit["default_price"].as_f64();
+        let promo = hit["promotion_percentage"]
+            .as_u64()
+            .filter(|p| *p > 0)
+            .map(|p| p.min(99) as u8);
+        let price = if is_free {
+            Some(StorePrice {
+                formatted: "Free".into(),
+                original: None,
+                discount_percent: None,
+                is_free: true,
+            })
+        } else {
+            current.map(|amount| {
+                let original = default_price
+                    .filter(|orig| *orig > amount + 0.01)
+                    .map(|orig| format_float_price(orig, "USD"));
+                StorePrice {
+                    formatted: format_float_price(amount, "USD"),
+                    original,
+                    discount_percent: promo,
+                    is_free: amount <= 0.004,
+                }
+            })
+        };
+
+        let coming_soon = hit["comingSoon"].as_bool().unwrap_or(false)
+            || hit["preorder"].as_bool().unwrap_or(false);
+
+        out.push(RawCandidate {
+            game,
+            price,
+            coming_soon,
+            windows_supported,
+            linux_native: false,
+        });
+    }
+    out
+}
+
+fn search_wargaming(query: &str) -> Vec<RawCandidate> {
+    const CATALOG: [(&str, &str, &str, &str); 4] = [
+        (
+            "WOT.NA.PRODUCTION",
+            "World of Tanks",
+            "https://worldoftanks.com/en/game/",
+            "1407200",
+        ),
+        (
+            "WOWS.NA.PRODUCTION",
+            "World of Warships",
+            "https://worldofwarships.com/en/content/game/",
+            "552990",
+        ),
+        (
+            "WOWP.NA.PRODUCTION",
+            "World of Warplanes",
+            "https://worldofwarplanes.com/en/game/",
+            "790710",
+        ),
+        (
+            "WOTB.NA.PRODUCTION",
+            "World of Tanks Blitz",
+            "https://wotblitz.com/en/",
+            "444200",
+        ),
+    ];
+    let lower = query.to_lowercase();
+    CATALOG
+        .into_iter()
+        .filter(|(_, title, _, _)| lower.is_empty() || title.to_lowercase().contains(&lower))
+        .map(|(id, title, store_url, steam_id)| {
+            let mut game = catalog::entry("wargaming", id, title, vec![], "store:wargaming");
+            game.in_library = false;
+            game.is_game = Some(true);
+            game.client = "Wargaming Game Center".into();
+            game.cover = Some(format!(
+                "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{steam_id}/library_600x900_2x.jpg"
+            ));
+            game.store_page = Some(catalog::url("Wargaming Game Center", store_url.into()));
+            RawCandidate {
+                game,
+                price: Some(StorePrice {
+                    formatted: "Free".into(),
+                    original: None,
+                    discount_percent: None,
+                    is_free: true,
+                }),
+                coming_soon: false,
+                windows_supported: true,
+                linux_native: false,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::FerestreTest;
+
+    fn empty_context(host_os: Os) -> EligibilityContext<'static> {
+        EligibilityContext {
+            host_os,
+            owned_by_key: HashMap::new(),
+            owned_by_title: HashMap::new(),
+            game_pass_ids: HashSet::new(),
+            game_pass_titles: HashSet::new(),
+            detected_providers: HashSet::from([ProviderId::Steam, ProviderId::Xbox]),
+            proton_ratings: HashMap::new(),
+            xbox_steam_editions: HashMap::new(),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+
+    #[test]
+    fn eligibility_checks_ownership_game_pass_console_only_and_os_compatibility() {
+        let mut ctx = empty_context(Os::Linux);
+        ctx.owned_by_title
+            .insert(catalog::title_key("Hades"), "Steam".into());
+        ctx.proton_ratings.insert(1091500, Tier::Gold);
+        ctx.proton_ratings.insert(999999, Tier::Borked);
+
+        let owned_elsewhere = catalog::entry("epic", "hades-epic", "Hades", vec![], "store:epic");
+        let res = evaluate_eligibility(&owned_elsewhere, false, true, false, None, &ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::AlreadyOwned);
+        assert!(!res.can_purchase);
+        assert!(res.headline.contains("Steam"));
+
+        let mut gp = catalog::entry("xbox", "9MVXMVT8ZKWC", "Minecraft", vec![], "store:xbox");
+        gp.game_pass = true;
+        gp.ferestre_pc_package = true;
+        let res = evaluate_eligibility(&gp, false, true, false, None, &ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::IncludedInGamePass);
+        assert!(res.can_purchase);
+
+        let mut console_only =
+            catalog::entry("xbox", "9CONSOLEONLY", "Console Exclusive", vec![], "store:xbox");
+        console_only.xbox_console_only = true;
+        let res = evaluate_eligibility(&console_only, false, false, false, None, &ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::Unavailable);
+        assert!(!res.can_purchase);
+
+        let mut unsupported_xbox =
+            catalog::entry("xbox", "9UNSUPP00000", "UWP Game", vec![], "store:xbox");
+        unsupported_xbox.ferestre_unsupported_package = true;
+        let res = evaluate_eligibility(&unsupported_xbox, false, true, false, None, &ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::Incompatible);
+        assert!(!res.can_purchase);
+
+        let mut verified_xbox =
+            catalog::entry("xbox", "9VERIFIED000", "Verified Xbox", vec![], "store:xbox");
+        verified_xbox.ferestre_pc_package = true;
+        verified_xbox.ferestre_test = Some(FerestreTest {
+            state: FerestreState::Playable,
+            last_verified: Some("2026-01-01".into()),
+            summary: None,
+        });
+        let res = evaluate_eligibility(&verified_xbox, false, true, false, None, &ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::Eligible);
+        assert!(res.can_purchase);
+
+        let steam_gold = catalog::entry("steam", "1091500", "Cyberpunk 2077", vec![], "store:steam");
+        let res = evaluate_eligibility(&steam_gold, false, true, false, None, &ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::Eligible);
+        assert!(res.headline.contains("Gold"));
+
+        let steam_borked = catalog::entry("steam", "999999", "Anticheat Game", vec![], "store:steam");
+        let res = evaluate_eligibility(&steam_borked, false, true, false, None, &ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::Incompatible);
+        assert!(!res.can_purchase);
+
+        let win_ctx = empty_context(Os::Windows);
+        let res = evaluate_eligibility(&steam_borked, false, true, false, None, &win_ctx);
+        assert_eq!(res.verdict, EligibilityVerdict::Eligible);
+        assert!(res.can_purchase);
+    }
+
+    #[test]
+    fn store_parsers_extract_prices_covers_and_metadata() {
+        let steam = parse_steam_search(&json!({
+            "items": [{
+                "type": "app",
+                "id": 1091500,
+                "name": "Cyberpunk 2077",
+                "price": {"currency": "USD", "initial": 5999, "final": 1799},
+                "platforms": {"windows": true, "linux": false}
+            }]
+        }));
+        assert_eq!(steam.len(), 1);
+        assert_eq!(steam[0].price.as_ref().unwrap().formatted, "$17.99");
+        assert_eq!(steam[0].price.as_ref().unwrap().discount_percent, Some(70));
+        assert!(steam[0].windows_supported && !steam[0].linux_native);
+
+        let epic = parse_epic_search(
+            &json!({
+                "data": {"Catalog": {"searchStore": {"elements": [{
+                    "title": "Alan Wake 2",
+                    "id": "offer-1",
+                    "catalogNs": {"mappings": [{"pageSlug": "alan-wake-2"}]},
+                    "keyImages": [{"type": "OfferImageTall", "url": "https://cdn1.epicgames.com/tall.jpg"}],
+                    "price": {"totalPrice": {"originalPrice": 4999, "discountPrice": 2499, "currencyCode": "USD", "fmtPrice": {"originalPrice": "$49.99", "discountPrice": "$24.99"}}},
+                    "prePurchase": false
+                }]}}}
+            }),
+            "epic_v2",
+        );
+        assert_eq!(epic.len(), 1);
+        assert_eq!(epic[0].game.store, "epic_v2");
+        assert_eq!(epic[0].price.as_ref().unwrap().formatted, "$24.99");
+        assert_eq!(epic[0].price.as_ref().unwrap().discount_percent, Some(50));
+
+        let ubisoft = parse_ubisoft_search(&json!({
+            "hits": [
+                {"objectID": "dlc1", "name": "R6 Credits", "product_type": "DLCs"},
+                {"objectID": "game1", "name": "Assassin's Creed Mirage", "product_type": "Games", "Platform": "PC (Digital)", "url": "/us/mirage/game1.html", "image_link": "https://store.ubisoft.com/mirage.jpg", "price": {"USD": 24.99}, "default_price": 49.99, "promotion_percentage": 50}
+            ]
+        }));
+        assert_eq!(ubisoft.len(), 1);
+        assert_eq!(ubisoft[0].game.title, "Assassin's Creed Mirage");
+        assert_eq!(ubisoft[0].price.as_ref().unwrap().formatted, "$24.99");
+        assert_eq!(ubisoft[0].price.as_ref().unwrap().discount_percent, Some(50));
+
+        let wg = search_wargaming("ships");
+        assert_eq!(wg.len(), 1);
+        assert_eq!(wg[0].game.title, "World of Warships");
+        assert!(wg[0].price.as_ref().unwrap().is_free);
+    }
+
+    #[test]
+    fn deduplicates_epic_and_epic_v2_when_both_enabled() {
+        let stores = vec!["steam".into(), "epic".into(), "epic_v2".into()];
+        assert_eq!(
+            deduplicate_store_targets(&stores),
+            vec!["steam".to_string(), "epic_v2".to_string()]
+        );
+        assert_eq!(
+            deduplicate_store_targets(&["epic".into()]),
+            vec!["epic".to_string()]
+        );
+    }
+}

@@ -165,9 +165,10 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
     let start = row.saturating_sub(if up { 8 } else { 2 }) * this.columns;
     let end = ((row + rows + if up { 2 } else { 8 }) * this.columns).min(this.visible.len());
     this.artwork_cache.viewport = Some((first, after));
+    let active_games = this.active_games();
     let mut foreground: HashSet<_> = this.visible[first..after]
         .iter()
-        .map(|i| this.games[*i].key.clone())
+        .filter_map(|i| active_games.get(*i).map(|g| g.key.clone()))
         .collect();
     foreground.extend(
         this.downloads_visible
@@ -181,7 +182,7 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
         .iter()
         .copied()
         .collect();
-    for (index, game) in this.games.iter().enumerate() {
+    for (index, game) in active_games.iter().enumerate() {
         if this.downloads_visible.contains(&game.source.key) {
             keep.insert(index);
         }
@@ -192,14 +193,19 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
         .unwrap_or_default()
         .iter()
         .enumerate()
-        .map(|(offset, i)| (this.games[*i].key.clone(), start + offset))
+        .filter_map(|(offset, i)| active_games.get(*i).map(|g| (g.key.clone(), start + offset)))
         .collect();
     for key in &this.downloads_visible {
         wanted
             .entry(Arc::<str>::from(key.as_str()))
             .or_insert(first);
     }
-    for (index, game) in this.games.iter_mut().enumerate() {
+    let games = if this.in_store_mode() {
+        &mut this.store_games
+    } else {
+        &mut this.games
+    };
+    for (index, game) in games.iter_mut().enumerate() {
         if !keep.contains(&index) && (game.card_poster.is_some() || game.poster.is_some()) {
             game.poster = None;
             game.card_poster = None;
@@ -300,26 +306,31 @@ fn request_prioritized(
     foreground: bool,
     cx: &mut Context<Launcher>,
 ) {
-    let game = &this.games[index];
-    if this.closing
-        || game.card_poster.is_some()
-        || this.artwork_pending.contains_key(&game.source.key)
-    {
-        return;
-    }
-    let cache_key = key(&game.source, CardShape::Source);
+    let (game_key, cache_key, fallback_applies, source) = {
+        let Some(game) = this.active_games().get(index) else {
+            return;
+        };
+        if this.closing
+            || game.card_poster.is_some()
+            || this.artwork_pending.contains_key(&game.source.key)
+        {
+            return;
+        }
+        (
+            game.source.key.clone(),
+            key(&game.source, CardShape::Source),
+            raesir_backend::artwork::fallback_applies(&game.source),
+            game.source.clone(),
+        )
+    };
     if let Some(ready) = this.artwork_cache.get(&cache_key) {
         apply(this, index, ready, cx);
         return;
     }
-    if this.artwork_attempted.contains(&game.source.key) {
+    if this.artwork_attempted.contains(&game_key) {
         return;
     }
-    let lane = if prepared(
-        &this.backend.cache,
-        &cache_key,
-        raesir_backend::artwork::fallback_applies(&game.source),
-    ) {
+    let lane = if prepared(&this.backend.cache, &cache_key, fallback_applies) {
         Lane::Disk
     } else {
         Lane::Download
@@ -354,8 +365,6 @@ fn request_prioritized(
     {
         return;
     }
-    let source = game.source.clone();
-    let game_key = source.key.clone();
     this.artwork_attempted.insert(game_key.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     this.artwork_pending.insert(
@@ -413,7 +422,7 @@ fn request_prioritized(
                     this.artwork_cache.downloads += 1;
                 }
                 this.artwork_cache.insert(cache_key.clone(), ready.clone());
-                if let Some(index) = this.games.iter().position(|game| {
+                if let Some(index) = this.active_games().iter().position(|game| {
                     game.source.key == game_key && game.source.cover == source.cover
                 }) {
                     apply(this, index, ready, cx);
@@ -436,31 +445,36 @@ fn request_prioritized(
 }
 
 fn apply(this: &mut Launcher, index: usize, ready: Ready, cx: &mut Context<Launcher>) {
-    let game = &mut this.games[index];
-    if let Some(poster) = ready.poster.clone() {
-        game.poster = Some(poster);
-    }
-    game.card_poster = Some(ready.card);
-    if !game.background_checked || game.background.is_none() {
-        game.background = Some(ready.background.clone());
-    }
-    if game.title == game.source.id
-        && let Some(title) = ready.title
-        && title != game.title
-    {
-        game.title = title;
-        let launcher = cx.weak_entity();
-        cx.defer(move |cx| {
-            launcher
-                .update(cx, |launcher, cx| launcher.refresh_title_matches(cx))
-                .ok();
-        });
-    }
+    let game_key = {
+        let Some(game) = this.active_games_mut().get_mut(index) else {
+            return;
+        };
+        if let Some(poster) = ready.poster.clone() {
+            game.poster = Some(poster);
+        }
+        game.card_poster = Some(ready.card);
+        if !game.background_checked || game.background.is_none() {
+            game.background = Some(ready.background.clone());
+        }
+        if game.title == game.source.id
+            && let Some(title) = ready.title
+            && title != game.title
+        {
+            game.title = title;
+            let launcher = cx.weak_entity();
+            cx.defer(move |cx| {
+                launcher
+                    .update(cx, |launcher, cx| launcher.refresh_title_matches(cx))
+                    .ok();
+            });
+        }
+        game.source.key.clone()
+    };
     if let Some(page) = &this.details
         && let Some(poster) = ready.poster
     {
         page.update(cx, |page, cx| {
-            page.update_cover(&game.source.key, poster, ready.background, cx)
+            page.update_cover(&game_key, poster, ready.background, cx)
         });
     }
 }

@@ -214,7 +214,9 @@ impl Launcher {
                             if let Some(report) = report {
                                 this.apply_report(report, cx);
                             }
-                            if setup != FerestreSetup::UpdateCli
+                            if setup == FerestreSetup::SignOut && matches!(result, Ok(())) {
+                                this.notice("Signed out of Xbox.".into(), cx);
+                            } else if setup != FerestreSetup::UpdateCli
                                 && let Err(error) = result
                             {
                                 this.notice(error, cx);

@@ -13,6 +13,7 @@ pub(crate) enum ProviderAction {
     Install,
     Uninstall,
     SignIn,
+    SignOut,
 }
 
 impl ProviderAction {
@@ -21,6 +22,7 @@ impl ProviderAction {
             Self::Install => "Installing…",
             Self::Uninstall => "Uninstalling…",
             Self::SignIn => "Signing in…",
+            Self::SignOut => "Signing out…",
         }
     }
 }
@@ -51,7 +53,12 @@ impl Launcher {
             .is_some_and(|i| visible_stores.len() <= 1 || !visible_stores.contains(&i))
         {
             self.store = None;
+            self.store_search_key = None;
             self.filter(cx);
+        } else if self.in_store_mode() {
+            self.store_search_key = None;
+            self.trigger_store_search(0, cx);
+            cx.notify();
         } else {
             cx.notify();
         }
@@ -191,6 +198,33 @@ impl Launcher {
         cx.notify();
     }
 
+    pub(crate) fn sign_out_epic_v2(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.provider_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sign_out_epic_v2() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.provider_task = None;
+                match result {
+                    Ok(report) => {
+                        this.apply_report(report, cx);
+                        this.notice("Signed out of Epic Games Launcher v2.".into(), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.provider_task = Some((ProviderId::EpicV2, ProviderAction::SignOut, task));
+        cx.notify();
+    }
+
     pub(crate) fn uninstall_provider(&mut self, id: ProviderId, cx: &mut Context<Self>) {
         if self.closing || self.provider_task.is_some() {
             return;
@@ -277,6 +311,7 @@ impl Launcher {
                             let row_action = if id == ProviderId::Xbox {
                                 xbox_action.map(|action| match action {
                                     FerestreSetup::SignIn => ProviderAction::SignIn,
+                                    FerestreSetup::SignOut => ProviderAction::SignOut,
                                     FerestreSetup::UninstallCli => ProviderAction::Uninstall,
                                     _ => ProviderAction::Install,
                                 })
@@ -418,41 +453,78 @@ impl Launcher {
                                                     )
                                                 })
                                                 .when(can_sign_in, |d| {
-                                                    let sign_in_label = if row_action
+                                                    let signed_in = status.signed_in == Some(true);
+                                                    let button_label = if row_action
                                                         == Some(ProviderAction::SignIn)
                                                     {
                                                         ProviderAction::SignIn.label()
+                                                    } else if row_action
+                                                        == Some(ProviderAction::SignOut)
+                                                    {
+                                                        ProviderAction::SignOut.label()
+                                                    } else if signed_in {
+                                                        "Sign out"
                                                     } else {
                                                         "Sign in"
                                                     };
+                                                    let button_id = if signed_in {
+                                                        ("provider-sign-out", idx)
+                                                    } else {
+                                                        ("provider-sign-in", idx)
+                                                    };
                                                     d.child(
-                                                        text_button(
-                                                            ("provider-sign-in", idx),
-                                                            sign_in_label,
-                                                        )
-                                                        .bg(if status.signed_in == Some(false) {
-                                                            rgba(0x9ff4bc22)
-                                                        } else {
-                                                            rgba(0xffffff12)
-                                                        })
-                                                        .when(!busy, |d| {
-                                                            d.on_click(cx.listener(
-                                                                move |this, _, _, cx| match id {
-                                                                    ProviderId::EpicV2 => {
-                                                                        this.sign_in_epic_v2(
-                                                                            None, cx,
-                                                                        );
-                                                                    }
-                                                                    ProviderId::Xbox => {
-                                                                        this.configure_ferestre(
-                                                                            FerestreSetup::SignIn,
-                                                                            cx,
-                                                                        );
-                                                                    }
-                                                                    _ => {}
-                                                                },
-                                                            ))
-                                                        }),
+                                                        text_button(button_id, button_label)
+                                                            .bg(if signed_in {
+                                                                rgba(0xff6b6b33)
+                                                            } else {
+                                                                rgba(0x9ff4bc22)
+                                                            })
+                                                            .when(signed_in, |d| {
+                                                                d.text_color(rgb(0xffb4b4))
+                                                            })
+                                                            .when(!busy, |d| {
+                                                                d.on_click(cx.listener(
+                                                                    move |this, _, _, cx| match (
+                                                                        id, signed_in,
+                                                                    ) {
+                                                                        (
+                                                                            ProviderId::EpicV2,
+                                                                            true,
+                                                                        ) => {
+                                                                            this.sign_out_epic_v2(
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        (
+                                                                            ProviderId::EpicV2,
+                                                                            false,
+                                                                        ) => {
+                                                                            this.sign_in_epic_v2(
+                                                                                None, cx,
+                                                                            );
+                                                                        }
+                                                                        (
+                                                                            ProviderId::Xbox,
+                                                                            true,
+                                                                        ) => {
+                                                                            this.configure_ferestre(
+                                                                                FerestreSetup::SignOut,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        (
+                                                                            ProviderId::Xbox,
+                                                                            false,
+                                                                        ) => {
+                                                                            this.configure_ferestre(
+                                                                                FerestreSetup::SignIn,
+                                                                                cx,
+                                                                            );
+                                                                        }
+                                                                        _ => {}
+                                                                    },
+                                                                ))
+                                                            }),
                                                     )
                                                 })
                                                 .when(!status.detected, |d| {

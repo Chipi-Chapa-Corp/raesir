@@ -226,6 +226,34 @@ pub fn has_account(custom_path: Option<&Path>) -> bool {
     !account_stamps(custom_path).is_empty()
 }
 
+pub fn sign_out(custom_path: Option<&Path>) -> Result<(), String> {
+    if cfg!(target_os = "linux") {
+        let _ = inspector::sign_out();
+    }
+    for dir in profile_dirs(custom_path) {
+        sign_out_in_profile(&dir)?;
+    }
+    Ok(())
+}
+
+fn sign_out_in_profile(dir: &Path) -> Result<(), String> {
+    let auth_dir = dir.join("auth");
+    if auth_dir.is_dir() {
+        fs::remove_dir_all(&auth_dir)
+            .map_err(|err| format!("Could not clear Epic v2 auth at {}: {err}", auth_dir.display()))?;
+    }
+    let accounts_dir = dir.join("cache/prod/account");
+    if accounts_dir.is_dir() {
+        fs::remove_dir_all(&accounts_dir).map_err(|err| {
+            format!(
+                "Could not clear Epic v2 account cache at {}: {err}",
+                accounts_dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
 pub fn spawn_launcher(install: &LauncherInstall, extra_args: &[&str]) -> Result<Child, String> {
     spawn_launcher_with_env(install, extra_args, &[])
 }
@@ -577,6 +605,22 @@ mod tests {
         server.join().unwrap();
         assert!(err.contains("valid Linux AppImage"), "{err}");
         assert_eq!(managed_binary_in(data.path()), None);
+    }
+
+    #[test]
+    fn sign_out_in_profile_clears_auth_and_account_cache_only() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("auth")).unwrap();
+        fs::create_dir_all(dir.path().join("cache/prod/account/abc")).unwrap();
+        fs::write(dir.path().join("auth/token.json"), "{}").unwrap();
+        fs::write(dir.path().join("cache/prod/account/abc/library-cache.json"), "{}").unwrap();
+        fs::write(dir.path().join("installations.jsonl"), "installed-game\n").unwrap();
+
+        sign_out_in_profile(dir.path()).unwrap();
+
+        assert!(!dir.path().join("auth").exists());
+        assert!(!dir.path().join("cache/prod/account").exists());
+        assert!(dir.path().join("installations.jsonl").is_file());
     }
 
     #[test]

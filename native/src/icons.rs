@@ -66,6 +66,7 @@ pub fn assets() -> AssetRegistry {
         asset!("back", "adwaita/go-previous-symbolic.svg"),
         asset!("sync", "adwaita/arrows-circle-rotated-symbolic.svg"),
         asset!("all", "adwaita/view-grid-symbolic.svg"),
+        asset!("app-grid", "adwaita/view-app-grid-symbolic.svg"),
         asset!("wallet", "adwaita/wallet-symbolic.svg"),
         asset!("game-pass", "game-pass.svg"),
         asset!("installed", "adwaita/document-save-symbolic.svg"),

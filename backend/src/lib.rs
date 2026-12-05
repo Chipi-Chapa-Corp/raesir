@@ -30,6 +30,7 @@ pub mod steam;
 pub mod steam_control;
 pub mod steam_ipc;
 pub mod storage;
+pub mod store_search;
 pub mod util;
 mod vdf;
 mod xbox_store;
