@@ -120,7 +120,7 @@ struct Launcher {
     compatibility: compatibility::Ratings,
     games: Vec<Game>,
     store_games: Vec<Game>,
-    store_offers: HashMap<String, raesir_backend::store_search::StoreItem>,
+    store_listings: HashMap<String, raesir_backend::store_search::StoreListing>,
     store_loading: bool,
     store_error: Option<String>,
     store_search_task: Option<Task<()>>,
@@ -273,7 +273,7 @@ impl Launcher {
             compatibility: compatibility::Ratings::default(),
             games: vec![],
             store_games: vec![],
-            store_offers: HashMap::new(),
+            store_listings: HashMap::new(),
             store_loading: false,
             store_error: None,
             store_search_task: None,
@@ -357,7 +357,7 @@ impl Launcher {
             self.store_loading = false;
             self.store_error = None;
             self.store_games.clear();
-            self.store_offers.clear();
+            self.store_listings.clear();
             self.matching_games.clear();
             self.visible.clear();
             self.reset_rows();
@@ -393,11 +393,11 @@ impl Launcher {
                 match result {
                     Ok(response) => {
                         this.store_games.clear();
-                        this.store_offers.clear();
-                        for item in response.items {
-                            let key = item.game.key.clone();
-                            if let Some(game) = Game::new(item.game.clone()) {
-                                this.store_offers.insert(key, item);
+                        this.store_listings.clear();
+                        for listing in response.listings {
+                            let key = listing.primary.key.clone();
+                            if let Some(game) = Game::new(listing.primary.clone()) {
+                                this.store_listings.insert(key, listing);
                                 this.store_games.push(game);
                             }
                         }
@@ -417,7 +417,7 @@ impl Launcher {
                     Err(error) => {
                         this.store_error = Some(error);
                         this.store_games.clear();
-                        this.store_offers.clear();
+                        this.store_listings.clear();
                         if this.in_store_mode() {
                             this.matching_games.clear();
                             this.visible.clear();
@@ -745,9 +745,9 @@ impl Launcher {
 
     fn card(&self, i: usize, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let g = &self.active_games()[i];
-        let store_offer = self
+        let store_listing = self
             .in_store_mode()
-            .then(|| self.store_offers.get(&g.source.key))
+            .then(|| self.store_listings.get(&g.source.key))
             .flatten();
         let scope = self.library_scope();
         let installed = g.installed(scope, self.host);
@@ -805,91 +805,215 @@ impl Launcher {
         let show_modded = modded && working.is_none() && play_button.is_none();
         let store_buy_url = (!has_primary)
             .then(|| {
-                store_offer.and_then(|_| match g.source.store_page.as_ref().map(|a| &a.target) {
-                    Some(raesir_backend::model::ActionTarget::Url { url }) => Some(url.clone()),
-                    _ => None,
+                store_listing.and_then(|listing| {
+                    listing
+                        .offers
+                        .iter()
+                        .find_map(|offer| match offer.game.store_page.as_ref().map(|a| &a.target) {
+                            Some(raesir_backend::model::ActionTarget::Url { url }) => {
+                                Some(url.clone())
+                            }
+                            _ => None,
+                        })
                 })
             })
             .flatten();
-        let store_buy_tip = store_offer.map(|offer| {
-            let store_name = raesir_backend::store_search::store_display_name(&g.source.store);
-            if let Some(price) = &offer.price {
+        let store_buy_tip = store_listing.and_then(|listing| {
+            let offer = listing.offers.first()?;
+            let store_name =
+                raesir_backend::store_search::store_display_name(&offer.game.store);
+            Some(if offer.owned_on_store {
+                format!("Owned on {store_name}")
+            } else if let Some(price) = &offer.price {
                 if price.is_free {
                     format!("Get free on {store_name}")
                 } else {
-                    format!("Buy on {store_name} · {}", price.formatted)
+                    format!("View on {store_name} · {}", price.formatted)
                 }
             } else {
-                format!("Open on {store_name}")
-            }
+                format!("View on {store_name}")
+            })
         });
-        let store_badge = store_offer.map(|offer| {
-            use raesir_backend::store_search::EligibilityVerdict::*;
-            let (glyph, color) = match offer.eligibility.verdict {
-                Eligible | IncludedInGamePass => ("check", 0x9ff4bc),
-                AlreadyOwned => ("check", 0x68d4ff),
-                Caution => ("warning", 0xf6d48b),
-                Incompatible | Unavailable => ("close", 0xff9c9c),
-            };
-            let tip = format!(
-                "{}\n{}",
-                offer.eligibility.headline, offer.eligibility.detail
-            );
-            let discount = offer
-                .price
-                .as_ref()
-                .and_then(|p| p.discount_percent)
-                .map(|pct| format!("-{pct}%"));
-            let price_text = offer.price.as_ref().map(|p| p.formatted.clone());
-            (glyph, color, tip, discount, price_text)
+        let store_rows = store_listing.map(|listing| {
+            listing
+                .offers
+                .iter()
+                .map(|offer| {
+                    let store_icon = STORES
+                        .iter()
+                        .copied()
+                        .find(|s| *s == offer.game.store)
+                        .unwrap_or(STORES[g.store]);
+                    let compat = self
+                        .compatibility
+                        .status(&offer.game, &offer.game.title, self.host)
+                        .and_then(|status| Some((status.badge?, status.label)));
+                    let discount = offer
+                        .price
+                        .as_ref()
+                        .and_then(|p| p.discount_percent)
+                        .map(|pct| format!("-{pct}%"));
+                    let price_text = offer
+                        .price
+                        .as_ref()
+                        .map(|p| p.formatted.clone())
+                        .or_else(|| offer.owned_on_store.then(|| "Owned".into()));
+                    let tip = format!(
+                        "{}\n{}",
+                        offer.eligibility.headline, offer.eligibility.detail
+                    );
+                    (store_icon, compat, discount, price_text, offer.owned_on_store, tip)
+                })
+                .collect::<Vec<_>>()
         });
-        let dimmed = if let Some(offer) = store_offer {
-            matches!(
-                offer.eligibility.verdict,
-                raesir_backend::store_search::EligibilityVerdict::Incompatible
-                    | raesir_backend::store_search::EligibilityVerdict::Unavailable
-            )
+        let dimmed = if let Some(listing) = store_listing {
+            !listing.offers.is_empty()
+                && listing.offers.iter().all(|offer| {
+                    matches!(
+                        offer.eligibility.verdict,
+                        raesir_backend::store_search::EligibilityVerdict::Incompatible
+                            | raesir_backend::store_search::EligibilityVerdict::Unavailable
+                    )
+                })
         } else {
             !installed_here
         };
         let badges = div()
             .absolute()
             .inset_0()
-            .child(
-                div()
-                    .absolute()
-                    .top(rems(0.5))
-                    .left(rems(0.5))
-                    .flex()
-                    .items_center()
-                    .gap(rems(0.3))
-                    .child(
-                        div()
-                            .size(rems(1.9))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(rgba(0x101010b3))
-                            .child(icon(STORES[g.store])),
-                    )
-                    .when_some(compatibility_icon, |d, (badge, reason)| {
-                        d.child(
+            .when_some(store_rows, |d, rows| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(rems(0.5))
+                        .left(rems(0.5))
+                        .right(rems(0.5))
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.35))
+                        .children(rows.into_iter().enumerate().map(
+                            |(row_idx, (store_icon, compat, discount, price_text, owned, tip))| {
+                                div()
+                                    .flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(rems(0.35))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(rems(0.3))
+                                            .child(
+                                                div()
+                                                    .size(rems(1.9))
+                                                    .rounded_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .bg(rgba(0x101010b3))
+                                                    .child(icon(store_icon)),
+                                            )
+                                            .when_some(compat, |d, (badge, reason)| {
+                                                d.child(
+                                                    div()
+                                                        .id((
+                                                            "store-row-compat",
+                                                            i * 16 + row_idx,
+                                                        ))
+                                                        .size(rems(1.9))
+                                                        .rounded_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .bg(rgba(0x101010b3))
+                                                        .child(badge.icon().size(rems(1.4)))
+                                                        .tooltip(move |_, cx| {
+                                                            cx.new(|_| {
+                                                                crate::header::Tooltip(
+                                                                    reason.into(),
+                                                                )
+                                                            })
+                                                            .into()
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                                    .when(discount.is_some() || price_text.is_some(), |d| {
+                                        d.child(
+                                            div()
+                                                .id(("store-row-price", i * 16 + row_idx))
+                                                .h(rems(1.9))
+                                                .px(rems(0.55))
+                                                .gap(rems(0.35))
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .bg(rgba(0x101010cc))
+                                                .text_size(rems(0.85))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .when_some(discount, |d, pct| {
+                                                    d.child(div().text_color(rgb(0x9ff4bc)).child(pct))
+                                                })
+                                                .when_some(price_text, |d, text| {
+                                                    d.child(
+                                                        div()
+                                                            .text_color(if owned {
+                                                                rgb(0x9ff4bc)
+                                                            } else {
+                                                                rgb(0xf0f8f3)
+                                                            })
+                                                            .child(text),
+                                                    )
+                                                })
+                                                .tooltip(move |_, cx| {
+                                                    cx.new(|_| crate::header::Tooltip(tip.clone()))
+                                                        .into()
+                                                }),
+                                        )
+                                    })
+                            },
+                        )),
+                )
+            })
+            .when(store_listing.is_none(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(rems(0.5))
+                        .left(rems(0.5))
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.3))
+                        .child(
                             div()
-                                .id(("linux-compatibility", i))
                                 .size(rems(1.9))
                                 .rounded_full()
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .bg(rgba(0x101010b3))
-                                .child(badge.icon().size(rems(1.4)))
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| crate::header::Tooltip(reason.into())).into()
-                                }),
+                                .child(icon(STORES[g.store])),
                         )
-                    }),
-            )
+                        .when_some(compatibility_icon, |d, (badge, reason)| {
+                            d.child(
+                                div()
+                                    .id(("linux-compatibility", i))
+                                    .size(rems(1.9))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgba(0x101010b3))
+                                    .child(badge.icon().size(rems(1.4)))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| crate::header::Tooltip(reason.into())).into()
+                                    }),
+                            )
+                        }),
+                )
+            })
             .when(g.source.game_pass, |d| {
                 let overlap = width * CARD_POSTER_RATIO * CARD_TITLE_OVERLAP;
                 d.child(
@@ -910,36 +1034,7 @@ impl Launcher {
                         }),
                 )
             })
-            .when_some(store_badge, |d, (glyph, color, tip, discount, price_text)| {
-                d.child(
-                    div()
-                        .id(("store-offer-badge", i))
-                        .absolute()
-                        .top(rems(0.5))
-                        .right(rems(0.5))
-                        .h(rems(1.9))
-                        .px(rems(0.55))
-                        .gap(rems(0.35))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(0x101010cc))
-                        .text_size(rems(0.85))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .when_some(discount, |d, pct| {
-                            d.child(div().text_color(rgb(0x9ff4bc)).child(pct))
-                        })
-                        .when_some(price_text, |d, text| {
-                            d.child(div().text_color(rgb(0xf0f8f3)).child(text))
-                        })
-                        .child(icon(glyph).size(rems(1.05)).text_color(rgb(color)))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| crate::header::Tooltip(tip.clone())).into()
-                        }),
-                )
-            })
-            .when(!duplicate_systems.is_empty() && store_offer.is_none(), |d| {
+            .when(!duplicate_systems.is_empty() && store_listing.is_none(), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1264,7 +1359,25 @@ impl Render for Launcher {
                     .copied()
                     .collect();
                 for &i in &indices {
-                    compatibility::request(this, i, cx);
+                    if this.in_store_mode() {
+                        let offers: Vec<_> = this
+                            .store_games
+                            .get(i)
+                            .and_then(|g| this.store_listings.get(&g.source.key))
+                            .map(|listing| {
+                                listing
+                                    .offers
+                                    .iter()
+                                    .map(|o| (o.game.clone(), o.game.title.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (game, title) in offers {
+                            compatibility::request_game(this, &game, &title, cx);
+                        }
+                    } else {
+                        compatibility::request(this, i, cx);
+                    }
                     artwork::request(this, i, cx);
                 }
                 div()

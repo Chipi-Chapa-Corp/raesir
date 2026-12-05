@@ -172,14 +172,25 @@ pub fn request(this: &mut Launcher, index: usize, cx: &mut Context<Launcher>) {
     let Some(game) = this.active_games().get(index) else {
         return;
     };
-    if this
-        .compatibility
-        .needs_xbox_edition(&game.source, &game.title)
-    {
-        request_xbox(this, game.source.id.clone(), game.title.clone(), cx);
+    let source = game.source.clone();
+    let title = game.title.clone();
+    request_game(this, &source, &title, cx);
+}
+
+pub fn request_game(
+    this: &mut Launcher,
+    game: &LibraryGame,
+    title: &str,
+    cx: &mut Context<Launcher>,
+) {
+    if this.host != Os::Linux || this.closing || !this.compatibility.can_request() {
         return;
     }
-    if let Some(id) = app_id(&game.source) {
+    if this.compatibility.needs_xbox_edition(game, title) {
+        request_xbox(this, game.id.clone(), title.to_owned(), cx);
+        return;
+    }
+    if let Some(id) = app_id(game) {
         request_steam(this, id, cx);
     }
 }
@@ -198,10 +209,29 @@ fn request_steam(this: &mut Launcher, id: u32, cx: &mut Context<Launcher>) {
             this.compatibility.pending.remove(&id);
             this.compatibility.by_app.insert(id, result);
             let steam_key = format!("steam:{id}");
-            if let Some(offer) = this.store_offers.get(&steam_key).cloned() {
-                let updated = this.backend.refine_store_eligibility(&offer, result);
-                if let Some(entry) = this.store_offers.get_mut(&steam_key) {
-                    entry.eligibility = updated;
+            let updates: Vec<(String, usize, raesir_backend::store_search::PurchaseEligibility)> =
+                this.store_listings
+                    .iter()
+                    .flat_map(|(listing_key, listing)| {
+                        listing
+                            .offers
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, offer)| offer.game.key == steam_key)
+                            .map(|(idx, offer)| {
+                                (
+                                    listing_key.clone(),
+                                    idx,
+                                    this.backend.refine_store_eligibility(offer, result),
+                                )
+                            })
+                    })
+                    .collect();
+            for (listing_key, idx, eligibility) in updates {
+                if let Some(listing) = this.store_listings.get_mut(&listing_key)
+                    && let Some(offer) = listing.offers.get_mut(idx)
+                {
+                    offer.eligibility = eligibility;
                 }
             }
             if should_resort_visible(
@@ -212,7 +242,8 @@ fn request_steam(this: &mut Launcher, id: u32, cx: &mut Context<Launcher>) {
                 this.update_visible_matches();
             }
             if let Some(page) = &this.details
-                && app_id(page.read(cx).game()) == Some(id)
+                && (app_id(page.read(cx).game()) == Some(id)
+                    || page.read(cx).has_store_offer_key(&steam_key))
             {
                 page.update(cx, |page, cx| page.update_compatibility(this, cx));
             }

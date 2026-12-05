@@ -58,13 +58,20 @@ pub struct StoreItem {
     pub coming_soon: bool,
     pub windows_supported: bool,
     pub linux_native: bool,
+    pub owned_on_store: bool,
     pub eligibility: PurchaseEligibility,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StoreListing {
+    pub primary: LibraryGame,
+    pub offers: Vec<StoreItem>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchResponse {
     pub query: String,
-    pub items: Vec<StoreItem>,
+    pub listings: Vec<StoreListing>,
     pub warnings: Vec<String>,
 }
 
@@ -175,7 +182,7 @@ pub fn search(
     if stores.is_empty() {
         return SearchResponse {
             query: trimmed.to_owned(),
-            items: Vec::new(),
+            listings: Vec::new(),
             warnings: Vec::new(),
         };
     }
@@ -255,6 +262,12 @@ pub fn search(
         {
             candidate.game.game_pass = true;
         }
+        let exact_key = (
+            candidate.game.store.clone(),
+            candidate.game.id.to_ascii_uppercase(),
+        );
+        let owned_on_store = (candidate.game.in_library && !candidate.game.game_pass_only)
+            || context.owned_by_key.contains_key(&exact_key);
         let eligibility = evaluate_eligibility(
             &candidate.game,
             candidate.coming_soon,
@@ -269,15 +282,111 @@ pub fn search(
             coming_soon: candidate.coming_soon,
             windows_supported: candidate.windows_supported,
             linux_native: candidate.linux_native,
+            owned_on_store,
             eligibility,
         });
     }
 
+    let listings = group_store_items(items, host_os);
+
     SearchResponse {
         query: trimmed.to_owned(),
-        items,
+        listings,
         warnings,
     }
+}
+
+fn store_group_key(game: &LibraryGame) -> String {
+    let mut key = catalog::title_key(&game.title);
+    for suffix in ["standardedition", "forwindows", "windowsedition", "pcedition"] {
+        if let Some(stripped) = key.strip_suffix(suffix)
+            && !stripped.is_empty()
+        {
+            key = stripped.to_owned();
+            break;
+        }
+    }
+    if key.is_empty() {
+        game.key.clone()
+    } else if game.is_demo {
+        format!("{key}\0demo")
+    } else {
+        key
+    }
+}
+
+fn store_order(store: &str) -> usize {
+    match store {
+        "steam" => 0,
+        "epic" => 1,
+        "epic_v2" => 2,
+        "ea" => 3,
+        "ubisoft" => 4,
+        "xbox" => 5,
+        "wargaming" => 6,
+        _ => 7,
+    }
+}
+
+fn installed_on_host(game: &LibraryGame, host_os: Os) -> bool {
+    host_os != Os::Unknown
+        && game
+            .installations
+            .iter()
+            .any(|i| i.os == host_os && matches!(i.state.as_str(), "installed" | "external"))
+}
+
+fn group_store_items(items: Vec<StoreItem>, host_os: Os) -> Vec<StoreListing> {
+    let mut groups: Vec<(String, Vec<StoreItem>)> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    for item in items {
+        let key = store_group_key(&item.game);
+        if let Some(&idx) = index_by_key.get(&key) {
+            let offers = &mut groups[idx].1;
+            if let Some(existing) = offers.iter_mut().find(|o| o.game.store == item.game.store) {
+                if item.owned_on_store && !existing.owned_on_store {
+                    *existing = item;
+                }
+            } else {
+                offers.push(item);
+            }
+        } else {
+            let idx = groups.len();
+            index_by_key.insert(key.clone(), idx);
+            groups.push((key, vec![item]));
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|(_, mut offers)| {
+            offers.sort_by_key(|o| {
+                (
+                    !installed_on_host(&o.game, host_os),
+                    !o.owned_on_store,
+                    store_order(&o.game.store),
+                )
+            });
+            let primary_idx = offers
+                .iter()
+                .position(|o| installed_on_host(&o.game, host_os))
+                .or_else(|| offers.iter().position(|o| o.owned_on_store))
+                .or_else(|| offers.iter().position(|o| o.game.cover.is_some()))
+                .unwrap_or(0);
+            let mut primary = offers[primary_idx].game.clone();
+            if primary.cover.is_none() {
+                primary.cover = offers.iter().find_map(|o| o.game.cover.clone());
+            }
+            primary.game_pass = offers.iter().any(|o| o.game.game_pass);
+            if primary.install.is_none() {
+                if let Some(donor) = offers.iter().find(|o| o.game.install.is_some()) {
+                    primary.install = donor.game.install.clone();
+                }
+            }
+            StoreListing { primary, offers }
+        })
+        .collect()
 }
 
 pub fn refine_eligibility_with_proton(
@@ -1728,5 +1837,45 @@ mod tests {
             deduplicate_store_targets(&["epic".into()]),
             vec!["epic".to_string()]
         );
+    }
+
+    #[test]
+    fn groups_same_game_across_platforms_into_one_listing_preserving_per_store_ownership() {
+        let ctx = empty_context(Os::Linux);
+        let mk = |store: &str, id: &str, title: &str, price: &str, owned: bool, gp: bool| {
+            let mut game = catalog::entry(store, id, title, vec![], &format!("store:{store}"));
+            game.game_pass = gp;
+            game.in_library = owned;
+            StoreItem {
+                eligibility: evaluate_eligibility(&game, false, true, false, None, &ctx),
+                game,
+                price: Some(StorePrice {
+                    formatted: price.into(),
+                    original: None,
+                    discount_percent: None,
+                    is_free: false,
+                }),
+                coming_soon: false,
+                windows_supported: true,
+                linux_native: false,
+                owned_on_store: owned,
+            }
+        };
+        let listings = group_store_items(
+            vec![
+                mk("steam", "1091500", "Cyberpunk 2077", "$17.99", false, false),
+                mk("epic_v2", "cp77-epic", "Cyberpunk 2077", "$59.99", false, false),
+                mk("xbox", "9BX3M8L83BBR", "Cyberpunk 2077", "$17.99", true, true),
+                mk("xbox", "9ULTIMATE000", "Cyberpunk 2077: Ultimate Edition", "$31.99", false, false),
+            ],
+            Os::Linux,
+        );
+        assert_eq!(listings.len(), 2);
+        assert_eq!(listings[0].offers.len(), 3);
+        assert_eq!(listings[0].offers[0].game.store, "xbox");
+        assert!(listings[0].offers[0].owned_on_store);
+        assert!(!listings[0].offers[1].owned_on_store);
+        assert!(listings[0].primary.game_pass);
+        assert_eq!(listings[1].offers.len(), 1);
     }
 }

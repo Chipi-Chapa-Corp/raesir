@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 pub struct DetailsPage {
     game: LibraryGame,
-    store_offer: Option<raesir_backend::store_search::StoreItem>,
+    store_offers: Vec<raesir_backend::store_search::StoreItem>,
     mod_context: Option<ModContext>,
     _mod_subscription: Option<Subscription>,
     download_progress: Option<raesir_backend::steam_control::Progress>,
@@ -101,7 +101,7 @@ impl DetailsPage {
     ) -> Self {
         Self {
             game: source,
-            store_offer: None,
+            store_offers: Vec::new(),
             download_progress,
             play_button: None,
             compatibility: None,
@@ -566,10 +566,11 @@ impl Launcher {
         let Some(game) = self.active_games().iter().find(|g| g.source.key == key) else {
             return;
         };
-        let store_offer = self
+        let store_offers = self
             .in_store_mode()
-            .then(|| self.store_offers.get(key).cloned())
-            .flatten();
+            .then(|| self.store_listings.get(key).map(|l| l.offers.clone()))
+            .flatten()
+            .unwrap_or_default();
         let mut source = game.source.clone();
         source.title.clone_from(&game.title);
         let poster = game.poster.clone();
@@ -600,7 +601,7 @@ impl Launcher {
                 download_progress,
                 cx,
             );
-            page.store_offer = store_offer;
+            page.store_offers = store_offers;
             page
         });
         page.update(cx, |page, cx| {
@@ -652,19 +653,21 @@ impl DetailsPage {
         &self.game
     }
 
+    pub(crate) fn has_store_offer_key(&self, key: &str) -> bool {
+        self.store_offers.iter().any(|offer| offer.game.key == key)
+    }
+
     pub(crate) fn update_compatibility(&mut self, launcher: &Launcher, cx: &mut Context<Self>) {
         let status = launcher
             .compatibility
             .status(&self.game, &self.game.title, launcher.host);
         let mut changed = status != self.compatibility;
         self.compatibility = status;
-        if let Some(offer) = self.store_offer.as_ref() {
-            let tier = launcher.compatibility.steam_tier(&self.game);
+        for offer in &mut self.store_offers {
+            let tier = launcher.compatibility.steam_tier(&offer.game);
             let refined = self.backend.refine_store_eligibility(offer, tier);
             if refined != offer.eligibility {
-                if let Some(offer) = self.store_offer.as_mut() {
-                    offer.eligibility = refined;
-                }
+                offer.eligibility = refined;
                 changed = true;
             }
         }
@@ -1564,172 +1567,161 @@ impl DetailsPage {
                 detail_badges = Some(badges);
             }
         }
-        let eligibility_panel = self.store_offer.as_ref().map(|offer| {
+        let store_offer_cards = (!self.store_offers.is_empty()).then(|| {
             use raesir_backend::store_search::EligibilityVerdict::*;
-            let (border, accent, glyph) = match offer.eligibility.verdict {
-                Eligible => (rgba(0x9ff4bc55), rgb(0x9ff4bc), "check"),
-                IncludedInGamePass => (rgba(0x9ff4bc55), rgb(0x9ff4bc), "game-pass"),
-                AlreadyOwned => (rgba(0x68d4ff55), rgb(0x68d4ff), "check"),
-                Caution => (rgba(0xf6d48b55), rgb(0xf6d48b), "warning"),
-                Incompatible | Unavailable => (rgba(0xff9c9c55), rgb(0xff9c9c), "close"),
-            };
-            let buy_url = info
-                .and_then(|v| v.store_url.clone())
-                .or_else(|| match self.game.store_page.as_ref().map(|a| &a.target) {
-                    Some(raesir_backend::model::ActionTarget::Url { url }) => Some(url.clone()),
-                    _ => None,
-                });
-            let store_name = raesir_backend::store_search::store_display_name(&self.game.store);
-            let show_price_outside = matches!(
-                offer.eligibility.verdict,
-                AlreadyOwned | Incompatible | Unavailable
-            );
-            let buy_label = match (offer.eligibility.verdict, offer.price.as_ref()) {
-                (AlreadyOwned | Incompatible | Unavailable, _) => format!("View on {store_name}"),
-                (_, Some(price)) if price.is_free => format!("Get free · {store_name}"),
-                (_, Some(price)) => format!("Buy {} · {store_name}", price.formatted),
-                (_, None) => format!("Buy on {store_name}"),
-            };
-            let primary_buy = matches!(
-                offer.eligibility.verdict,
-                Eligible | IncludedInGamePass
-            );
-            let caution_buy = offer.eligibility.verdict == Caution;
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(rems(0.9))
-                .px(rems(1.1))
-                .py(rems(0.85))
-                .rounded(rems(1.15))
-                .bg(rgba(0x101010b3))
-                .border_1()
-                .border_color(border)
-                .child(
+                .flex_col()
+                .gap(rems(0.55))
+                .children(self.store_offers.iter().enumerate().map(|(idx, offer)| {
+                    let store_name =
+                        raesir_backend::store_search::store_display_name(&offer.game.store);
+                    let store_icon = client_icon(&offer.game.client, &offer.game.store);
+                    let unavailable = matches!(
+                        offer.eligibility.verdict,
+                        Incompatible | Unavailable
+                    );
+                    let (label, label_color) = if offer.owned_on_store {
+                        (format!("Owned on {store_name}"), rgb(0x9ff4bc))
+                    } else if unavailable {
+                        (
+                            format!("{} · {store_name}", offer.eligibility.headline),
+                            rgb(0xff9c9c),
+                        )
+                    } else {
+                        (format!("Buy on {store_name}"), rgb(0xf0f8f3))
+                    };
+                    let buy_url = match offer.game.store_page.as_ref().map(|a| &a.target) {
+                        Some(raesir_backend::model::ActionTarget::Url { url }) => {
+                            Some(url.clone())
+                        }
+                        _ => (offer.game.key == self.game.key)
+                            .then(|| info.and_then(|v| v.store_url.clone()))
+                            .flatten(),
+                    };
+                    let primary_view = !offer.owned_on_store && !unavailable;
+                    let tip = format!(
+                        "{}\n{}",
+                        offer.eligibility.headline, offer.eligibility.detail
+                    );
+                    let price_meta = offer.price.as_ref().map(|p| {
+                        (
+                            p.discount_percent.map(|pct| format!("-{pct}%")),
+                            p.original.clone(),
+                            p.formatted.clone(),
+                        )
+                    });
                     div()
+                        .id(("details-store-offer", idx))
                         .flex()
+                        .flex_wrap()
                         .items_center()
-                        .gap(rems(0.75))
-                        .min_w_0()
-                        .flex_1()
-                        .child(icon(glyph).size(rems(1.4)).text_color(accent))
+                        .justify_between()
+                        .gap(rems(0.9))
+                        .px(rems(1.1))
+                        .py(rems(0.7))
+                        .rounded(rems(1.1))
+                        .bg(rgba(0x101010b3))
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(rems(0.15))
+                                .items_center()
+                                .gap(rems(0.65))
                                 .min_w_0()
+                                .child(icon(store_icon))
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(accent)
-                                        .child(offer.eligibility.headline.clone()),
+                                        .text_color(label_color)
+                                        .child(label),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.95))
-                                        .text_color(rgb(0xd4e2da))
-                                        .whitespace_normal()
-                                        .child(offer.eligibility.detail.clone()),
-                                ),
-                        ),
-                )
-                .when_some(buy_url, |d, url| {
-                    let price_meta = offer.price.as_ref().and_then(|p| {
-                        let discount = p.discount_percent.map(|pct| format!("-{pct}%"));
-                        let original = p.original.clone();
-                        let current = show_price_outside.then(|| p.formatted.clone());
-                        (discount.is_some() || original.is_some() || current.is_some())
-                            .then_some((discount, original, current))
-                    });
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(rems(0.5))
-                            .when_some(price_meta, |d, (discount, original, current)| {
-                                d.when_some(discount, |d, pct| {
-                                    d.child(
-                                        div()
-                                            .px(rems(0.45))
-                                            .py(rems(0.2))
-                                            .rounded_full()
-                                            .bg(rgba(0x9ff4bc28))
-                                            .text_size(rems(0.9))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0x9ff4bc))
-                                            .child(pct),
-                                    )
-                                })
-                                .when_some(original, |d, orig| {
-                                    d.child(
-                                        div()
-                                            .text_size(rems(0.95))
-                                            .text_color(rgb(0x9fb2a8))
-                                            .line_through()
-                                            .child(orig),
-                                    )
-                                })
-                                .when_some(current, |d, curr| {
-                                    d.child(
+                                .when(offer.game.game_pass, |d| {
+                                    d.child(icon("game-pass").size(rems(1.3)))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .gap(rems(0.55))
+                                .when_some(price_meta, |d, (discount, original, current)| {
+                                    d.when_some(discount, |d, pct| {
+                                        d.child(
+                                            div()
+                                                .px(rems(0.45))
+                                                .py(rems(0.18))
+                                                .rounded_full()
+                                                .bg(rgba(0x9ff4bc28))
+                                                .text_size(rems(0.9))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0x9ff4bc))
+                                                .child(pct),
+                                        )
+                                    })
+                                    .when_some(original, |d, orig| {
+                                        d.child(
+                                            div()
+                                                .text_size(rems(0.95))
+                                                .text_color(rgb(0x9fb2a8))
+                                                .line_through()
+                                                .child(orig),
+                                        )
+                                    })
+                                    .child(
                                         div()
                                             .text_size(rems(1.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xf0f8f3))
-                                            .child(curr),
+                                            .child(current),
                                     )
                                 })
-                            })
-                            .child(
-                                div()
-                                    .id("details-buy")
-                                    .px(rems(1.05))
-                                    .py(rems(0.55))
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(if primary_buy {
-                                        rgba(0xdcece4f2)
-                                    } else if caution_buy {
-                                        rgba(0xf6d48b33)
-                                    } else {
-                                        rgba(0xffffff1a)
-                                    })
-                                    .text_color(if primary_buy {
-                                        rgb(0x181c1a)
-                                    } else if caution_buy {
-                                        rgb(0xf6d48b)
-                                    } else {
-                                        rgb(0xf0f8f3)
-                                    })
-                                    .hover(|s| {
-                                        s.bg(if primary_buy {
-                                            rgba(0xf0f8f3ff)
-                                        } else if caution_buy {
-                                            rgba(0xf6d48b48)
-                                        } else {
-                                            rgba(0xffffff2c)
-                                        })
-                                    })
-                                    .child(buy_label)
-                                    .on_click(move |_, _, cx| {
-                                        if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
-                                            cx.open_url(&url);
-                                        }
-                                    }),
-                            ),
-                    )
-                })
+                                .when_some(buy_url, |d, url| {
+                                    d.child(
+                                        div()
+                                            .id(("details-view-store", idx))
+                                            .px(rems(0.95))
+                                            .py(rems(0.45))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .bg(if primary_view {
+                                                rgba(0xdcece4f2)
+                                            } else {
+                                                rgba(0xffffff1a)
+                                            })
+                                            .text_color(if primary_view {
+                                                rgb(0x181c1a)
+                                            } else {
+                                                rgb(0xf0f8f3)
+                                            })
+                                            .hover(|s| {
+                                                s.bg(if primary_view {
+                                                    rgba(0xf0f8f3ff)
+                                                } else {
+                                                    rgba(0xffffff2c)
+                                                })
+                                            })
+                                            .child(format!("View on {store_name}"))
+                                            .on_click(move |_, _, cx| {
+                                                if std::env::var_os("RAESIR_DISABLE_ACTIONS")
+                                                    .is_none()
+                                                {
+                                                    cx.open_url(&url);
+                                                }
+                                            }),
+                                    )
+                                }),
+                        )
+                }))
         });
         meta = meta
             .child(title)
             .when(show_mods || show_primary || show_modded, |d| {
                 d.child(actions)
             })
-            .children(eligibility_panel)
+            .children(store_offer_cards)
             .when_some(action_error, |d, error| {
                 d.child(
                     div()
@@ -1817,7 +1809,7 @@ impl Render for DetailsPage {
         let back = header::back_button("details-back")
             .child(if mod_back.is_some() {
                 "Mods"
-            } else if self.store_offer.is_some() {
+            } else if !self.store_offers.is_empty() {
                 "Store"
             } else {
                 "Library"
