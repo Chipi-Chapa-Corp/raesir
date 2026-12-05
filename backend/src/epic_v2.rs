@@ -238,13 +238,16 @@ pub fn spawn_launcher_with_env(
     let mut command = match install {
         LauncherInstall::Binary { path, .. } => {
             if in_flatpak() {
-                let mut cmd = Command::new("flatpak-spawn");
-                cmd.arg("--host");
-                if needs_extract_and_run(path) {
-                    cmd.arg("--env=APPIMAGE_EXTRACT_AND_RUN=1");
-                }
-                for (k, v) in extra_env {
-                    cmd.arg(format!("--env={k}={v}"));
+                let mut cmd = Command::new("/app/bin/host-command");
+                let needs_env = needs_extract_and_run(path) || !extra_env.is_empty();
+                if needs_env {
+                    cmd.arg("env");
+                    if needs_extract_and_run(path) {
+                        cmd.arg("APPIMAGE_EXTRACT_AND_RUN=1");
+                    }
+                    for (k, v) in extra_env {
+                        cmd.arg(format!("{k}={v}"));
+                    }
                 }
                 cmd.arg(path);
                 cmd
@@ -261,8 +264,8 @@ pub fn spawn_launcher_with_env(
         }
         LauncherInstall::Flatpak { app_id } => {
             if in_flatpak() {
-                let mut cmd = Command::new("flatpak-spawn");
-                cmd.args(["--host", "flatpak", "run"]);
+                let mut cmd = Command::new("/app/bin/host-command");
+                cmd.args(["flatpak", "run"]);
                 for (k, v) in extra_env {
                     cmd.arg(format!("--env={k}={v}"));
                 }
@@ -356,13 +359,14 @@ pub fn action_for_uri(uri: &str, custom_path: Option<&Path>) -> GameAction {
             LauncherInstall::Binary { path, .. } => {
                 let program = path.to_string_lossy().into_owned();
                 if in_flatpak() {
-                    let mut args = vec!["--host".into()];
+                    let mut args = Vec::new();
                     if needs_extract_and_run(&path) {
-                        args.push("--env=APPIMAGE_EXTRACT_AND_RUN=1".into());
+                        args.push("env".into());
+                        args.push("APPIMAGE_EXTRACT_AND_RUN=1".into());
                     }
                     args.push(program);
                     args.push(uri.into());
-                    return catalog::command("Epic v2", "flatpak-spawn".into(), args);
+                    return catalog::command("Epic v2", "/app/bin/host-command".into(), args);
                 }
                 let mut action = catalog::command("Epic v2", program, vec![uri.into()]);
                 if needs_extract_and_run(&path)
@@ -376,14 +380,8 @@ pub fn action_for_uri(uri: &str, custom_path: Option<&Path>) -> GameAction {
                 if in_flatpak() {
                     return catalog::command(
                         "Epic v2",
-                        "flatpak-spawn".into(),
-                        vec![
-                            "--host".into(),
-                            "flatpak".into(),
-                            "run".into(),
-                            app_id.into(),
-                            uri.into(),
-                        ],
+                        "/app/bin/host-command".into(),
+                        vec!["flatpak".into(), "run".into(), app_id.into(), uri.into()],
                     );
                 }
                 return catalog::command(
