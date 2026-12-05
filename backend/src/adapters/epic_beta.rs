@@ -63,10 +63,16 @@ pub fn scan(scan: &mut Scan<'_>, custom_path: Option<&Path>) {
         let cache =
             discovery::json(&profile.path.join("cache/prod/catalog-cache.json")).unwrap_or_default();
         let accounts_dir = profile.path.join("cache/prod/account");
-        for account in discovery::children(&accounts_dir) {
+        let accounts_source = epic::key(&accounts_dir);
+        let accounts = discovery::children(&accounts_dir);
+        if profile.local && profile.path.is_dir() && accounts.is_empty() {
+            scan.verified.insert(accounts_source.clone());
+        }
+        for account in accounts {
             let library_path = account.join("library-cache.json");
             file(scan, &library_path, |scan| {
-                read_library(scan, &profile, &account, &cache, custom_path)
+                scan.verified.insert(accounts_source.clone());
+                read_library(scan, &profile, &account, &accounts_source, &cache, custom_path)
             });
         }
         let path = profile.path.join("installations.jsonl");
@@ -105,11 +111,11 @@ fn read_library(
     scan: &mut Scan<'_>,
     profile: &Location,
     account: &Path,
+    source: &str,
     cache: &serde_json::Value,
     custom_path: Option<&Path>,
 ) -> Result<(), String> {
     let library_path = account.join("library-cache.json");
-    let source = epic::key(&library_path);
     let data = discovery::json(&library_path)?;
     let availability =
         discovery::json(&account.join("platform-availability-cache.json")).unwrap_or_default();

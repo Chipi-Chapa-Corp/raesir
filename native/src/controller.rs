@@ -110,6 +110,13 @@ impl Launcher {
                 {
                     offer.game = crate::details::merge_store_game(&offer.game, updated);
                     offer.owned_on_store = offer.game.in_library && !offer.game.game_pass_only;
+                } else if offer.owned_on_store {
+                    offer.owned_on_store = false;
+                    offer.game.in_library = false;
+                    offer.game.install = None;
+                    offer.game.launch = None;
+                    offer.game.uninstall = None;
+                    offer.game.installations.clear();
                 }
             }
         }
@@ -174,6 +181,13 @@ impl Launcher {
             }
         })
         .detach();
+    }
+
+    pub(crate) fn refresh_store_search_if_active(&mut self, cx: &mut Context<Self>) {
+        self.store_search_key = None;
+        if self.in_store_mode() {
+            self.trigger_store_search(0, cx);
+        }
     }
 
     pub fn configure_ferestre(
@@ -247,6 +261,7 @@ impl Launcher {
                         Ok((report, result)) => {
                             if let Some(report) = report {
                                 this.apply_report(report, cx);
+                                this.refresh_store_search_if_active(cx);
                             }
                             if setup == FerestreSetup::SignOut && matches!(result, Ok(())) {
                                 this.notice("Signed out of Xbox.".into(), cx);

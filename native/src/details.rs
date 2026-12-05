@@ -1850,6 +1850,14 @@ impl DetailsPage {
                 offer.game = merge_store_game(&offer.game, updated);
                 offer.owned_on_store = offer.game.in_library && !offer.game.game_pass_only;
                 changed = true;
+            } else if offer.owned_on_store {
+                offer.owned_on_store = false;
+                offer.game.in_library = false;
+                offer.game.install = None;
+                offer.game.launch = None;
+                offer.game.uninstall = None;
+                offer.game.installations.clear();
+                changed = true;
             }
         }
         if changed {

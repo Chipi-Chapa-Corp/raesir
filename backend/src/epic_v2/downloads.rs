@@ -147,7 +147,15 @@ pub fn ensure_api(custom_path: Option<&Path>) -> Result<ApiEndpoint, String> {
         return Ok(api);
     }
     if cfg!(target_os = "linux") {
-        let mut session = epic_v2::inspector::ensure_hidden_session(custom_path)?;
+        let (mut session, reused) = epic_v2::inspector::ensure_hidden_session_state(custom_path)?;
+        if reused
+            && discover_api(custom_path).is_none_or(|api| !is_alive(&client, &api))
+        {
+            std::thread::sleep(Duration::from_millis(400));
+            if discover_api(custom_path).is_none_or(|api| !is_alive(&client, &api)) {
+                session = epic_v2::inspector::restart_hidden_session(&mut session, custom_path)?;
+            }
+        }
         let deadline = Instant::now() + STARTUP_TIMEOUT;
         while Instant::now() < deadline {
             session.hide_window();
@@ -326,6 +334,15 @@ fn enqueue_install(
     }
     if status == 401 || status == 403 {
         return Err(Error::EpicV2SignInRequired.message().into());
+    }
+    if let Some(reason) = body
+        .get("message")
+        .or_else(|| body.get("error"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Err(format!("Epic Games Launcher v2: {reason}"));
     }
     Err(format!(
         "Epic Games Launcher v2 rejected the install request (HTTP {status})"

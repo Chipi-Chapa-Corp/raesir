@@ -319,6 +319,13 @@ impl Launcher {
             key == raesir_backend::ferestre::RUNTIME_JOB
                 || self.games.iter().any(|game| &game.source.key == key)
         });
+        if let Some(pending) = &self.pending_action
+            && !progress.contains_key(pending)
+            && let Some(existing) = self.download_operations.get(pending)
+            && existing.phase == Phase::Starting
+        {
+            progress.insert(pending.clone(), existing.clone());
+        }
         // A poll started before the popup closed can still return its old failure.
         self.download_failures_dismissed
             .retain(|key, seen| progress.get(key).is_none_or(|current| current == seen));

@@ -367,12 +367,16 @@ impl Session {
 }
 
 pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, String> {
+    ensure_hidden_session_state(custom_path).map(|(session, _)| session)
+}
+
+pub fn ensure_hidden_session_state(custom_path: Option<&Path>) -> Result<(Session, bool), String> {
     let mem_port = *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(port) = mem_port
         && let Ok(mut session) = Session::connect(port)
     {
         session.hide_window();
-        return Ok(session);
+        return Ok((session, true));
     }
 
     if let Some(port) = load_saved_port()
@@ -381,7 +385,7 @@ pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, Stri
     {
         *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
         session.hide_window();
-        return Ok(session);
+        return Ok((session, true));
     }
 
     match discover_running_launcher() {
@@ -389,7 +393,7 @@ pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, Stri
             if let Ok(mut session) = Session::connect(port) {
                 save_port(port);
                 session.hide_window();
-                return Ok(session);
+                return Ok((session, true));
             }
             return Err(
                 "Epic Games Launcher v2 is already running and its background inspector did not respond. Close it and retry."
@@ -446,7 +450,47 @@ pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, Stri
         session.hide_window();
         thread::sleep(Duration::from_millis(120));
     }
-    Ok(session)
+    Ok((session, false))
+}
+
+pub fn restart_hidden_session(
+    session: &mut Session,
+    custom_path: Option<&Path>,
+) -> Result<Session, String> {
+    let _ = session.eval_string(
+        "(() => { window.__raesirVis = 'pending'; window.__TAURI_INTERNALS__.invoke('plugin:window|is_visible', { label: 'main' }).then((v) => { window.__raesirVis = v ? 'visible' : 'hidden'; }).catch(() => { window.__raesirVis = 'hidden'; }); return 'ok'; })()",
+    );
+    let vis_deadline = Instant::now() + Duration::from_millis(800);
+    let mut visible = false;
+    while Instant::now() < vis_deadline {
+        if let Ok(state) = session.eval_string("window.__raesirVis || 'pending'")
+            && state != "pending"
+        {
+            visible = state == "visible";
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if visible {
+        return Err(
+            "Epic Games Launcher v2's local API is out of sync. Close Epic Games Launcher and retry."
+                .into(),
+        );
+    }
+    let old_port = *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = session.eval_string(
+        "(() => { try { window.__TAURI_INTERNALS__.invoke('quit_app'); } catch (_) {} return 'ok'; })()",
+    );
+    *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let exit_deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < exit_deadline {
+        let port_dead = old_port.is_none_or(|p| Session::connect(p).is_err());
+        if port_dead && discover_running_launcher() == RunningLauncher::NotRunning {
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    ensure_hidden_session(custom_path)
 }
 
 pub fn spawn_hidden(launcher: &LauncherInstall, port: u16) -> Result<(), String> {

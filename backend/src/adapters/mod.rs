@@ -112,9 +112,15 @@ fn retain(scan: &mut Scan<'_>, previous: &Report) {
         game.installations.retain(|i| {
             !core.contains(&(&i.library, &i.path)) && !scan.verified.contains(&i.library)
         });
+        let source_verified = scan.verified.contains(&old.source)
+            || (old.store == "epic_v2"
+                && scan.verified.iter().any(|verified| {
+                    old.source.starts_with(verified)
+                        && matches!(old.source.as_bytes().get(verified.len()), Some(b'/' | b'\\'))
+                }));
         let membership = old.in_library
             && !["steam", "epic", "ea"].contains(&old.source.as_str())
-            && !scan.verified.contains(&old.source);
+            && !source_verified;
         if game.installations.is_empty() && !membership {
             continue;
         }
@@ -233,6 +239,36 @@ mod tests {
         assert!(game.in_library);
         assert!(game.installations.is_empty());
         assert!(game.library.is_some());
+    }
+
+    #[test]
+    fn epic_v2_sign_out_clears_previous_account_membership_including_legacy_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join(".local/share/com.epicgames.eglv2");
+        let legacy_src = profile.join("cache/prod/account/acct-1/library-cache.json");
+        write(
+            &profile.join("cache/prod/catalog-cache.json"),
+            r#"{"items":{"item-1":{"item":{"title":"Fortnite","productSlug":"fortnite"}}}}"#,
+        );
+        write(
+            &legacy_src,
+            r#"{"items":[{"appId":{"namespaceId":"fn","itemId":"item-1","appName":"Fortnite"},"recordType":"APPLICATION","owned":true}]}"#,
+        );
+        let mut previous = report();
+        let mut scan1 = fixture(&previous, dir.path());
+        epic_beta::scan(&mut scan1, None);
+        assert_eq!(scan1.games.len(), 1);
+        let mut legacy_game = scan1.games[0].clone();
+        legacy_game.key = "epic_v2:LegacyApp".into();
+        legacy_game.id = "LegacyApp".into();
+        legacy_game.source = crate::epic::key(&legacy_src);
+        previous.catalog = vec![scan1.games[0].clone(), legacy_game];
+
+        fs::remove_dir_all(profile.join("cache/prod/account")).unwrap();
+        let mut scan2 = fixture(&previous, dir.path());
+        epic_beta::scan(&mut scan2, None);
+        retain(&mut scan2, &previous);
+        assert!(scan2.games.is_empty(), "{:?}", scan2.games);
     }
     #[test]
     fn xbox_imports_only_game_entitlements_and_uses_nexus_internal_id() {

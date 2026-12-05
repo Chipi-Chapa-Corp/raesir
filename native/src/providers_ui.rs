@@ -127,6 +127,7 @@ impl Launcher {
                         match result {
                             Ok(report) => {
                                 this.apply_report(report, cx);
+                                this.refresh_store_search_if_active(cx);
                                 this.notice("Epic Games Launcher v2 installed.".into(), cx);
                             }
                             Err(error) => this.notice(error, cx),
@@ -178,6 +179,7 @@ impl Launcher {
                     Ok((true, report)) => {
                         if let Some(report) = report {
                             this.apply_report(report, cx);
+                            this.refresh_store_search_if_active(cx);
                         }
                         if let Some(key) = retry_download {
                             this.control_download(key, true, cx);
@@ -213,6 +215,7 @@ impl Launcher {
                 match result {
                     Ok(report) => {
                         this.apply_report(report, cx);
+                        this.refresh_store_search_if_active(cx);
                         this.notice("Signed out of Epic Games Launcher v2.".into(), cx);
                     }
                     Err(error) => this.notice(error, cx),
@@ -243,6 +246,7 @@ impl Launcher {
                         match result {
                             Ok(report) => {
                                 this.apply_report(report, cx);
+                                this.refresh_store_search_if_active(cx);
                                 this.notice("Epic Games Launcher v2 uninstalled.".into(), cx);
                             }
                             Err(error) => this.notice(error, cx),
