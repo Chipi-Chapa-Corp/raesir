@@ -361,7 +361,13 @@ impl Session {
 
     pub fn hide_window(&mut self) {
         let _ = self.eval_string(
-            "(() => { try { window.__TAURI_INTERNALS__.invoke('plugin:window|hide', { label: 'main' }); } catch (_) {} return 'ok'; })()",
+            "(() => { try { window.__TAURI_INTERNALS__.invoke('plugin:window|hide', { label: 'main' }); } catch (_) {} try { window.__TAURI_INTERNALS__.invoke('plugin:window|hide', { label: 'toast-window' }); } catch (_) {} return 'ok'; })()",
+        );
+    }
+
+    pub fn suppress_toasts(&mut self) {
+        let _ = self.eval_string(
+            "(() => { try { window.__TAURI_INTERNALS__.invoke('patch_settings', { patch: { enableNotifications: false } }); } catch (_) {} try { window.__TAURI_INTERNALS__.invoke('plugin:window|hide', { label: 'toast-window' }); } catch (_) {} return 'ok'; })()",
         );
     }
 }
@@ -376,6 +382,7 @@ pub fn ensure_hidden_session_state(custom_path: Option<&Path>) -> Result<(Sessio
         && let Ok(mut session) = Session::connect(port)
     {
         session.hide_window();
+        session.suppress_toasts();
         return Ok((session, true));
     }
 
@@ -385,6 +392,7 @@ pub fn ensure_hidden_session_state(custom_path: Option<&Path>) -> Result<(Sessio
     {
         *INSPECTOR_PORT.lock().unwrap_or_else(|e| e.into_inner()) = Some(port);
         session.hide_window();
+        session.suppress_toasts();
         return Ok((session, true));
     }
 
@@ -393,6 +401,7 @@ pub fn ensure_hidden_session_state(custom_path: Option<&Path>) -> Result<(Sessio
             if let Ok(mut session) = Session::connect(port) {
                 save_port(port);
                 session.hide_window();
+                session.suppress_toasts();
                 return Ok((session, true));
             }
             return Err(
@@ -450,7 +459,69 @@ pub fn ensure_hidden_session_state(custom_path: Option<&Path>) -> Result<(Sessio
         session.hide_window();
         thread::sleep(Duration::from_millis(120));
     }
+    session.suppress_toasts();
     Ok((session, false))
+}
+
+pub fn install_game(
+    custom_path: Option<&Path>,
+    sandbox_id: &str,
+    item_id: &str,
+    artifact_id: &str,
+    install_dir: &str,
+) -> Result<(), String> {
+    let mut session = ensure_hidden_session(custom_path)?;
+    session.suppress_toasts();
+    let ns_json = serde_json::to_string(sandbox_id).map_err(|_| "Invalid Epic sandbox ID")?;
+    let item_json = serde_json::to_string(item_id).map_err(|_| "Invalid Epic item ID")?;
+    let app_json = serde_json::to_string(artifact_id).map_err(|_| "Invalid Epic app name")?;
+    let dir_json = serde_json::to_string(install_dir).map_err(|_| "Invalid install directory")?;
+    let script = format!(
+        r#"(() => {{
+            window.__raesirInstallState = 'pending';
+            (async () => {{
+                try {{
+                    await window.__TAURI_INTERNALS__.invoke('install_game', {{
+                        appId: {{ namespaceId: {ns_json}, itemId: {item_json}, appName: {app_json} }},
+                        installPath: {dir_json},
+                        selectedTags: null,
+                        secondaryActions: null,
+                        operationId: null,
+                        surface: 'library'
+                    }});
+                    window.__raesirInstallState = 'ok';
+                }} catch (e) {{
+                    const msg = typeof e === 'string'
+                        ? e
+                        : (e && typeof e === 'object' && e.message)
+                            ? String(e.message)
+                            : JSON.stringify(e);
+                    window.__raesirInstallState = 'err:' + msg;
+                }}
+            }})();
+            return 'started';
+        }})()"#
+    );
+    session.eval_string(&script)?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        session.hide_window();
+        let state = session
+            .eval_string("window.__raesirInstallState || 'pending'")
+            .unwrap_or_else(|_| "err:Epic Games Launcher v2 connection closed".into());
+        if state == "ok" {
+            return Ok(());
+        }
+        if let Some(err) = state.strip_prefix("err:") {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("auth") || lower.contains("not_authenticated") {
+                return Err(crate::steam_control::Error::EpicV2SignInRequired.message().into());
+            }
+            return Err(format!("Epic Games Launcher v2: {err}"));
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Err("Epic Games Launcher v2 install request timed out".into())
 }
 
 pub fn restart_hidden_session(

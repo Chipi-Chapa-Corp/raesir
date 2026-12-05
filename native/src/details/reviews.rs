@@ -783,7 +783,12 @@ impl DetailsPage {
                 .filter(|r| r.matches_filters(&since, recommendation))
                 .collect::<Vec<_>>();
             if matching.is_empty() {
-                content = content.child(panel().child(muted("No reviews match these filters.")));
+                let message = if data.is_some_and(|d| d.reviews.is_empty()) {
+                    "No written reviews available for this game."
+                } else {
+                    "No reviews match these filters."
+                };
+                content = content.child(panel().child(muted(message)));
             }
             content = content
                 .children(

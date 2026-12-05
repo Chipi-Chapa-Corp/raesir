@@ -423,6 +423,8 @@ fn parse_operation(value: &Value, bucket: &str, base_operation: Operation) -> Op
                 progress.controllable = auth_required;
                 progress.error = Some(if auth_required {
                     Error::EpicV2SignInRequired
+                } else if error_code.eq_ignore_ascii_case("PlatformUnavailable") {
+                    Error::PlatformUnavailable
                 } else if error_code.to_ascii_lowercase().contains("disk")
                     || error_code.to_ascii_lowercase().contains("space")
                 {
@@ -506,6 +508,48 @@ impl Manager {
             profiles.insert(0, api.profile.clone());
         }
         let target = resolve_target_in(&profiles, game)?;
+        if cfg!(target_os = "linux") {
+            epic_v2::inspector::install_game(
+                custom_path,
+                &target.sandbox_id,
+                &target.item_id,
+                &target.artifact_id,
+                &target.dir,
+            )?;
+            let op_id = local_http()
+                .ok()
+                .and_then(|client| api_get(&client, &api, "/operations").ok())
+                .and_then(|body| {
+                    ["running", "queued"].into_iter().find_map(|bucket| {
+                        body.get(bucket)
+                            .and_then(Value::as_array)
+                            .into_iter()
+                            .flatten()
+                            .find_map(|item| {
+                                let aid = item
+                                    .pointer("/request/body/actions/0/artifactId")
+                                    .and_then(Value::as_str)?;
+                                (aid == target.artifact_id)
+                                    .then(|| item.get("id").and_then(Value::as_str).map(str::to_owned))
+                                    .flatten()
+                            })
+                    })
+                });
+            self.jobs
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    game.key.clone(),
+                    Job {
+                        target,
+                        operation_id: op_id,
+                        progress: Progress::starting(operation),
+                        paused_by_user: false,
+                    },
+                );
+            self.save();
+            return Ok(());
+        }
         self.start_install_with_api(&api, &game.key, target, operation)
     }
 

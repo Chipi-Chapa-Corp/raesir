@@ -355,7 +355,7 @@ pub fn display_date(value: &str) -> String {
 
 fn path(game: &LibraryGame, root: &Path) -> PathBuf {
     let mut hash = DefaultHasher::new();
-    (4, &game.key, &game.title, "en-US").hash(&mut hash);
+    (5, &game.key, &game.title, "en-US").hash(&mut hash);
     root.join(format!("{:016x}.json", hash.finish()))
 }
 pub fn cached(game: &LibraryGame, root: &Path) -> Option<Details> {
@@ -599,6 +599,9 @@ pub fn enrich(
         if providers::steam(client, &id, &mut original, details.reviews.is_empty()).is_ok() {
             details.inherit_missing(original, game.store == "steam");
         }
+    }
+    if details.reviews.is_empty() && game.store != "xbox" && game.store != "steam" {
+        providers::xbox_reviews_by_title(client, &game.title, &mut details);
     }
     if !has_any_content(&details) {
         return Err(details

@@ -500,7 +500,7 @@ impl Launcher {
         } else if state.detail.is_some() || state.phase == Phase::Available {
             state.label()
         } else if let Some(error) = state.error {
-            error.message().into()
+            error.message_for(&game.source.store).into()
         } else if matches!(state.phase, Phase::Downloading | Phase::Installing)
             && let Some(percent) = state.percent
         {

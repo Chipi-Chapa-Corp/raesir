@@ -272,9 +272,15 @@ pub(super) fn xbox(client: &Client, game: &LibraryGame, out: &mut Details) -> Re
             }
         }
     }
+    fetch_xbox_reviews(client, &game.id, out, true);
+    out.sources.push("Microsoft Store".into());
+    Ok(())
+}
+
+fn fetch_xbox_reviews(client: &Client, product_id: &str, out: &mut Details, warn_on_error: bool) {
     let url = format!(
         "https://emerald.xboxservices.com/xboxcomfd/ratingsandreviews/summaryandreviews/{}?locale=en-US&orderBy=MostHelpful&itemCount=12&starFilter=NoFilter",
-        crate::catalog::encode(&game.id)
+        crate::catalog::encode(product_id)
     );
     let result = response(
         client
@@ -285,12 +291,38 @@ pub(super) fn xbox(client: &Client, game: &LibraryGame, out: &mut Details) -> Re
     .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()));
     match result {
         Ok(v) => parse_xbox_reviews(&v, out),
-        Err(_) => out
+        Err(_) if warn_on_error => out
             .warnings
             .push("Microsoft Store reviews could not be loaded.".into()),
+        Err(_) => {}
     }
-    out.sources.push("Microsoft Store".into());
-    Ok(())
+}
+
+pub(super) fn xbox_reviews_by_title(client: &Client, title: &str, out: &mut Details) {
+    let suggest_url = format!(
+        "https://www.microsoft.com/msstoreapiprod/api/autosuggest?market=en-US&clientId=7F27B536-CF6B-4C65-8638-A0F8CBDFCA65&sources=DCatAll-Products&filter=%2BClientType%3AStoreWeb&counts=10&query={}",
+        crate::catalog::encode(title)
+    );
+    let Ok(suggest) = get_json(client, &suggest_url) else {
+        return;
+    };
+    let product_id = array(&suggest, "ResultSets")
+        .iter()
+        .flat_map(|set| array(set, "Suggests"))
+        .find_map(|item| {
+            let item_title = text(item, "Title");
+            if !same_title(&item_title, title) {
+                return None;
+            }
+            array(item, "Metas")
+                .iter()
+                .find(|m| text(m, "Key") == "BigCatalogId")
+                .map(|m| text(m, "Value"))
+                .filter(|id| crate::xbox_store::product_id(id))
+        });
+    if let Some(id) = product_id {
+        fetch_xbox_reviews(client, &id, out, false);
+    }
 }
 fn parse_xbox(product: &Value, out: &mut Details) {
     if let Some(local) = array(product, "LocalizedProperties").first() {

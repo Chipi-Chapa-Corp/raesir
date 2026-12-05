@@ -46,25 +46,66 @@ pub enum Error {
     Network,
     Busy,
     Rejected,
+    PlatformUnavailable,
 }
 
 impl Error {
     pub fn message(self) -> &'static str {
-        match self {
-            Self::Unavailable => {
+        self.message_for("steam")
+    }
+
+    pub fn message_for(self, store: &str) -> &'static str {
+        match (self, store) {
+            (Self::Unavailable, "epic_v2") => {
+                "Epic Games Launcher v2 controls are unavailable. Open Epic Games Launcher v2 to manage this game."
+            }
+            (Self::Unavailable, "xbox") => "Xbox installation controls are unavailable right now.",
+            (Self::Unavailable, _) => {
                 "Steam's background installation controls are unavailable. Open Steam to manage this game."
             }
-            Self::SignedOut => "Sign in to the local Steam client, then try again.",
-            Self::XboxSignInRequired => "Sign in to Xbox again to continue.",
-            Self::EpicV2SignInRequired => "Sign in to Epic Games Launcher v2 to continue.",
-            Self::NotOwned => "This game is not available to the current Steam account.",
-            Self::Running => "Close the game before changing its installation.",
-            Self::Disk => {
+            (Self::SignedOut, "epic_v2") => "Sign in to Epic Games Launcher v2 to continue.",
+            (Self::SignedOut, "xbox") => "Sign in to Xbox again to continue.",
+            (Self::SignedOut, _) => "Sign in to the local Steam client, then try again.",
+            (Self::XboxSignInRequired, _) => "Sign in to Xbox again to continue.",
+            (Self::EpicV2SignInRequired, _) => "Sign in to Epic Games Launcher v2 to continue.",
+            (Self::NotOwned, "epic_v2") => {
+                "This game is not available to the current Epic Games account."
+            }
+            (Self::NotOwned, "xbox") => {
+                "This game is not available to the current Xbox account."
+            }
+            (Self::NotOwned, _) => "This game is not available to the current Steam account.",
+            (Self::Running, _) => "Close the game before changing its installation.",
+            (Self::Disk, "epic_v2") => {
+                "Epic Games Launcher v2 could not write the game files. Check free space and permissions."
+            }
+            (Self::Disk, "xbox") => {
+                "Xbox could not write the game files. Check free space and permissions."
+            }
+            (Self::Disk, _) => {
                 "Steam could not write the game files. Check the library's free space and permissions."
             }
-            Self::Network => "Steam could not connect. Check its connection, then try again.",
-            Self::Busy => "Steam is busy with this game. Wait for its current operation to finish.",
-            Self::Rejected => {
+            (Self::Network, "epic_v2") => {
+                "Epic Games Launcher v2 could not connect. Check your connection, then try again."
+            }
+            (Self::Network, "xbox") => {
+                "Xbox could not connect. Check your connection, then try again."
+            }
+            (Self::Network, _) => "Steam could not connect. Check its connection, then try again.",
+            (Self::Busy, "epic_v2") => {
+                "Epic Games Launcher v2 is busy with this game. Wait for its current operation to finish."
+            }
+            (Self::Busy, "xbox") => {
+                "Xbox is busy with this game. Wait for its current operation to finish."
+            }
+            (Self::Busy, _) => "Steam is busy with this game. Wait for its current operation to finish.",
+            (Self::PlatformUnavailable, "epic_v2") => {
+                "This game has no build available for this platform in Epic Games Launcher v2."
+            }
+            (Self::PlatformUnavailable, _) => "This game has no build available for this platform.",
+            (Self::Rejected, "epic_v2") => "Epic Games Launcher v2 could not complete this request.",
+            (Self::Rejected, "xbox") => "Xbox could not complete this request.",
+            (Self::Rejected, _) => {
                 "Steam could not complete this request. Check this game in Steam before retrying."
             }
         }
