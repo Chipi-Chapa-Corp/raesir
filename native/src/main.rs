@@ -125,6 +125,9 @@ struct Launcher {
     store_error: Option<String>,
     store_search_task: Option<Task<()>>,
     store_search_key: Option<(String, Vec<String>)>,
+    store_claim_task: Option<(String, Task<()>)>,
+    steam_claim_available: bool,
+    epic_v2_checkout_available: bool,
     search: Entity<EditableTextState>,
     _search_subscription: Subscription,
     header: Entity<Header>,
@@ -278,6 +281,9 @@ impl Launcher {
             store_error: None,
             store_search_task: None,
             store_search_key: None,
+            store_claim_task: None,
+            steam_claim_available: false,
+            epic_v2_checkout_available: false,
             search,
             _search_subscription: search_subscription,
             header,
@@ -803,37 +809,105 @@ impl Launcher {
         let details_key = key.clone();
         let has_primary = playable || installable || working.is_some() || play_button.is_some();
         let show_modded = modded && working.is_none() && play_button.is_none();
-        let store_buy_url = (!has_primary)
+        enum StoreCardAction {
+            SteamFreeInstall {
+                offer_key: String,
+                appid: u32,
+                title: String,
+                tip: String,
+            },
+            EpicV2Checkout {
+                offer_key: String,
+                namespace: String,
+                offer_id: String,
+                title: String,
+                tip: String,
+            },
+            OpenUrl {
+                url: String,
+                tip: String,
+            },
+        }
+        let store_card_action = (!has_primary)
             .then(|| {
-                store_listing.and_then(|listing| {
-                    listing
-                        .offers
-                        .iter()
-                        .find_map(|offer| match offer.game.store_page.as_ref().map(|a| &a.target) {
-                            Some(raesir_backend::model::ActionTarget::Url { url }) => {
-                                Some(url.clone())
+                let listing = store_listing?;
+                if self.steam_claim_available
+                    && let Some(offer) = listing.offers.iter().find(|offer| {
+                        offer.game.store == "steam"
+                            && !offer.owned_on_store
+                            && !matches!(
+                                offer.eligibility.verdict,
+                                raesir_backend::store_search::EligibilityVerdict::Incompatible
+                                    | raesir_backend::store_search::EligibilityVerdict::Unavailable
+                            )
+                            && offer.price.as_ref().is_some_and(|p| p.is_free)
+                            && offer.game.id.parse::<u32>().is_ok()
+                    })
+                    && let Ok(appid) = offer.game.id.parse::<u32>()
+                {
+                    return Some(StoreCardAction::SteamFreeInstall {
+                        offer_key: offer.game.key.clone(),
+                        appid,
+                        title: offer.game.title.clone(),
+                        tip: "Install free on Steam".into(),
+                    });
+                }
+                if self.epic_v2_checkout_available
+                    && let Some(offer) = listing.offers.iter().find(|offer| {
+                        offer.game.store == "epic_v2"
+                            && !offer.owned_on_store
+                            && !matches!(
+                                offer.eligibility.verdict,
+                                raesir_backend::store_search::EligibilityVerdict::Incompatible
+                                    | raesir_backend::store_search::EligibilityVerdict::Unavailable
+                            )
+                            && offer.epic_namespace.is_some()
+                    })
+                    && let Some(namespace) = offer.epic_namespace.clone()
+                {
+                    let tip = match &offer.price {
+                        Some(price) if price.is_free => "Get free on Epic Games v2".into(),
+                        Some(price) => format!("Buy on Epic Games v2 · {}", price.formatted),
+                        None => "Get on Epic Games v2".into(),
+                    };
+                    return Some(StoreCardAction::EpicV2Checkout {
+                        offer_key: offer.game.key.clone(),
+                        namespace,
+                        offer_id: offer.game.id.clone(),
+                        title: offer.game.title.clone(),
+                        tip,
+                    });
+                }
+                let url = listing.offers.iter().find_map(|offer| {
+                    match offer.game.store_page.as_ref().map(|a| &a.target) {
+                        Some(raesir_backend::model::ActionTarget::Url { url }) => {
+                            Some(url.clone())
+                        }
+                        _ => None,
+                    }
+                })?;
+                let tip = listing
+                    .offers
+                    .first()
+                    .map(|offer| {
+                        let store_name =
+                            raesir_backend::store_search::store_display_name(&offer.game.store);
+                        if offer.owned_on_store {
+                            format!("Owned on {store_name}")
+                        } else if let Some(price) = &offer.price {
+                            if price.is_free {
+                                format!("Get free on {store_name}")
+                            } else {
+                                format!("View on {store_name} · {}", price.formatted)
                             }
-                            _ => None,
-                        })
-                })
+                        } else {
+                            format!("View on {store_name}")
+                        }
+                    })
+                    .unwrap_or_else(|| "Open store page".into());
+                Some(StoreCardAction::OpenUrl { url, tip })
             })
             .flatten();
-        let store_buy_tip = store_listing.and_then(|listing| {
-            let offer = listing.offers.first()?;
-            let store_name =
-                raesir_backend::store_search::store_display_name(&offer.game.store);
-            Some(if offer.owned_on_store {
-                format!("Owned on {store_name}")
-            } else if let Some(price) = &offer.price {
-                if price.is_free {
-                    format!("Get free on {store_name}")
-                } else {
-                    format!("View on {store_name} · {}", price.formatted)
-                }
-            } else {
-                format!("View on {store_name}")
-            })
-        });
         let store_rows = store_listing.map(|listing| {
             listing
                 .offers
@@ -853,11 +927,11 @@ impl Launcher {
                         .as_ref()
                         .and_then(|p| p.discount_percent)
                         .map(|pct| format!("-{pct}%"));
-                    let price_text = offer
-                        .price
-                        .as_ref()
-                        .map(|p| p.formatted.clone())
-                        .or_else(|| offer.owned_on_store.then(|| "Owned".into()));
+                    let price_text = if offer.owned_on_store {
+                        Some("Owned".into())
+                    } else {
+                        offer.price.as_ref().map(|p| p.formatted.clone())
+                    };
                     let tip = format!(
                         "{}\n{}",
                         offer.eligibility.headline, offer.eligibility.detail
@@ -1085,7 +1159,7 @@ impl Launcher {
                 },
             );
         let actions =
-            (can_uninstall || show_modded || has_primary || store_buy_url.is_some()).then(|| {
+            (can_uninstall || show_modded || has_primary || store_card_action.is_some()).then(|| {
                 div()
                     .when(can_uninstall, |d| {
                         d.child(
@@ -1135,11 +1209,50 @@ impl Launcher {
                             })),
                         )
                     })
-                    .when_some(store_buy_url, |d, url| {
-                        let tip = store_buy_tip
-                            .clone()
-                            .unwrap_or_else(|| "Open store page".into());
-                        d.child(
+                    .when_some(store_card_action, |d, card_action| match card_action {
+                        StoreCardAction::SteamFreeInstall {
+                            offer_key,
+                            appid,
+                            title,
+                            tip,
+                        } => d.child(
+                            game_action_button(("store-install", i), None, None, "install", Some(tip))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.claim_steam_free(
+                                        offer_key.clone(),
+                                        appid,
+                                        true,
+                                        title.clone(),
+                                        cx,
+                                    );
+                                })),
+                        ),
+                        StoreCardAction::EpicV2Checkout {
+                            offer_key,
+                            namespace,
+                            offer_id,
+                            title,
+                            tip,
+                        } => d.child(
+                            header::button_tooltip(
+                                header::item_action(("store-buy", i), false)
+                                    .size(rems(header::BUTTON_WIDTH))
+                                    .child(icon("store").text_color(rgb(0xf0f0f0))),
+                                tip,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.checkout_epic_v2(
+                                    offer_key.clone(),
+                                    namespace.clone(),
+                                    offer_id.clone(),
+                                    title.clone(),
+                                    cx,
+                                );
+                            })),
+                        ),
+                        StoreCardAction::OpenUrl { url, tip } => d.child(
                             header::button_tooltip(
                                 header::item_action(("store-buy", i), false)
                                     .size(rems(header::BUTTON_WIDTH))
@@ -1152,7 +1265,7 @@ impl Launcher {
                                     cx.open_url(&url);
                                 }
                             }),
-                        )
+                        ),
                     })
             });
         views::ArtworkCard {

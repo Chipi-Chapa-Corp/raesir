@@ -60,6 +60,8 @@ pub struct StoreItem {
     pub linux_native: bool,
     pub owned_on_store: bool,
     pub eligibility: PurchaseEligibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epic_namespace: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -81,6 +83,7 @@ struct RawCandidate {
     coming_soon: bool,
     windows_supported: bool,
     linux_native: bool,
+    epic_namespace: Option<String>,
 }
 
 struct EligibilityContext<'a> {
@@ -293,11 +296,17 @@ pub fn search(
             linux_native: candidate.linux_native,
             owned_on_store,
             eligibility,
+            epic_namespace: candidate.epic_namespace,
         });
     }
 
     if let Some(report) = report {
         append_matching_owned_entries(&mut items, report, &context);
+        if !http::network_disabled()
+            && let Ok(client) = http::client()
+        {
+            enrich_steam_item_prices(client, &mut items);
+        }
     }
 
     let listings = group_store_items(items, host_os);
@@ -357,6 +366,7 @@ fn append_matching_owned_entries(
             linux_native: false,
             owned_on_store: true,
             eligibility,
+            epic_namespace: None,
         });
     }
 }
@@ -444,10 +454,10 @@ fn group_store_items(items: Vec<StoreItem>, host_os: Os) -> Vec<StoreListing> {
                 primary.cover = offers.iter().find_map(|o| o.game.cover.clone());
             }
             primary.game_pass = offers.iter().any(|o| o.game.game_pass);
-            if primary.install.is_none() {
-                if let Some(donor) = offers.iter().find(|o| o.game.install.is_some()) {
-                    primary.install = donor.game.install.clone();
-                }
+            if primary.install.is_none()
+                && let Some(donor) = offers.iter().find(|o| o.game.install.is_some())
+            {
+                primary.install = donor.game.install.clone();
             }
             StoreListing { primary, offers }
         })
@@ -932,14 +942,151 @@ fn search_steam(client: &Client, query: &str) -> Result<Vec<RawCandidate>, Strin
             client,
             "https://store.steampowered.com/api/featuredcategories/?cc=US&l=english",
         )?;
-        return Ok(parse_steam_featured(&value));
+        let mut items = parse_steam_featured(&value);
+        enrich_steam_missing_prices(client, &mut items);
+        return Ok(items);
     }
     let url = format!(
         "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
         catalog::encode(query)
     );
     let value = get_json(client, &url)?;
-    Ok(parse_steam_search(&value))
+    let mut items = parse_steam_search(&value);
+    enrich_steam_missing_prices(client, &mut items);
+    Ok(items)
+}
+
+fn fetch_steam_browse_items(client: &Client, appids: &[u64]) -> Option<Value> {
+    if appids.is_empty() {
+        return None;
+    }
+    let input = json!({
+        "ids": appids.iter().map(|&appid| json!({ "appid": appid })).collect::<Vec<_>>(),
+        "context": { "language": "english", "country_code": "US" },
+        "data_request": { "include_release": true }
+    });
+    let encoded = serde_json::to_string(&input).ok()?;
+    let url = format!(
+        "https://api.steampowered.com/IStoreBrowseService/GetItems/v1/?input_json={}",
+        catalog::encode(&encoded)
+    );
+    get_json(client, &url).ok()
+}
+
+fn steam_browse_price(meta: &Value, coming_soon: bool) -> Option<StorePrice> {
+    if coming_soon {
+        return None;
+    }
+    let is_free = meta["is_free"].as_bool().unwrap_or(false)
+        || meta["is_free_temporarily"].as_bool().unwrap_or(false);
+    if is_free {
+        return Some(StorePrice {
+            formatted: "Free".into(),
+            original: None,
+            discount_percent: None,
+            is_free: true,
+        });
+    }
+    let opt = meta.get("best_purchase_option").filter(|v| v.is_object())?;
+    let final_cents = opt["final_price_in_cents"]
+        .as_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| opt["final_price_in_cents"].as_u64());
+    let formatted = opt["formatted_final_price"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| final_cents.map(|c| format_cents(c, "USD")))?;
+    let discount_percent = opt["discount_pct"]
+        .as_u64()
+        .filter(|d| *d > 0)
+        .map(|d| d.min(99) as u8);
+    let original = discount_percent.and_then(|_| {
+        opt["formatted_original_price"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    });
+    let is_free = final_cents == Some(0) || formatted.eq_ignore_ascii_case("free");
+    Some(StorePrice {
+        formatted: if is_free { "Free".into() } else { formatted },
+        original,
+        discount_percent,
+        is_free,
+    })
+}
+
+fn enrich_steam_missing_prices(client: &Client, items: &mut [RawCandidate]) {
+    let missing_ids: Vec<u64> = items
+        .iter()
+        .filter(|c| c.price.is_none())
+        .filter_map(|c| c.game.id.parse::<u64>().ok())
+        .collect();
+    if let Some(value) = fetch_steam_browse_items(client, &missing_ids) {
+        apply_steam_browse_metadata(items, &value);
+    }
+}
+
+fn enrich_steam_item_prices(client: &Client, items: &mut [StoreItem]) {
+    let missing_ids: Vec<u64> = items
+        .iter()
+        .filter(|item| item.game.store == "steam" && item.price.is_none())
+        .filter_map(|item| item.game.id.parse::<u64>().ok())
+        .collect();
+    let Some(value) = fetch_steam_browse_items(client, &missing_ids) else {
+        return;
+    };
+    let Some(store_items) = value["response"]["store_items"].as_array() else {
+        return;
+    };
+    let by_id: HashMap<u64, &Value> = store_items
+        .iter()
+        .filter_map(|item| {
+            let id = item["appid"].as_u64().or_else(|| item["id"].as_u64())?;
+            Some((id, item))
+        })
+        .collect();
+    for item in items
+        .iter_mut()
+        .filter(|item| item.game.store == "steam" && item.price.is_none())
+    {
+        let Ok(appid) = item.game.id.parse::<u64>() else {
+            continue;
+        };
+        let Some(meta) = by_id.get(&appid) else {
+            continue;
+        };
+        let coming_soon = meta["release"]["is_coming_soon"].as_bool().unwrap_or(false);
+        item.price = steam_browse_price(meta, coming_soon);
+    }
+}
+
+fn apply_steam_browse_metadata(items: &mut [RawCandidate], value: &Value) {
+    let Some(store_items) = value["response"]["store_items"].as_array() else {
+        return;
+    };
+    let by_id: HashMap<u64, &Value> = store_items
+        .iter()
+        .filter_map(|item| {
+            let id = item["appid"].as_u64().or_else(|| item["id"].as_u64())?;
+            Some((id, item))
+        })
+        .collect();
+    for candidate in items.iter_mut() {
+        let Ok(appid) = candidate.game.id.parse::<u64>() else {
+            continue;
+        };
+        let Some(meta) = by_id.get(&appid) else {
+            continue;
+        };
+        let coming_soon = meta["release"]["is_coming_soon"].as_bool().unwrap_or(false);
+        if coming_soon {
+            candidate.coming_soon = true;
+        }
+        if candidate.price.is_none() {
+            candidate.price = steam_browse_price(meta, coming_soon);
+        }
+    }
 }
 
 fn parse_steam_search(value: &Value) -> Vec<RawCandidate> {
@@ -992,6 +1139,7 @@ fn parse_steam_search(value: &Value) -> Vec<RawCandidate> {
             coming_soon: false,
             windows_supported,
             linux_native,
+            epic_namespace: None,
         });
     }
     out
@@ -1065,6 +1213,7 @@ fn parse_steam_featured(value: &Value) -> Vec<RawCandidate> {
                 coming_soon: false,
                 windows_supported,
                 linux_native,
+                epic_namespace: None,
             });
         }
     }
@@ -1088,6 +1237,7 @@ fn search_xbox_cached(query: &str, report: Option<&Report>) -> Vec<RawCandidate>
             coming_soon: false,
             windows_supported: !g.xbox_console_only,
             linux_native: false,
+            epic_namespace: None,
         })
         .collect()
 }
@@ -1305,6 +1455,7 @@ fn parse_xbox_products(value: &Value, order: &[String]) -> Vec<RawCandidate> {
                 coming_soon,
                 windows_supported: support != PackageSupport::ConsoleOnly,
                 linux_native: false,
+                epic_namespace: None,
             },
         );
     }
@@ -1463,12 +1614,19 @@ fn parse_epic_search(value: &Value, store_key: &str) -> Vec<RawCandidate> {
                 .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
                 .is_some_and(|dt| dt.timestamp() > now as i64);
 
+        let epic_namespace = el["namespace"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         out.push(RawCandidate {
             game,
             price,
             coming_soon,
             windows_supported: true,
             linux_native: false,
+            epic_namespace,
         });
     }
     out
@@ -1576,6 +1734,7 @@ fn parse_ea_search(value: &Value) -> Vec<RawCandidate> {
             coming_soon: false,
             windows_supported: true,
             linux_native: false,
+            epic_namespace: None,
         };
         if is_addon {
             extras.push(candidate);
@@ -1733,6 +1892,7 @@ fn parse_ubisoft_search(value: &Value) -> Vec<RawCandidate> {
             coming_soon,
             windows_supported,
             linux_native: false,
+            epic_namespace: None,
         });
     }
     out
@@ -1789,6 +1949,7 @@ fn search_wargaming(query: &str) -> Vec<RawCandidate> {
                 coming_soon: false,
                 windows_supported: true,
                 linux_native: false,
+                epic_namespace: None,
             }
         })
         .collect()
@@ -1966,6 +2127,7 @@ mod tests {
                 windows_supported: true,
                 linux_native: false,
                 owned_on_store: owned,
+                epic_namespace: None,
             }
         };
         let listings = group_store_items(
@@ -2016,6 +2178,7 @@ mod tests {
             windows_supported: true,
             linux_native: false,
             owned_on_store: false,
+            epic_namespace: None,
         }];
         append_matching_owned_entries(&mut items, &report, &ctx);
         let listings = group_store_items(items, Os::Linux);
@@ -2025,5 +2188,60 @@ mod tests {
         assert!(listings[0].offers[0].owned_on_store);
         assert_eq!(listings[0].offers[1].game.store, "epic_v2");
         assert!(!listings[0].offers[1].owned_on_store);
+    }
+
+    #[test]
+    fn epic_search_preserves_offer_namespace_for_checkout() {
+        let payload = json!({
+            "data": {
+                "Catalog": {
+                    "searchStore": {
+                        "elements": [{
+                            "title": "Fortnite",
+                            "id": "09176f4ff7564bbbb499bbe20bd6348f",
+                            "namespace": "fn",
+                            "productSlug": "fortnite",
+                            "price": {
+                                "totalPrice": {
+                                    "discountPrice": 0,
+                                    "originalPrice": 0,
+                                    "currencyCode": "USD",
+                                    "fmtPrice": { "discountPrice": "0", "originalPrice": "0" }
+                                }
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let items = parse_epic_search(&payload, "epic_v2");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].epic_namespace.as_deref(), Some("fn"));
+        assert_eq!(items[0].game.id, "09176f4ff7564bbbb499bbe20bd6348f");
+    }
+
+    #[test]
+    fn steam_browse_metadata_marks_free_games_and_coming_soon() {
+        let search_json = json!({
+            "items": [
+                { "type": "app", "id": 1714040, "name": "Super Auto Pets", "platforms": { "windows": true, "linux": true } },
+                { "type": "app", "id": 9999999, "name": "Upcoming Game", "platforms": { "windows": true, "linux": false } }
+            ]
+        });
+        let mut items = parse_steam_search(&search_json);
+        assert!(items[0].price.is_none());
+        let browse_json = json!({
+            "response": {
+                "store_items": [
+                    { "appid": 1714040, "is_free": true, "release": { "steam_release_date": 1632488367 } },
+                    { "appid": 9999999, "is_free": false, "release": { "is_coming_soon": true } }
+                ]
+            }
+        });
+        apply_steam_browse_metadata(&mut items, &browse_json);
+        assert!(items[0].price.as_ref().is_some_and(|p| p.is_free && p.formatted == "Free"));
+        assert!(!items[0].coming_soon);
+        assert!(items[1].coming_soon);
+        assert!(items[1].price.is_none());
     }
 }

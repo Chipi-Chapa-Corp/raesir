@@ -2082,6 +2082,91 @@ impl Backend {
         Ok(self.scan_inventory(Vec::new()))
     }
 
+    pub fn epic_v2_checkout_available(&self) -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        let custom = self.epic_v2_custom_path();
+        raesir_backend::epic_v2::discover_launcher(custom.as_deref()).is_some()
+            && raesir_backend::epic_v2::has_account(custom.as_deref())
+    }
+
+    pub fn steam_claim_available(&self) -> bool {
+        !client_control::clients().is_empty()
+    }
+
+    pub fn claim_steam_free(
+        &self,
+        key: &str,
+        appid: u32,
+        install: bool,
+    ) -> Result<Option<Arc<Report>>, String> {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Steam actions are disabled in the fixture profile".into());
+        }
+        let status = self.steam.status();
+        let root = status
+            .managed_root
+            .or_else(|| status.clients.first().map(|c| c.root.clone()))
+            .ok_or("No local Steam client was detected.")?;
+        let operation = if install { "claim_install" } else { "claim" };
+        match self.steam.control(&root, appid, operation, true) {
+            Ok(steam_status) => {
+                if install {
+                    let library = steam_control::libraries(Path::new(&root))
+                        .into_iter()
+                        .find(|(index, _)| *index == steam_status.library)
+                        .map(|(_, path)| path)
+                        .unwrap_or_else(|| Path::new(&root).join("unavailable-library"));
+                    self.steam_jobs
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(
+                            key.into(),
+                            SteamJob {
+                                root,
+                                library,
+                                appid,
+                                progress: Progress::starting(Operation::Install),
+                                started: std::time::Instant::now(),
+                            },
+                        );
+                }
+                Ok(self.ownership().ok().flatten())
+            }
+            Err(steam_control::Error::Unavailable) => {
+                let url = if install {
+                    format!("steam://install/{appid}")
+                } else {
+                    format!("steam://addfreelicense/{appid}")
+                };
+                actions::dispatch(&ActionTarget::Url { url })?;
+                Ok(None)
+            }
+            Err(error) => Err(error.message().into()),
+        }
+    }
+
+    pub fn checkout_epic_v2(
+        &self,
+        namespace: &str,
+        offer_id: &str,
+    ) -> Result<(bool, Option<Arc<Report>>), String> {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Epic Games v2 checkout is disabled in the fixture profile".into());
+        }
+        let custom = self.epic_v2_custom_path();
+        let purchased =
+            raesir_backend::epic_v2::checkout_offer(custom.as_deref(), namespace, offer_id)?;
+        if purchased {
+            let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok((true, Some(self.scan_inventory(Vec::new()))));
+        }
+        Ok((false, None))
+    }
+
     pub fn search_stores(
         &self,
         query: &str,

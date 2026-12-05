@@ -333,6 +333,17 @@ pub fn spawn_launcher_with_env(
         .map_err(|err| format!("Could not start Epic Games Launcher v2: {err}"))
 }
 
+pub fn checkout_offer(
+    custom_path: Option<&Path>,
+    namespace: &str,
+    offer_id: &str,
+) -> Result<bool, String> {
+    if cfg!(target_os = "linux") {
+        return inspector::checkout_offer(custom_path, namespace, offer_id);
+    }
+    Err("In-app Epic Games v2 checkout popup is only supported on Linux.".into())
+}
+
 pub fn sign_in(custom_path: Option<&Path>) -> Result<bool, String> {
     if cfg!(target_os = "linux") {
         return inspector::browser_sign_in(custom_path);

@@ -70,13 +70,25 @@ impl Launcher {
                 game
             })
             .collect();
-        let missing = |key: &str| !self.games.iter().any(|game| game.source.key == key);
+        let missing = |key: &str| {
+            !self.games.iter().any(|game| game.source.key == key)
+                && !self.store_games.iter().any(|game| game.source.key == key)
+        };
         if self
             .details
             .as_ref()
             .is_some_and(|page| missing(&page.read(cx).game().key))
         {
             self.details = None;
+        }
+        self.steam_claim_available = self.backend.steam_claim_available();
+        self.epic_v2_checkout_available = self.backend.epic_v2_checkout_available();
+        if let Some(page) = &self.details {
+            let steam_claim = self.steam_claim_available;
+            let epic_checkout = self.epic_v2_checkout_available;
+            page.update(cx, |page, cx| {
+                page.sync_store_capabilities(steam_claim, epic_checkout, cx);
+            });
         }
         if self
             .mods
@@ -896,5 +908,179 @@ impl Launcher {
         cx.background_executor()
             .spawn(async move { backend.save_ui() })
             .detach();
+    }
+
+    fn set_store_claim_pending(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        if let Some(page) = &self.details {
+            page.update(cx, |page, cx| page.set_store_claim_pending(key, cx));
+        }
+    }
+
+    fn mark_store_offer_owned(&mut self, offer_key: &str, cx: &mut Context<Self>) {
+        let updated = self
+            .games
+            .iter()
+            .find(|g| g.source.key == offer_key)
+            .map(|g| g.source.clone());
+        for listing in self.store_listings.values_mut() {
+            for offer in &mut listing.offers {
+                if offer.game.key == offer_key {
+                    offer.owned_on_store = true;
+                    if let Some(game) = &updated {
+                        offer.game = game.clone();
+                    } else {
+                        offer.game.in_library = true;
+                    }
+                    offer.eligibility = raesir_backend::store_search::PurchaseEligibility {
+                        verdict: raesir_backend::store_search::EligibilityVerdict::AlreadyOwned,
+                        headline: format!(
+                            "Owned on {}",
+                            raesir_backend::store_search::store_display_name(&offer.game.store)
+                        ),
+                        detail: "Already in your library on this platform.".into(),
+                        can_purchase: false,
+                    };
+                }
+            }
+            if listing.primary.key == offer_key {
+                if let Some(game) = &updated {
+                    listing.primary = game.clone();
+                } else {
+                    listing.primary.in_library = true;
+                }
+            }
+        }
+        if let Some(game) = &updated
+            && let Some(entry) = self
+                .store_games
+                .iter_mut()
+                .find(|g| g.source.key == offer_key)
+        {
+            entry.source = game.clone();
+        }
+        if let Some(page) = &self.details {
+            page.update(cx, |page, cx| {
+                page.mark_store_offer_owned(offer_key, updated.as_ref(), cx);
+            });
+        }
+        self.store_search_key = None;
+    }
+
+    pub fn claim_steam_free(
+        &mut self,
+        offer_key: String,
+        appid: u32,
+        install: bool,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || self.store_claim_task.is_some() {
+            return;
+        }
+        self.set_store_claim_pending(Some(offer_key.clone()), cx);
+        self.notice_until_replaced(
+            if install {
+                format!("Adding and installing {title} on Steam…")
+            } else {
+                format!("Adding {title} to Steam library…")
+            },
+            cx,
+        );
+        let backend = self.backend.clone();
+        let key_for_bg = offer_key.clone();
+        let key_for_task = offer_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.claim_steam_free(&key_for_bg, appid, install) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.store_claim_task = None;
+                this.set_store_claim_pending(None, cx);
+                match result {
+                    Ok(Some(report)) => {
+                        this.apply_report(report, cx);
+                        this.mark_store_offer_owned(&offer_key, cx);
+                        if install {
+                            this.set_download_progress(
+                                this.backend.current_download_progress(),
+                                cx,
+                            );
+                            this.watch_downloads(cx);
+                            this.notice(format!("Installing {title} via Steam"), cx);
+                        } else {
+                            this.notice(format!("Added {title} to your Steam library"), cx);
+                        }
+                    }
+                    Ok(None) => {
+                        if install {
+                            this.set_download_progress(
+                                this.backend.current_download_progress(),
+                                cx,
+                            );
+                            this.watch_downloads(cx);
+                            this.notice(format!("Requested {title} install in Steam"), cx);
+                        } else {
+                            this.notice(format!("Sent {title} to Steam"), cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.notice(error, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.store_claim_task = Some((key_for_task, task));
+        cx.notify();
+    }
+
+    pub fn checkout_epic_v2(
+        &mut self,
+        offer_key: String,
+        namespace: String,
+        offer_id: String,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing || self.store_claim_task.is_some() {
+            return;
+        }
+        self.set_store_claim_pending(Some(offer_key.clone()), cx);
+        self.notice_until_replaced(format!("Opening Epic Games checkout for {title}…"), cx);
+        let backend = self.backend.clone();
+        let key_for_task = offer_key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.checkout_epic_v2(&namespace, &offer_id) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.store_claim_task = None;
+                this.set_store_claim_pending(None, cx);
+                match result {
+                    Ok((true, Some(report))) => {
+                        this.apply_report(report, cx);
+                        this.mark_store_offer_owned(&offer_key, cx);
+                        this.notice(format!("Added {title} to Epic Games v2"), cx);
+                    }
+                    Ok((true, None)) => {
+                        this.mark_store_offer_owned(&offer_key, cx);
+                        this.notice(format!("Added {title} to Epic Games v2"), cx);
+                    }
+                    Ok((false, _)) => {
+                        this.notice = None;
+                    }
+                    Err(error) => {
+                        this.notice(error, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.store_claim_task = Some((key_for_task, task));
+        cx.notify();
     }
 }

@@ -439,7 +439,7 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
     unsafe fn method<T: Copy>(object: Object, slot: usize) -> T {
         unsafe { std::mem::transmute_copy(&*(*(object as *const *const *const c_void)).add(slot)) }
     }
-    unsafe fn identity(object: Object) -> bool {
+    unsafe fn identity(object: Object, linux_name: &[u8], windows_name: &[u8]) -> bool {
         if object.is_null() {
             return false;
         }
@@ -447,11 +447,13 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
             let table = *(object as *const *const *const c_void);
             #[cfg(target_os = "linux")]
             {
+                let _ = windows_name;
                 let info = *table.sub(1) as *const *const c_char;
-                CStr::from_ptr(*info.add(1)).to_bytes() == b"20IClientAppManagerMap"
+                CStr::from_ptr(*info.add(1)).to_bytes() == linux_name
             }
             #[cfg(windows)]
             {
+                let _ = linux_name;
                 // MSVC x64 Complete Object Locator stores image-relative RTTI pointers.
                 let locator = *table.sub(1) as *const u32;
                 if locator.is_null() || *locator != 1 {
@@ -459,7 +461,7 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
                 }
                 let image = (locator as *const u8).sub(*locator.add(5) as usize);
                 let name = image.add(*locator.add(3) as usize + 16).cast::<c_char>();
-                CStr::from_ptr(name).to_bytes() == b".?AVIClientAppManagerMap@@"
+                CStr::from_ptr(name).to_bytes() == windows_name
             }
         }
     }
@@ -475,12 +477,22 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
     }
     if !matches!(
         operation,
-        "probe" | "status" | "install" | "uninstall" | "pause" | "resume"
+        "probe"
+            | "probe_online"
+            | "status"
+            | "install"
+            | "uninstall"
+            | "pause"
+            | "resume"
+            | "claim"
+            | "claim_install"
     ) {
         return Err(Error::Rejected);
     }
-    if matches!(operation, "install" | "uninstall" | "pause" | "resume")
-        && std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some()
+    if matches!(
+        operation,
+        "install" | "uninstall" | "pause" | "resume" | "claim" | "claim_install"
+    ) && std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some()
     {
         return Err(Error::Unavailable);
     }
@@ -588,7 +600,11 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
                 [0x9bd943ae, 0x9e22ca68],
             ],
         ];
-        if !identity(manager)
+        if !identity(
+            manager,
+            b"20IClientAppManagerMap",
+            b".?AVIClientAppManagerMap@@",
+        )
             || !PROFILES.into_iter().any(|profile| {
                 SLOTS
                     .into_iter()
@@ -611,10 +627,13 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
         {
             return Err(Error::Unavailable);
         }
-        if operation == "probe" {
+        if matches!(operation, "probe" | "probe_online") {
             // Startup probes for install/resume pass the target appid so we wait
             // for Steam to finish logging on and populating subscriptions rather
             // than racing cached local SteamID state during startup.
+            if operation == "probe_online" && !logged_on {
+                return Err(Error::Network);
+            }
             if appid != 0 {
                 if !logged_on {
                     return Err(Error::Network);
@@ -658,6 +677,57 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
         if state & 8192 != 0 {
             return Err(Error::Running);
         }
+        if matches!(operation, "claim" | "claim_install") {
+            if !logged_on {
+                return Err(Error::Network);
+            }
+            if !method::<unsafe extern "C" fn(Object, u32) -> bool>(apps, 6)(apps, appid) {
+                const BILLING_REQUEST_FREE_SLOT: usize = 6;
+                const BILLING_REQUEST_FREE_SIGS: [[u32; 2]; 1] = [[0xe288c3fc, 0xe41b68db]];
+                let billing = method::<Get>(engine, 15)(
+                    engine,
+                    session.user,
+                    session.pipe,
+                    c"CLIENTBILLING_INTERFACE_VERSION001".as_ptr(),
+                );
+                if !identity(billing, b"17IClientBillingMap", b".?AVIClientBillingMap@@")
+                    || !BILLING_REQUEST_FREE_SIGS
+                        .into_iter()
+                        .any(|ids| signature(billing, BILLING_REQUEST_FREE_SLOT, ids))
+                {
+                    return Err(Error::Unavailable);
+                }
+                let call = method::<unsafe extern "C" fn(Object, *const u32, u32) -> u64>(
+                    billing,
+                    BILLING_REQUEST_FREE_SLOT,
+                )(billing, &appid, 1);
+                if call == 0 {
+                    return Err(Error::Rejected);
+                }
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+                let mut granted = false;
+                while std::time::Instant::now() < deadline {
+                    if method::<unsafe extern "C" fn(Object, u32) -> bool>(apps, 6)(apps, appid) {
+                        granted = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+                if !granted {
+                    return Err(Error::NotOwned);
+                }
+            }
+            if operation == "claim" {
+                return Ok(Status {
+                    state: method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, 4)(
+                        manager, appid,
+                    ),
+                    library: folder,
+                    download_total: None,
+                    downloaded: None,
+                });
+            }
+        }
         // Check logon before subscription: while Steam is offline or still signing
         // in with a cached SteamID, BIsSubscribedApp can return false for owned games.
         if matches!(operation, "install" | "resume") {
@@ -685,7 +755,7 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
                 downloaded: None,
             });
         }
-        let result = if operation == "install" {
+        let result = if matches!(operation, "install" | "claim_install") {
             if state & 4 != 0 && state & !(2 | 4 | 64) == 0 {
                 return Ok(Status {
                     state,
@@ -920,6 +990,14 @@ mod tests {
             set_logged_on(false);
             assert!(request(dir.path(), 0, "probe").is_ok());
             assert_eq!(
+                request(dir.path(), 0, "probe_online").unwrap_err(),
+                Error::Network
+            );
+            assert_eq!(
+                request(dir.path(), 730, "claim").unwrap_err(),
+                Error::Network
+            );
+            assert_eq!(
                 request(dir.path(), 42, "probe").unwrap_err(),
                 Error::Network
             );
@@ -981,18 +1059,29 @@ mod tests {
                 Error::NotOwned
             );
             assert_eq!(mutations(), 5);
+            assert!(request(dir.path(), 0, "probe_online").is_ok());
+            assert_eq!(
+                request(dir.path(), 999, "claim").unwrap_err(),
+                Error::Rejected
+            );
+            assert!(request(dir.path(), 730, "claim").is_ok());
+            assert!(request(dir.path(), 730, "probe").is_ok());
+            assert_eq!(mutations(), 5);
+            assert_eq!(request(dir.path(), 731, "claim_install").unwrap().state, 4);
+            assert!(request(dir.path(), 731, "probe").is_ok());
+            assert_eq!(mutations(), 6);
             set_state(4 | 8192);
             assert_eq!(
                 request(dir.path(), 42, "uninstall").unwrap_err(),
                 Error::Running
             );
-            assert_eq!(mutations(), 5);
+            assert_eq!(mutations(), 6);
             incompatible();
             assert_eq!(
                 request(dir.path(), 42, "uninstall").unwrap_err(),
                 Error::Unavailable
             );
-            assert_eq!(mutations(), 5);
+            assert_eq!(mutations(), 6);
             assert_eq!(
                 request(dir.path(), 42, "unexpected").unwrap_err(),
                 Error::Rejected

@@ -27,6 +27,9 @@ use unicode_segmentation::UnicodeSegmentation;
 pub struct DetailsPage {
     game: LibraryGame,
     store_offers: Vec<raesir_backend::store_search::StoreItem>,
+    pending_store_offer: Option<String>,
+    steam_claim_available: bool,
+    epic_v2_checkout_available: bool,
     mod_context: Option<ModContext>,
     _mod_subscription: Option<Subscription>,
     download_progress: Option<raesir_backend::steam_control::Progress>,
@@ -102,6 +105,9 @@ impl DetailsPage {
         Self {
             game: source,
             store_offers: Vec::new(),
+            pending_store_offer: None,
+            steam_claim_available: false,
+            epic_v2_checkout_available: false,
             download_progress,
             play_button: None,
             compatibility: None,
@@ -590,6 +596,9 @@ impl Launcher {
         let download_progress = self.display_progress(key);
         let poster_source = source.clone();
         let poster_backend = backend.clone();
+        let steam_claim_available = self.steam_claim_available;
+        let epic_v2_checkout_available = self.epic_v2_checkout_available;
+        let pending_store_offer = self.store_claim_task.as_ref().map(|(k, _)| k.clone());
         let page = cx.new(|cx| {
             let mut page = DetailsPage::new(
                 source,
@@ -602,6 +611,9 @@ impl Launcher {
                 cx,
             );
             page.store_offers = store_offers;
+            page.steam_claim_available = steam_claim_available;
+            page.epic_v2_checkout_available = epic_v2_checkout_available;
+            page.pending_store_offer = pending_store_offer;
             page
         });
         page.update(cx, |page, cx| {
@@ -1634,9 +1646,105 @@ impl DetailsPage {
         }
     }
 
+    pub(crate) fn set_store_claim_pending(
+        &mut self,
+        key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_store_offer != key {
+            self.pending_store_offer = key;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_store_capabilities(
+        &mut self,
+        steam_claim_available: bool,
+        epic_v2_checkout_available: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.steam_claim_available != steam_claim_available
+            || self.epic_v2_checkout_available != epic_v2_checkout_available
+        {
+            self.steam_claim_available = steam_claim_available;
+            self.epic_v2_checkout_available = epic_v2_checkout_available;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn mark_store_offer_owned(
+        &mut self,
+        offer_key: &str,
+        updated_game: Option<&LibraryGame>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for offer in &mut self.store_offers {
+            if offer.game.key == offer_key {
+                offer.owned_on_store = true;
+                if let Some(game) = updated_game {
+                    offer.game = game.clone();
+                } else {
+                    offer.game.in_library = true;
+                }
+                offer.eligibility = raesir_backend::store_search::PurchaseEligibility {
+                    verdict: raesir_backend::store_search::EligibilityVerdict::AlreadyOwned,
+                    headline: format!(
+                        "Owned on {}",
+                        raesir_backend::store_search::store_display_name(&offer.game.store)
+                    ),
+                    detail: "Already in your library on this platform.".into(),
+                    can_purchase: false,
+                };
+                changed = true;
+            }
+        }
+        if self.game.key == offer_key {
+            if let Some(game) = updated_game {
+                self.game = game.clone();
+            } else {
+                self.game.in_library = true;
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn store_offer_cards(&self, info: Option<&Details>) -> Option<Div> {
         use raesir_backend::store_search::EligibilityVerdict::*;
         (!self.store_offers.is_empty()).then(|| {
+            let action_col_width = (self.store_offers.len() > 1).then(|| {
+                self.store_offers
+                    .iter()
+                    .map(|offer| {
+                        let unavailable =
+                            matches!(offer.eligibility.verdict, Incompatible | Unavailable);
+                        let is_free = offer.price.as_ref().is_some_and(|p| p.is_free);
+                        let steam_free = offer.game.store == "steam"
+                            && !offer.owned_on_store
+                            && !unavailable
+                            && is_free
+                            && self.steam_claim_available
+                            && offer.game.id.parse::<u32>().is_ok();
+                        let epic_direct = offer.game.store == "epic_v2"
+                            && !offer.owned_on_store
+                            && !unavailable
+                            && self.epic_v2_checkout_available
+                            && offer.epic_namespace.is_some();
+                        if steam_free {
+                            18.5_f32
+                        } else if epic_direct {
+                            8.2_f32
+                        } else {
+                            let store_name =
+                                raesir_backend::store_search::store_display_name(&offer.game.store);
+                            7.8_f32 + store_name.chars().count() as f32 * 0.62
+                        }
+                    })
+                    .fold(0.0_f32, f32::max)
+            });
             div()
                 .flex()
                 .flex_col()
@@ -1667,7 +1775,24 @@ impl DetailsPage {
                             .then(|| info.and_then(|v| v.store_url.clone()))
                             .flatten(),
                     };
-                    let primary_view = !offer.owned_on_store && !unavailable;
+                    let is_pending =
+                        self.pending_store_offer.as_deref() == Some(offer.game.key.as_str());
+                    let any_pending = self.pending_store_offer.is_some();
+                    let steam_free_appid = (offer.game.store == "steam"
+                        && !offer.owned_on_store
+                        && !unavailable
+                        && is_free
+                        && self.steam_claim_available)
+                        .then(|| offer.game.id.parse::<u32>().ok())
+                        .flatten();
+                    let epic_v2_ns = (offer.game.store == "epic_v2"
+                        && !offer.owned_on_store
+                        && !unavailable
+                        && self.epic_v2_checkout_available)
+                        .then(|| offer.epic_namespace.clone())
+                        .flatten();
+                    let has_direct_action = steam_free_appid.is_some() || epic_v2_ns.is_some();
+                    let primary_view = !offer.owned_on_store && !unavailable && !has_direct_action;
                     let tip = format!(
                         "{}\n{}",
                         offer.eligibility.headline, offer.eligibility.detail
@@ -1679,6 +1804,10 @@ impl DetailsPage {
                             p.formatted.clone(),
                         )
                     });
+                    let offer_key = offer.game.key.clone();
+                    let offer_title = offer.game.title.clone();
+                    let offer_id = offer.game.id.clone();
+                    let owner = self.owner.clone();
                     div()
                         .id(("details-store-offer", idx))
                         .flex()
@@ -1713,74 +1842,240 @@ impl DetailsPage {
                                 .flex()
                                 .flex_none()
                                 .items_center()
-                                .gap(rems(0.55))
+                                .gap(rems(0.85))
                                 .when_some(price_meta, |d, (discount, original, current)| {
-                                    d.when_some(discount, |d, pct| {
-                                        d.child(
-                                            div()
-                                                .px(rems(0.45))
-                                                .py(rems(0.18))
-                                                .rounded_full()
-                                                .bg(rgba(0x9ff4bc28))
-                                                .text_size(rems(0.9))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x9ff4bc))
-                                                .child(pct),
-                                        )
-                                    })
-                                    .when_some(original, |d, orig| {
-                                        d.child(
-                                            div()
-                                                .text_size(rems(0.95))
-                                                .text_color(rgb(0x9fb2a8))
-                                                .line_through()
-                                                .child(orig),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .text_size(rems(1.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(0xf0f8f3))
-                                            .child(current),
-                                    )
-                                })
-                                .when_some(buy_url, |d, url| {
                                     d.child(
                                         div()
-                                            .id(("details-view-store", idx))
-                                            .px(rems(0.95))
-                                            .py(rems(0.45))
-                                            .rounded_full()
-                                            .cursor_pointer()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .bg(if primary_view {
-                                                rgba(0xdcece4f2)
-                                            } else {
-                                                rgba(0xffffff1a)
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(rems(0.5))
+                                            .when_some(discount, |d, pct| {
+                                                d.child(
+                                                    div()
+                                                        .px(rems(0.45))
+                                                        .py(rems(0.18))
+                                                        .rounded_full()
+                                                        .bg(rgba(0x9ff4bc28))
+                                                        .text_size(rems(0.9))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(0x9ff4bc))
+                                                        .child(pct),
+                                                )
                                             })
-                                            .text_color(if primary_view {
-                                                rgb(0x181c1a)
-                                            } else {
-                                                rgb(0xf0f8f3)
+                                            .when_some(original, |d, orig| {
+                                                d.child(
+                                                    div()
+                                                        .text_size(rems(0.95))
+                                                        .text_color(rgb(0x9fb2a8))
+                                                        .line_through()
+                                                        .child(orig),
+                                                )
                                             })
-                                            .hover(|s| {
-                                                s.bg(if primary_view {
-                                                    rgba(0xf0f8f3ff)
-                                                } else {
-                                                    rgba(0xffffff2c)
-                                                })
-                                            })
-                                            .child(format!("View on {store_name}"))
-                                            .on_click(move |_, _, cx| {
-                                                if std::env::var_os("RAESIR_DISABLE_ACTIONS")
-                                                    .is_none()
-                                                {
-                                                    cx.open_url(&url);
-                                                }
-                                            }),
+                                            .child(
+                                                div()
+                                                    .text_size(rems(1.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(0xf0f8f3))
+                                                    .child(current),
+                                            ),
                                     )
-                                }),
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(rems(0.55))
+                                        .when_some(action_col_width, |d, w| d.min_w(rems(w)))
+                                        .when_some(steam_free_appid, |d, appid| {
+                                            let add_owner = owner.clone();
+                                            let add_key = offer_key.clone();
+                                            let add_title = offer_title.clone();
+                                            let inst_owner = owner.clone();
+                                            let inst_key = offer_key.clone();
+                                            let inst_title = offer_title.clone();
+                                            d.child(
+                                                div()
+                                                    .id(("details-steam-claim", idx))
+                                                    .px(rems(0.9))
+                                                    .py(rems(0.45))
+                                                    .rounded_full()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(rgba(0xffffff1a))
+                                                    .text_color(rgb(0xf0f8f3))
+                                                    .when(!any_pending, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                            .on_click(move |_, _, cx| {
+                                                                add_owner
+                                                                    .update(cx, |this, cx| {
+                                                                        this.claim_steam_free(
+                                                                            add_key.clone(),
+                                                                            appid,
+                                                                            false,
+                                                                            add_title.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .ok();
+                                                            })
+                                                    })
+                                                    .when(any_pending, |d| d.opacity(0.6))
+                                                    .child(if is_pending {
+                                                        "Adding…"
+                                                    } else {
+                                                        "Add to library"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("details-steam-install", idx))
+                                                    .px(rems(0.95))
+                                                    .py(rems(0.45))
+                                                    .rounded_full()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(rgba(0xdcece4f2))
+                                                    .text_color(rgb(0x181c1a))
+                                                    .when(!any_pending, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
+                                                            .on_click(move |_, _, cx| {
+                                                                inst_owner
+                                                                    .update(cx, |this, cx| {
+                                                                        this.claim_steam_free(
+                                                                            inst_key.clone(),
+                                                                            appid,
+                                                                            true,
+                                                                            inst_title.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .ok();
+                                                            })
+                                                    })
+                                                    .when(any_pending, |d| d.opacity(0.6))
+                                                    .child(if is_pending {
+                                                        "Working…"
+                                                    } else {
+                                                        "Install"
+                                                    }),
+                                            )
+                                        })
+                                        .when_some(epic_v2_ns, |d, namespace| {
+                                            let buy_owner = owner.clone();
+                                            let buy_key = offer_key.clone();
+                                            let buy_title = offer_title.clone();
+                                            let buy_id = offer_id.clone();
+                                            let action_label = if is_pending {
+                                                "Checkout…"
+                                            } else if is_free {
+                                                "Get"
+                                            } else {
+                                                "Buy"
+                                            };
+                                            d.child(
+                                                div()
+                                                    .id(("details-epic-checkout", idx))
+                                                    .px(rems(0.95))
+                                                    .py(rems(0.45))
+                                                    .rounded_full()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .bg(rgba(0xdcece4f2))
+                                                    .text_color(rgb(0x181c1a))
+                                                    .when(!any_pending, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
+                                                            .on_click(move |_, _, cx| {
+                                                                buy_owner
+                                                                    .update(cx, |this, cx| {
+                                                                        this.checkout_epic_v2(
+                                                                            buy_key.clone(),
+                                                                            namespace.clone(),
+                                                                            buy_id.clone(),
+                                                                            buy_title.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    })
+                                                                    .ok();
+                                                            })
+                                                    })
+                                                    .when(any_pending, |d| d.opacity(0.6))
+                                                    .child(action_label),
+                                            )
+                                        })
+                                        .when_some(buy_url, |d, url| {
+                                            if has_direct_action {
+                                                let store_tip = format!("View on {store_name}");
+                                                d.child(
+                                                    div()
+                                                        .id(("details-view-store", idx))
+                                                        .size(rems(2.35))
+                                                        .rounded_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .bg(rgba(0xffffff1a))
+                                                        .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                        .child(
+                                                            icon("store").text_color(rgb(0xf0f8f3)),
+                                                        )
+                                                        .tooltip(move |_, cx| {
+                                                            cx.new(|_| Tooltip(store_tip.clone()))
+                                                                .into()
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            if std::env::var_os(
+                                                                "RAESIR_DISABLE_ACTIONS",
+                                                            )
+                                                            .is_none()
+                                                            {
+                                                                cx.open_url(&url);
+                                                            }
+                                                        }),
+                                                )
+                                            } else {
+                                                d.child(
+                                                    div()
+                                                        .id(("details-view-store", idx))
+                                                        .px(rems(0.95))
+                                                        .py(rems(0.45))
+                                                        .rounded_full()
+                                                        .cursor_pointer()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .bg(if primary_view {
+                                                            rgba(0xdcece4f2)
+                                                        } else {
+                                                            rgba(0xffffff1a)
+                                                        })
+                                                        .text_color(if primary_view {
+                                                            rgb(0x181c1a)
+                                                        } else {
+                                                            rgb(0xf0f8f3)
+                                                        })
+                                                        .hover(|s| {
+                                                            s.bg(if primary_view {
+                                                                rgba(0xf0f8f3ff)
+                                                            } else {
+                                                                rgba(0xffffff2c)
+                                                            })
+                                                        })
+                                                        .child(format!("View on {store_name}"))
+                                                        .on_click(move |_, _, cx| {
+                                                            if std::env::var_os(
+                                                                "RAESIR_DISABLE_ACTIONS",
+                                                            )
+                                                            .is_none()
+                                                            {
+                                                                cx.open_url(&url);
+                                                            }
+                                                        }),
+                                                )
+                                            }
+                                        }),
+                                ),
                         )
                 }))
         })

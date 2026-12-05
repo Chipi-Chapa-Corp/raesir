@@ -642,20 +642,28 @@ impl Manager {
             .into_iter()
             .find(|c| c.root == root)
             .ok_or(Error::Unavailable)?;
-        let changes_installation =
-            matches!(operation, "install" | "uninstall" | "pause" | "resume");
+        let mutates_client = matches!(
+            operation,
+            "install" | "uninstall" | "pause" | "resume" | "claim" | "claim_install"
+        );
+        let keep_running = matches!(
+            operation,
+            "install" | "uninstall" | "pause" | "resume" | "claim_install"
+        );
         let needs_license = matches!(operation, "install" | "resume");
+        let needs_online = matches!(operation, "claim" | "claim_install");
         self.read_client_with_state(
             client,
-            allow_start && changes_installation,
-            changes_installation,
+            allow_start && mutates_client,
+            keep_running,
             |root, state| {
                 if state == ProbeState::Started {
                     // Retry the read-only readiness check while Steam signs in
                     // and loads licenses. Submit the actual mutation once.
+                    let probe_op = if needs_online { "probe_online" } else { "probe" };
                     let probe_appid = if needs_license { appid } else { 0 };
                     if let Err(error) = wait_for_control_ready(
-                        || self.control_helper(root, probe_appid, "probe"),
+                        || self.control_helper(root, probe_appid, probe_op),
                         || self.closing.load(Ordering::SeqCst),
                         Duration::from_secs(45),
                         Duration::from_secs(5),
