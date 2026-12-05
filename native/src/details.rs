@@ -1717,6 +1717,46 @@ impl DetailsPage {
         }
     }
 
+    pub(crate) fn sync_from_library(
+        &mut self,
+        updated: &LibraryGame,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if self.game.key == updated.key {
+            let store_cover = self.game.cover.clone();
+            let store_page = self.game.store_page.clone();
+            let mut next = updated.clone();
+            if next.cover.is_none() {
+                next.cover = store_cover;
+            }
+            if next.store_page.is_none() {
+                next.store_page = store_page;
+            }
+            self.game = next;
+            changed = true;
+        }
+        for offer in &mut self.store_offers {
+            if offer.game.key == updated.key {
+                let store_cover = offer.game.cover.clone();
+                let store_page = offer.game.store_page.clone();
+                let mut next = updated.clone();
+                if next.cover.is_none() {
+                    next.cover = store_cover;
+                }
+                if next.store_page.is_none() {
+                    next.store_page = store_page;
+                }
+                offer.owned_on_store = next.in_library && !next.game_pass_only;
+                offer.game = next;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn mark_store_offer_owned(
         &mut self,
         offer_key: &str,

@@ -24,10 +24,6 @@ fn reserve_port() -> Result<u16, String> {
         .port())
 }
 
-fn extract_websocket_path(html: &str) -> Option<String> {
-    extract_websocket_path_for(html, "tauri://localhost")
-}
-
 fn extract_websocket_path_for(html: &str, origin_needle: &str) -> Option<String> {
     let marker = "/socket/";
     let suffix = "/WebPage";
@@ -643,11 +639,11 @@ mod tests {
     fn extracts_webkit_inspector_socket_only_for_tauri_origin() {
         let html = r#"<div class="targeturl">tauri://localhost</div><input onclick="window.open('Main.html?ws=' + window.location.host + '/socket/1/1/WebPage', '_blank')">"#;
         assert_eq!(
-            extract_websocket_path(html).as_deref(),
+            extract_websocket_path_for(html, "tauri://localhost").as_deref(),
             Some("/socket/1/1/WebPage")
         );
         let foreign = r#"<div class="targeturl">https://example.com</div><input onclick="/socket/1/1/WebPage">"#;
-        assert_eq!(extract_websocket_path(foreign), None);
+        assert_eq!(extract_websocket_path_for(foreign, "tauri://localhost"), None);
     }
 
     #[test]

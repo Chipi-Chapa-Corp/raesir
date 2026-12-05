@@ -81,15 +81,6 @@ impl Launcher {
         {
             self.details = None;
         }
-        self.steam_claim_available = self.backend.steam_claim_available();
-        self.epic_v2_checkout_available = self.backend.epic_v2_checkout_available();
-        if let Some(page) = &self.details {
-            let steam_claim = self.steam_claim_available;
-            let epic_checkout = self.epic_v2_checkout_available;
-            page.update(cx, |page, cx| {
-                page.sync_store_capabilities(steam_claim, epic_checkout, cx);
-            });
-        }
         if self
             .mods
             .as_ref()
@@ -99,6 +90,68 @@ impl Launcher {
         }
         if matches!(&self.confirm, Some(UninstallTarget::Game(key)) if missing(key)) {
             self.confirm = None;
+        }
+        self.steam_claim_available = self.backend.steam_claim_available();
+        self.epic_v2_checkout_available = self.backend.epic_v2_checkout_available();
+        for entry in &mut self.store_games {
+            if let Some(updated) = self.games.iter().find(|g| g.source.key == entry.source.key) {
+                let cover = entry.source.cover.clone();
+                let store_page = entry.source.store_page.clone();
+                entry.source = updated.source.clone();
+                if entry.source.cover.is_none() {
+                    entry.source.cover = cover;
+                }
+                if entry.source.store_page.is_none() {
+                    entry.source.store_page = store_page;
+                }
+            }
+        }
+        for listing in self.store_listings.values_mut() {
+            if let Some(updated) = self
+                .games
+                .iter()
+                .find(|g| g.source.key == listing.primary.key)
+            {
+                let cover = listing.primary.cover.clone();
+                let store_page = listing.primary.store_page.clone();
+                listing.primary = updated.source.clone();
+                if listing.primary.cover.is_none() {
+                    listing.primary.cover = cover;
+                }
+                if listing.primary.store_page.is_none() {
+                    listing.primary.store_page = store_page;
+                }
+            }
+            for offer in &mut listing.offers {
+                if let Some(updated) = self.games.iter().find(|g| g.source.key == offer.game.key) {
+                    let cover = offer.game.cover.clone();
+                    let store_page = offer.game.store_page.clone();
+                    offer.game = updated.source.clone();
+                    if offer.game.cover.is_none() {
+                        offer.game.cover = cover;
+                    }
+                    if offer.game.store_page.is_none() {
+                        offer.game.store_page = store_page;
+                    }
+                    offer.owned_on_store = offer.game.in_library && !offer.game.game_pass_only;
+                }
+            }
+        }
+        if let Some(page) = &self.details {
+            let steam_claim = self.steam_claim_available;
+            let epic_checkout = self.epic_v2_checkout_available;
+            let details_key = page.read(cx).game().key.clone();
+            let updated_game = self
+                .games
+                .iter()
+                .find(|g| g.source.key == details_key)
+                .map(|g| g.source.clone());
+            page.update(cx, |page, cx| {
+                page.sync_store_capabilities(steam_claim, epic_checkout, cx);
+                if let Some(updated) = &updated_game {
+                    page.sync_from_library(updated, cx);
+                }
+            });
         }
         self.report = Some(report);
         self.start_mod_updates(cx);
@@ -581,6 +634,15 @@ impl Launcher {
                 } else {
                     match result {
                         Err(error) => this.notice(error, cx),
+                        Ok(_) if opened_client => {
+                            let client = this
+                                .games
+                                .iter()
+                                .find(|g| g.source.key == key)
+                                .map(|g| raesir_backend::catalog::client_label(&g.source.client))
+                                .unwrap_or("client");
+                            this.notice(format!("Opening {client}…"), cx);
+                        }
                         Ok(message) if !message.starts_with("Sent to ") => this.notice(message, cx),
                         _ => {}
                     }
