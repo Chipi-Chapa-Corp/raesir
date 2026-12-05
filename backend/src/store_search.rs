@@ -500,26 +500,37 @@ fn deduplicate_store_targets(stores: &[String]) -> Vec<String> {
 }
 
 fn merge_library_state(game: &mut LibraryGame, report: &Report) {
+    let target_title = store_group_key(game);
     let Some(existing) = report
         .catalog
         .iter()
         .find(|entry| entry.store == game.store && entry.id.eq_ignore_ascii_case(&game.id))
+        .or_else(|| {
+            (!target_title.is_empty()).then(|| {
+                report.catalog.iter().find(|entry| {
+                    entry.store == game.store
+                        && entry.in_library
+                        && store_group_key(entry) == target_title
+                })
+            })?
+        })
     else {
         return;
     };
-    game.in_library = existing.in_library;
-    game.game_pass |= existing.game_pass;
-    game.game_pass_only = existing.game_pass_only;
-    game.installations = existing.installations.clone();
-    game.client_os = existing.client_os.clone();
-    game.launch = existing.launch.clone();
-    game.install = existing.install.clone();
-    game.library = existing.library.clone();
-    game.uninstall = existing.uninstall.clone();
-    game.mods = existing.mods.clone();
-    game.modded_launch = existing.modded_launch;
-    if existing.ferestre_test.is_some() {
-        game.ferestre_test = existing.ferestre_test.clone();
+    let store_cover = game.cover.clone();
+    let store_page = game.store_page.clone();
+    let store_game_pass = game.game_pass;
+    let store_ferestre_test = game.ferestre_test.clone();
+    *game = existing.clone();
+    game.game_pass |= store_game_pass;
+    if game.cover.is_none() {
+        game.cover = store_cover;
+    }
+    if game.store_page.is_none() {
+        game.store_page = store_page;
+    }
+    if game.ferestre_test.is_none() {
+        game.ferestre_test = store_ferestre_test;
     }
 }
 
@@ -2243,5 +2254,41 @@ mod tests {
         assert!(!items[0].coming_soon);
         assert!(items[1].coming_soon);
         assert!(items[1].price.is_none());
+    }
+
+    #[test]
+    fn merges_installed_library_entry_when_store_uses_regional_or_offer_id() {
+        let mut installed_wot =
+            catalog::entry("wargaming", "WOT.EU.PRODUCTION", "World of Tanks", vec![], "wargaming");
+        installed_wot.in_library = true;
+        installed_wot.client_os = vec![Os::Linux];
+        installed_wot.launch = Some(catalog::url("Proton", "wot://launch".into()));
+        let report: Report = serde_json::from_value(json!({
+            "host_os": "linux",
+            "games": [],
+            "libraries": [],
+            "volumes": [],
+            "warnings": [],
+            "owned_account": null,
+            "catalog": [installed_wot],
+        }))
+        .unwrap();
+        let mut candidate = catalog::entry(
+            "wargaming",
+            "WOT.NA.PRODUCTION",
+            "World of Tanks",
+            vec![],
+            "store:wargaming",
+        );
+        candidate.in_library = false;
+        candidate.store_page = Some(catalog::url(
+            "Wargaming Game Center",
+            "https://worldoftanks.com/en/game/".into(),
+        ));
+        merge_library_state(&mut candidate, &report);
+        assert_eq!(candidate.key, "wargaming:WOT.EU.PRODUCTION");
+        assert!(candidate.in_library);
+        assert!(candidate.launch.is_some());
+        assert!(candidate.store_page.is_some());
     }
 }
