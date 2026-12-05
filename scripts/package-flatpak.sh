@@ -5,12 +5,18 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 # Vendor the locked dependency graph before entering the networkless SDK build.
 # Use a staging tree so neither target/ nor the repository's Git data is copied.
 mkdir -p dist
+fast_mode="${RAESIR_FLATPAK_FAST:-0}"
 stage=dist/flatpak-source
 build_dir=dist/flatpak-build
 state_dir="${RAESIR_FLATPAK_STATE_DIR:-dist/flatpak-state}"
 repo_dir=dist/flatpak-repo
 cache_options=()
-scratch_dirs=("$stage" "$build_dir" "$repo_dir")
+scratch_dirs=("$stage" "$build_dir")
+if [[ "$fast_mode" == "1" && -n "${RAESIR_FLATPAK_STATE_DIR:-}" ]]; then
+  repo_dir="$state_dir/repo"
+else
+  scratch_dirs+=("$repo_dir")
+fi
 if [[ -z "${RAESIR_FLATPAK_STATE_DIR:-}" ]]; then
   scratch_dirs+=("$state_dir")
   cache_options+=(--disable-cache)
@@ -52,15 +58,20 @@ PY
 manifest=build/com.chipichapa.raesir.json
 cargo_target=""
 if [[ -n "${RAESIR_FLATPAK_STATE_DIR:-}" ]]; then
-  mkdir -p "$state_dir/cargo-target"
-  cargo_target="$(realpath -- "$state_dir/cargo-target")"
+  if [[ "$fast_mode" == "1" ]]; then
+    mkdir -p "$state_dir/cargo-target-fast"
+    cargo_target="$(realpath -- "$state_dir/cargo-target-fast")"
+  else
+    mkdir -p "$state_dir/cargo-target"
+    cargo_target="$(realpath -- "$state_dir/cargo-target")"
+  fi
 fi
-if [[ -n "$cargo_target" || -n "${RAESIR_NEXUS_OAUTH_CLIENT_ID:-}" || -n "${RAESIR_NEXUS_OAUTH_REDIRECT_URI:-}" || -n "${RAESIR_NEXUS_OAUTH_SCOPE:-}" ]]; then
+if [[ "$fast_mode" == "1" || -n "$cargo_target" || -n "${RAESIR_NEXUS_OAUTH_CLIENT_ID:-}" || -n "${RAESIR_NEXUS_OAUTH_REDIRECT_URI:-}" || -n "${RAESIR_NEXUS_OAUTH_SCOPE:-}" ]]; then
   # Flatpak Builder uses the manifest path to identify its module cache.
   cached_manifest="dist/${manifest##*/}"
   scratch_dirs+=("$cached_manifest")
   # Only the launcher build needs access to the compiled Rust dependencies.
-  python3 - "$manifest" "$cached_manifest" "$cargo_target" "$vendor_mount" <<'PY'
+  python3 - "$manifest" "$cached_manifest" "$cargo_target" "$vendor_mount" "$fast_mode" <<'PY'
 import json, os, pathlib, sys
 source, destination = map(pathlib.Path, sys.argv[1:3])
 manifest = json.loads(source.read_text())
@@ -73,6 +84,14 @@ if sys.argv[3]:
     options.setdefault("build-args", []).append(f"--bind-mount={target}={sys.argv[3]}")
 if sys.argv[4]:
     options.setdefault("build-args", []).append(f"--bind-mount=/run/raesir-vendor={sys.argv[4]}")
+if sys.argv[5] == "1":
+    env["CARGO_INCREMENTAL"] = "1"
+    env["CARGO_PROFILE_RELEASE_LTO"] = "false"
+    env["CARGO_PROFILE_RELEASE_CODEGEN_UNITS"] = "256"
+    env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "2"
+    env["CARGO_PROFILE_RELEASE_STRIP"] = "none"
+    env["RUSTFLAGS"] = "-C link-arg=-B/usr/lib/sdk/rust-stable/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld -C link-arg=-fuse-ld=lld"
+    options["no-debuginfo"] = True
 for key in ("RAESIR_NEXUS_OAUTH_CLIENT_ID", "RAESIR_NEXUS_OAUTH_REDIRECT_URI", "RAESIR_NEXUS_OAUTH_SCOPE"):
     if value := os.environ.get(key):
         env[key] = value
@@ -82,9 +101,16 @@ os.utime(destination, (st.st_atime, st.st_mtime))
 PY
   manifest="$cached_manifest"
 fi
-flatpak-builder --force-clean --disable-rofiles-fuse "${cache_options[@]}" \
+builder_extra=()
+if [[ "$fast_mode" == "1" ]]; then
+  builder_extra+=(--user --install)
+fi
+flatpak-builder --force-clean --disable-rofiles-fuse "${cache_options[@]}" "${builder_extra[@]}" \
   --delete-build-dirs --state-dir="$state_dir" --repo="$repo_dir" \
   "$build_dir" "$manifest"
+if [[ "$fast_mode" == "1" ]]; then
+  exit 0
+fi
 # Verify against the user's Platform, which has fewer libraries than the SDK.
 flatpak build --runtime "$build_dir" sh -ec '
   /app/bin/raesir --version
