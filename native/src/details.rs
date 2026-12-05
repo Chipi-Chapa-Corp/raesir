@@ -1420,6 +1420,30 @@ impl DetailsPage {
                 && raesir_backend::actions::install_limitation(&self.game).is_none()
                 && crate::downloads::has_primary_action(p)
         });
+        let free_steam_install = (!installable
+            && self.game.launch.is_none()
+            && working.is_none()
+            && play_button.is_none()
+            && self.steam_claim_available)
+            .then(|| {
+                self.store_offers.iter().find_map(|offer| {
+                    let unavailable = matches!(
+                        offer.eligibility.verdict,
+                        raesir_backend::store_search::EligibilityVerdict::Incompatible
+                            | raesir_backend::store_search::EligibilityVerdict::Unavailable
+                    );
+                    (offer.game.store == "steam"
+                        && !offer.owned_on_store
+                        && !unavailable
+                        && offer.price.as_ref().is_some_and(|p| p.is_free))
+                    .then(|| {
+                        let appid = offer.game.id.parse::<u32>().ok()?;
+                        Some((offer.game.key.clone(), appid, offer.game.title.clone()))
+                    })
+                    .flatten()
+                })
+            })
+            .flatten();
         let primary_action = if installable { "install" } else { "launch" };
         let primary_tip = play_button
             .map(|button| button.label().to_owned())
@@ -1431,6 +1455,8 @@ impl DetailsPage {
                         .as_ref()
                         .and_then(|a| a.note.clone())
                         .unwrap_or_else(|| "Install".into())
+                } else if free_steam_install.is_some() {
+                    "Install free on Steam".into()
                 } else {
                     "Play".into()
                 }
@@ -1454,27 +1480,46 @@ impl DetailsPage {
                     }),
             );
         }
-        let show_primary =
-            installable || self.game.launch.is_some() || working.is_some() || play_button.is_some();
+        let show_primary = installable
+            || free_steam_install.is_some()
+            || self.game.launch.is_some()
+            || working.is_some()
+            || play_button.is_some();
         actions = actions.when(show_primary, |d| {
             d.child(
                 game_action_button(
                     play_button.map_or("details-primary-action", PlayButton::element_id),
                     play_button,
                     working,
-                    if installable { "install" } else { "play" },
+                    if installable || free_steam_install.is_some() {
+                        "install"
+                    } else {
+                        "play"
+                    },
                     Some(primary_tip),
                 )
                 .h(rems(3.3))
                 .min_w(rems(3.3))
                 .on_click(move |_, _, cx| {
                     action_owner
-                        .update(cx, |this, cx| match play_button {
-                            Some(PlayButton::Quit) => this.action(key.clone(), "quit", cx),
-                            None if !this.primary_download_action(&key, cx) => {
-                                this.action(key.clone(), primary_action, cx);
+                        .update(cx, |this, cx| {
+                            if let Some((offer_key, appid, title)) = &free_steam_install {
+                                this.claim_steam_free(
+                                    offer_key.clone(),
+                                    *appid,
+                                    true,
+                                    title.clone(),
+                                    cx,
+                                );
+                                return;
                             }
-                            _ => {}
+                            match play_button {
+                                Some(PlayButton::Quit) => this.action(key.clone(), "quit", cx),
+                                None if !this.primary_download_action(&key, cx) => {
+                                    this.action(key.clone(), primary_action, cx);
+                                }
+                                _ => {}
+                            }
                         })
                         .ok();
                 }),
@@ -1734,7 +1779,7 @@ impl DetailsPage {
                             && self.epic_v2_checkout_available
                             && offer.epic_namespace.is_some();
                         if steam_free {
-                            18.5_f32
+                            12.6_f32
                         } else if epic_direct {
                             8.2_f32
                         } else {
@@ -1893,21 +1938,18 @@ impl DetailsPage {
                                             let add_owner = owner.clone();
                                             let add_key = offer_key.clone();
                                             let add_title = offer_title.clone();
-                                            let inst_owner = owner.clone();
-                                            let inst_key = offer_key.clone();
-                                            let inst_title = offer_title.clone();
                                             d.child(
                                                 div()
                                                     .id(("details-steam-claim", idx))
-                                                    .px(rems(0.9))
+                                                    .px(rems(0.95))
                                                     .py(rems(0.45))
                                                     .rounded_full()
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(rgba(0xffffff1a))
-                                                    .text_color(rgb(0xf0f8f3))
+                                                    .bg(rgba(0xdcece4f2))
+                                                    .text_color(rgb(0x181c1a))
                                                     .when(!any_pending, |d| {
                                                         d.cursor_pointer()
-                                                            .hover(|s| s.bg(rgba(0xffffff2c)))
+                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
                                                             .on_click(move |_, _, cx| {
                                                                 add_owner
                                                                     .update(cx, |this, cx| {
@@ -1927,39 +1969,6 @@ impl DetailsPage {
                                                         "Adding…"
                                                     } else {
                                                         "Add to library"
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("details-steam-install", idx))
-                                                    .px(rems(0.95))
-                                                    .py(rems(0.45))
-                                                    .rounded_full()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(rgba(0xdcece4f2))
-                                                    .text_color(rgb(0x181c1a))
-                                                    .when(!any_pending, |d| {
-                                                        d.cursor_pointer()
-                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
-                                                            .on_click(move |_, _, cx| {
-                                                                inst_owner
-                                                                    .update(cx, |this, cx| {
-                                                                        this.claim_steam_free(
-                                                                            inst_key.clone(),
-                                                                            appid,
-                                                                            true,
-                                                                            inst_title.clone(),
-                                                                            cx,
-                                                                        );
-                                                                    })
-                                                                    .ok();
-                                                            })
-                                                    })
-                                                    .when(any_pending, |d| d.opacity(0.6))
-                                                    .child(if is_pending {
-                                                        "Working…"
-                                                    } else {
-                                                        "Install"
                                                     }),
                                             )
                                         })
