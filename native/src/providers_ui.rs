@@ -231,6 +231,10 @@ impl Launcher {
             .as_ref()
             .map(|(id, action, _)| (*id, *action));
         let xbox_action = self.ferestre_task.as_ref().map(|(action, _)| *action);
+        let xbox_runtime_busy = self
+            .download_operations
+            .get(raesir_backend::ferestre::RUNTIME_JOB)
+            .is_some_and(|progress| progress.active());
 
         modal(42., |panel| {
             panel
@@ -503,6 +507,67 @@ impl Launcher {
                                                     )
                                                 }),
                                         ),
+                                    )
+                                    .when(
+                                        id == ProviderId::Xbox && status.managed_installed,
+                                        |d| {
+                                            let cli_available =
+                                                xbox_action.is_none() && !xbox_runtime_busy;
+                                            let cli_label = match xbox_action {
+                                                Some(FerestreSetup::UpdateCli) => "Checking CLI…",
+                                                Some(FerestreSetup::MaintainCli) => "Working…",
+                                                _ => "Update or repair CLI",
+                                            };
+                                            let runtime_label = if xbox_runtime_busy
+                                                || xbox_action
+                                                    == Some(FerestreSetup::MaintainRuntime)
+                                            {
+                                                "Updating runtime…"
+                                            } else {
+                                                "Update or repair runtime"
+                                            };
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap(rems(0.35))
+                                                    .child(
+                                                        text_button(
+                                                            "provider-xbox-cli-maintain",
+                                                            cli_label,
+                                                        )
+                                                        .bg(rgba(0xffffff12))
+                                                        .when(cli_available, |d| {
+                                                            d.on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.configure_ferestre(
+                                                                        FerestreSetup::MaintainCli,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        text_button(
+                                                            "provider-xbox-runtime-maintain",
+                                                            runtime_label,
+                                                        )
+                                                        .bg(rgba(0xffffff12))
+                                                        .when(cli_available, |d| {
+                                                            d.on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.configure_ferestre(
+                                                                        FerestreSetup::MaintainRuntime,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        }),
+                                                    ),
+                                            )
+                                        },
                                     )
                             })),
                         ),

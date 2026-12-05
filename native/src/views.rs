@@ -487,12 +487,6 @@ impl Launcher {
             .as_ref()
             .map(|r| r.warnings.clone())
             .unwrap_or_default();
-        let xbox = self.report.as_ref().filter(|report| report.host_os == Os::Linux)
-            .and_then(|report| report.linux_systems.iter().find(|system| system.root == "/"))
-            .filter(|_| raesir_backend::ferestre::setup_supported());
-        let xbox_action = self.ferestre_task.as_ref().map(|(action, _)| *action);
-        let xbox_runtime_busy = self.download_operations.get(raesir_backend::ferestre::RUNTIME_JOB)
-            .is_some_and(|progress| progress.active());
         div().absolute().inset_0()
             .child(pill()
             .id("settings-panel")
@@ -551,48 +545,6 @@ impl Launcher {
             )
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
-            })
-            .when_some(xbox, |d, system| {
-                let (label, action) = if system.managed_ferestre {
-                    ("Update or repair", FerestreSetup::MaintainCli)
-                } else {
-                    ("Install managed CLI", FerestreSetup::Install)
-                };
-                let label = match xbox_action {
-                    Some(FerestreSetup::UpdateCli) => "Checking…",
-                    Some(FerestreSetup::UninstallCli) => "Uninstalling…",
-                    Some(setup) if setup == action => "Working…",
-                    _ => label,
-                };
-                let cli_available = xbox_action.is_none() && !xbox_runtime_busy;
-                d.child(
-                    div().flex().items_center().justify_between()
-                        .child("Xbox CLI")
-                        .child(div().flex().items_center().gap(rems(0.35))
-                            .child(text_button("xbox-cli-setting", label)
-                                .when(cli_available, |d| d.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.configure_ferestre(action, cx);
-                                }))))
-                            .when(system.managed_ferestre, |d| d.child(
-                                text_button("uninstall-xbox-cli", "Uninstall")
-                                    .when(cli_available, |d| d.on_click(cx.listener(|this, _, _, cx| {
-                                        this.confirm = Some(UninstallTarget::XboxCli);
-                                        cx.notify();
-                                    })))
-                            )))
-                )
-                .when(system.managed_ferestre, |d| d.child(
-                    div().flex().items_center().justify_between()
-                        .child("Xbox runtime")
-                        .child(text_button("xbox-runtime-setting", if xbox_runtime_busy || xbox_action == Some(FerestreSetup::MaintainRuntime) {
-                            "Working…"
-                        } else {
-                            "Update or repair"
-                        })
-                            .when(xbox_action.is_none() && !xbox_runtime_busy, |d| d.on_click(cx.listener(|this, _, _, cx| {
-                                this.configure_ferestre(FerestreSetup::MaintainRuntime, cx);
-                            }))))
-                ))
             })
             .children(warnings.into_iter().map(|warning| {
                 div()
@@ -689,10 +641,6 @@ impl Launcher {
             return div().into_any_element();
         };
         let (title, note) = match &target {
-            UninstallTarget::XboxCli => (
-                "Uninstall the Xbox CLI?".into(),
-                "Removes the Ferestre CLI installed by Raesir. Your Xbox games, sign-in, and runtime are kept.".into(),
-            ),
             UninstallTarget::Provider(id) => match id {
                 raesir_backend::providers::ProviderId::Xbox => (
                     "Uninstall the Xbox CLI?".into(),
@@ -755,7 +703,6 @@ impl Launcher {
                                     this.confirm = None;
                                     match &target {
                                         UninstallTarget::Game(key) => this.dispatch(key.clone(), "uninstall", cx),
-                                        UninstallTarget::XboxCli => this.configure_ferestre(FerestreSetup::UninstallCli, cx),
                                         UninstallTarget::Provider(id) => this.uninstall_provider(*id, cx),
                                     }
                                 })),

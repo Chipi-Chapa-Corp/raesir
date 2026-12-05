@@ -67,7 +67,6 @@ const CARD_POSTER_RATIO: f32 = 1.5;
 #[derive(Clone)]
 enum UninstallTarget {
     Game(String),
-    XboxCli,
     Provider(raesir_backend::providers::ProviderId),
 }
 
