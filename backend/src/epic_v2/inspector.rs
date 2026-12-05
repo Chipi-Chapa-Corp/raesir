@@ -25,13 +25,37 @@ fn reserve_port() -> Result<u16, String> {
 }
 
 fn extract_websocket_path(html: &str) -> Option<String> {
-    if !html.contains("tauri://localhost") {
+    extract_websocket_path_for(html, "tauri://localhost")
+}
+
+fn extract_websocket_path_for(html: &str, origin_needle: &str) -> Option<String> {
+    let marker = "/socket/";
+    let suffix = "/WebPage";
+    let mut rows = html.split("<tr");
+    let _header = rows.next();
+    let mut saw_row = false;
+    for row in rows {
+        saw_row = true;
+        if !row.contains(origin_needle) {
+            continue;
+        }
+        let start = row.find(marker)?;
+        let rest = &row[start..];
+        let end = rest.find(suffix)? + suffix.len();
+        let candidate = &rest[..end];
+        let valid = candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_'));
+        if valid {
+            return Some(candidate.to_owned());
+        }
+    }
+    if saw_row || !html.contains(origin_needle) {
         return None;
     }
-    let marker = "/socket/";
     let start = html.find(marker)?;
     let rest = &html[start..];
-    let end = rest.find("/WebPage")? + "/WebPage".len();
+    let end = rest.find(suffix)? + suffix.len();
     let candidate = &rest[..end];
     let valid = candidate
         .bytes()
@@ -40,6 +64,10 @@ fn extract_websocket_path(html: &str) -> Option<String> {
 }
 
 fn find_websocket_path(port: u16) -> Option<String> {
+    find_websocket_path_for(port, "tauri://localhost")
+}
+
+fn find_websocket_path_for(port: u16, origin_needle: &str) -> Option<String> {
     let client = reqwest::blocking::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(2))
@@ -54,7 +82,7 @@ fn find_websocket_path(port: u16) -> Option<String> {
         .ok()?
         .text()
         .ok()?;
-    extract_websocket_path(&html)
+    extract_websocket_path_for(&html, origin_needle)
 }
 
 pub struct Session {
@@ -68,6 +96,10 @@ impl Session {
     pub fn connect(port: u16) -> Result<Self, String> {
         let path = find_websocket_path(port)
             .ok_or("Epic Games Launcher v2 inspector target is not ready")?;
+        Self::connect_path(port, &path)
+    }
+
+    pub fn connect_path(port: u16, path: &str) -> Result<Self, String> {
         let url = format!("ws://127.0.0.1:{port}{path}");
         let stream = TcpStream::connect_timeout(
             &SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
@@ -363,108 +395,223 @@ pub fn checkout_offer(
     if namespace.is_empty() || offer_id.is_empty() {
         return Err("Epic Games offer metadata is incomplete.".into());
     }
-    let mut session = ensure_hidden_session(custom_path)?;
-    let ns_json = serde_json::to_string(namespace).map_err(|_| "Invalid offer namespace")?;
-    let id_json = serde_json::to_string(offer_id).map_err(|_| "Invalid offer id")?;
-    let init_js = build_checkout_script(&ns_json, &id_json);
-    session.eval_string(&init_js)?;
+    let mut main_session = ensure_hidden_session(custom_path)?;
+    let port = INSPECTOR_PORT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .ok_or("Epic Games Launcher v2 inspector port is unavailable")?;
 
-    let deadline = Instant::now() + Duration::from_secs(600);
-    while Instant::now() < deadline {
-        let state = match session.eval_string("window.__raesirCheckoutState || 'pending'") {
-            Ok(state) => state,
-            Err(_) => return Ok(false),
-        };
-        if state == "ok" {
-            session.hide_window();
-            thread::sleep(Duration::from_millis(600));
-            return Ok(true);
+    main_session.eval_string(&build_checkout_prepare_script())?;
+    let prep_deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if Instant::now() >= prep_deadline {
+            cleanup_checkout_host(&mut main_session);
+            return Err("Epic Games checkout host did not become ready in time.".into());
         }
-        if state == "cancelled" {
-            session.hide_window();
-            return Ok(false);
+        let state = main_session
+            .eval_string("window.__raesirCheckoutPrep || 'pending'")
+            .unwrap_or_else(|_| "err:Inspector connection closed".into());
+        if state == "ready" {
+            break;
         }
         if let Some(err) = state.strip_prefix("err:") {
-            session.hide_window();
+            cleanup_checkout_host(&mut main_session);
             return Err(err.to_owned());
         }
-        thread::sleep(Duration::from_millis(250));
+        main_session.hide_window();
+        thread::sleep(Duration::from_millis(180));
     }
-    session.hide_window();
-    Ok(false)
+
+    let store_deadline = Instant::now() + Duration::from_secs(15);
+    let mut store_path = None;
+    while Instant::now() < store_deadline {
+        main_session.hide_window();
+        if let Some(path) = find_websocket_path_for(port, "store.epicgames.com") {
+            store_path = Some(path);
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    let Some(store_path) = store_path else {
+        cleanup_checkout_host(&mut main_session);
+        return Err("Epic Games store webview did not become ready in time.".into());
+    };
+
+    let mut store_session = match Session::connect_path(port, &store_path) {
+        Ok(session) => session,
+        Err(err) => {
+            cleanup_checkout_host(&mut main_session);
+            return Err(err);
+        }
+    };
+    let bridge_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < bridge_deadline {
+        main_session.hide_window();
+        if store_session
+            .eval_string("typeof window.__TAURI_INTERNALS__?.invoke === 'function' ? 'ready' : 'wait'")
+            .is_ok_and(|s| s == "ready")
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+
+    let ns_json = serde_json::to_string(namespace).map_err(|_| "Invalid offer namespace")?;
+    let id_json = serde_json::to_string(offer_id).map_err(|_| "Invalid offer id")?;
+    if let Err(err) = store_session.eval_string(&build_checkout_invoke_script(&ns_json, &id_json)) {
+        cleanup_checkout_host(&mut main_session);
+        return Err(err);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(600);
+    let outcome = loop {
+        if Instant::now() >= deadline {
+            break Ok(false);
+        }
+        let state = match store_session.eval_string("window.__raesirCheckoutState || 'pending'") {
+            Ok(state) => state,
+            Err(_) => break Ok(false),
+        };
+        if state == "ok" {
+            break Ok(true);
+        }
+        if state == "cancelled" {
+            break Ok(false);
+        }
+        if let Some(err) = state.strip_prefix("err:") {
+            break Err(err.to_owned());
+        }
+        thread::sleep(Duration::from_millis(250));
+    };
+
+    if matches!(outcome, Ok(true)) {
+        let _ = main_session.eval_string(
+            "(() => { try { window.__TAURI_INTERNALS__.invoke('get_library_full_bundle'); } catch (_) {} return 'ok'; })()",
+        );
+    }
+    cleanup_checkout_host(&mut main_session);
+    if matches!(outcome, Ok(true)) {
+        thread::sleep(Duration::from_millis(700));
+    }
+    outcome
 }
 
-fn build_checkout_script(ns_json: &str, id_json: &str) -> String {
+fn cleanup_checkout_host(session: &mut Session) {
+    let _ = session.eval_string(
+        "(() => { if (typeof window.__raesirCheckoutCleanup === 'function') window.__raesirCheckoutCleanup(); return 'ok'; })()",
+    );
+    session.hide_window();
+}
+
+fn build_checkout_prepare_script() -> String {
+    r#"(() => {
+        if (typeof window.__raesirCheckoutCleanup === 'function') {
+            try { window.__raesirCheckoutCleanup(); } catch (_) {}
+        }
+        window.__raesirCheckoutPrep = 'pending';
+        const internals = window.__TAURI_INTERNALS__;
+        const hide = async () => {
+            try { await internals.invoke('plugin:window|hide', { label: 'main' }); } catch (_) {}
+        };
+        const sizeCompact = async () => {
+            const w = 540, h = 740;
+            const x = Math.max(0, Math.round(((window.screen?.availWidth || 1440) - w) / 2));
+            const y = Math.max(0, Math.round(((window.screen?.availHeight || 900) - h) / 2));
+            try { await internals.invoke('plugin:window|unmaximize', { label: 'main' }); } catch (_) {}
+            try { await internals.invoke('plugin:window|set_size', { label: 'main', value: { Logical: { width: w, height: h } } }); } catch (_) {}
+            try { await internals.invoke('plugin:window|set_position', { label: 'main', value: { Logical: { x, y } } }); } catch (_) {}
+            try { await internals.invoke('plugin:window|set_title', { label: 'main', value: 'Epic Games Checkout' }); } catch (_) {}
+        };
+        let unlistenId = null;
+        let overlayVisible = false;
+        const keepHidden = setInterval(() => {
+            if (!overlayVisible) hide();
+        }, 120);
+        const prevVisibility = document.documentElement.style.visibility;
+        const prevBg = document.documentElement.style.background;
+        window.__raesirCheckoutCleanup = () => {
+            overlayVisible = false;
+            clearInterval(keepHidden);
+            hide();
+            if (unlistenId !== null) {
+                const id = unlistenId;
+                unlistenId = null;
+                internals.invoke('plugin:event|unlisten', {
+                    event: 'checkout-overlay-visibility-event',
+                    eventId: id
+                }).catch(() => {});
+            }
+            document.documentElement.style.visibility = prevVisibility;
+            document.documentElement.style.background = prevBg;
+            internals.invoke('plugin:window|set_title', { label: 'main', value: 'Epic Games Launcher' }).catch(() => {});
+            window.__raesirCheckoutCleanup = null;
+        };
+        (async () => {
+            try {
+                await hide();
+                let auth = null;
+                for (let i = 0; i < 20; i++) {
+                    auth = await internals.invoke('auth_get_state');
+                    if (auth && auth.authenticationStatus === 'authenticated') break;
+                    const status = String(auth?.authenticationStatus || '').toLowerCase();
+                    if (!auth?.restoreRetrying && status === 'unauthenticated' && i >= 3) break;
+                    await new Promise((r) => setTimeout(r, 250));
+                }
+                if (!auth || auth.authenticationStatus !== 'authenticated') {
+                    window.__raesirCheckoutPrep = 'err:Sign in to Epic Games v2 in Settings -> Providers first.';
+                    return;
+                }
+                await sizeCompact();
+                document.documentElement.style.visibility = 'hidden';
+                document.documentElement.style.background = '#121212';
+                const cb = internals.transformCallback((ev) => {
+                    const visible = ev && (ev.payload === true || (ev.payload && ev.payload.visible === true));
+                    overlayVisible = Boolean(visible);
+                    if (overlayVisible) {
+                        sizeCompact().then(() => {
+                            if (!overlayVisible) return;
+                            internals.invoke('plugin:window|show', { label: 'main' }).catch(() => {});
+                            internals.invoke('plugin:window|set_focus', { label: 'main' }).catch(() => {});
+                        });
+                    } else {
+                        hide();
+                    }
+                });
+                try {
+                    unlistenId = await internals.invoke('plugin:event|listen', {
+                        event: 'checkout-overlay-visibility-event',
+                        target: { kind: 'Any' },
+                        handler: cb
+                    });
+                } catch (_) {}
+                try {
+                    await internals.invoke('store_create_webview', {
+                        bounds: { x: 0, y: 0, width: 540, height: 740 },
+                        revealOnLoad: false
+                    });
+                } catch (_) {}
+                window.__raesirCheckoutPrep = 'ready';
+            } catch (e) {
+                const msg = typeof e === 'string' ? e : (e && e.message ? e.message : JSON.stringify(e));
+                window.__raesirCheckoutPrep = 'err:Epic Games checkout setup failed: ' + msg;
+            }
+        })();
+        return 'started';
+    })()"#
+        .to_owned()
+}
+
+fn build_checkout_invoke_script(ns_json: &str, id_json: &str) -> String {
     format!(
         r#"(() => {{
             window.__raesirCheckoutState = 'pending';
             const internals = window.__TAURI_INTERNALS__;
-            const hide = async () => {{
-                try {{ await internals.invoke('plugin:window|hide', {{ label: 'main' }}); }} catch (_) {{}}
-            }};
-            const sizeCompact = async () => {{
-                const w = 540, h = 740;
-                const x = Math.max(0, Math.round(((window.screen?.availWidth || 1440) - w) / 2));
-                const y = Math.max(0, Math.round(((window.screen?.availHeight || 900) - h) / 2));
-                try {{ await internals.invoke('plugin:window|unmaximize', {{ label: 'main' }}); }} catch (_) {{}}
-                try {{ await internals.invoke('plugin:window|set_size', {{ label: 'main', value: {{ Logical: {{ width: w, height: h }} }} }}); }} catch (_) {{}}
-                try {{ await internals.invoke('plugin:window|set_position', {{ label: 'main', value: {{ Logical: {{ x, y }} }} }}); }} catch (_) {{}}
-                try {{ await internals.invoke('plugin:window|set_title', {{ label: 'main', value: 'Epic Games Checkout' }}); }} catch (_) {{}}
-            }};
-            const run = async () => {{
-                let unlistenId = null;
-                let overlayVisible = false;
-                const keepHidden = setInterval(() => {{
-                    if (!overlayVisible) hide();
-                }}, 120);
-                const prevVisibility = document.documentElement.style.visibility;
-                const prevBg = document.documentElement.style.background;
+            (async () => {{
                 try {{
-                    await hide();
-                    let auth = null;
-                    for (let i = 0; i < 20; i++) {{
-                        auth = await internals.invoke('auth_get_state');
-                        if (auth && auth.authenticationStatus === 'authenticated') break;
-                        const status = String(auth?.authenticationStatus || '').toLowerCase();
-                        if (!auth?.restoreRetrying && status === 'unauthenticated' && i >= 3) break;
-                        await new Promise((r) => setTimeout(r, 250));
-                    }}
-                    if (!auth || auth.authenticationStatus !== 'authenticated') {{
-                        window.__raesirCheckoutState = 'err:Sign in to Epic Games v2 in Settings -> Providers first.';
-                        return;
-                    }}
-                    await sizeCompact();
-                    document.documentElement.style.visibility = 'hidden';
-                    document.documentElement.style.background = '#121212';
-
-                    const cb = internals.transformCallback((ev) => {{
-                        const visible = ev && (ev.payload === true || (ev.payload && ev.payload.visible === true));
-                        overlayVisible = Boolean(visible);
-                        if (overlayVisible) {{
-                            sizeCompact().then(() => {{
-                                if (!overlayVisible) return;
-                                internals.invoke('plugin:window|show', {{ label: 'main' }}).catch(() => {{}});
-                                internals.invoke('plugin:window|set_focus', {{ label: 'main' }}).catch(() => {{}});
-                            }});
-                        }} else {{
-                            hide();
-                        }}
-                    }});
-                    try {{
-                        unlistenId = await internals.invoke('plugin:event|listen', {{
-                            event: 'checkout-overlay-visibility-event',
-                            target: {{ kind: 'Any' }},
-                            handler: cb
-                        }});
-                    }} catch (_) {{}}
-
                     const res = await internals.invoke('bridge_request_purchase', {{
                         offers: [{{ offerNamespace: {ns_json}, offerId: {id_json} }}]
                     }});
-                    overlayVisible = false;
-                    await hide();
                     if (res && typeof res === 'object' && res.outcome === 'success') {{
-                        try {{ await internals.invoke('get_library_full_bundle'); }} catch (_) {{}}
                         window.__raesirCheckoutState = 'ok';
                     }} else {{
                         const reason = (res && typeof res === 'object' && res.value) ? String(res.value) : 'PurchaseFailure';
@@ -481,24 +628,8 @@ fn build_checkout_script(ns_json: &str, id_json: &str) -> String {
                     }} else {{
                         window.__raesirCheckoutState = 'err:Epic Games checkout failed: ' + msg;
                     }}
-                }} finally {{
-                    overlayVisible = false;
-                    clearInterval(keepHidden);
-                    await hide();
-                    if (unlistenId !== null) {{
-                        try {{
-                            await internals.invoke('plugin:event|unlisten', {{
-                                event: 'checkout-overlay-visibility-event',
-                                eventId: unlistenId
-                            }});
-                        }} catch (_) {{}}
-                    }}
-                    document.documentElement.style.visibility = prevVisibility;
-                    document.documentElement.style.background = prevBg;
-                    try {{ await internals.invoke('plugin:window|set_title', {{ label: 'main', value: 'Epic Games Launcher' }}); }} catch (_) {{}}
                 }}
-            }};
-            run();
+            }})();
             return 'started';
         }})()"#
     )
@@ -520,14 +651,28 @@ mod tests {
     }
 
     #[test]
-    fn checkout_script_binds_offer_and_overlay_visibility_handlers() {
+    fn extracts_store_webview_target_separately_from_main_target() {
+        let html = r#"<table><tbody><tr><td class="data"><div class="targeturl">tauri://localhost/library</div></td><td><input onclick="window.open('Main.html?ws=' + window.location.host + '/socket/1/1/WebPage')"></td></tr></tbody><tbody><tr><td class="data"><div class="targeturl">https://store.epicgames.com/?lang=en-US</div></td><td><input onclick="window.open('Main.html?ws=' + window.location.host + '/socket/1/3/WebPage')"></td></tr></tbody></table>"#;
+        assert_eq!(
+            extract_websocket_path_for(html, "tauri://localhost").as_deref(),
+            Some("/socket/1/1/WebPage")
+        );
+        assert_eq!(
+            extract_websocket_path_for(html, "store.epicgames.com").as_deref(),
+            Some("/socket/1/3/WebPage")
+        );
+    }
+
+    #[test]
+    fn checkout_scripts_bind_offer_and_overlay_visibility_handlers() {
+        let prep = build_checkout_prepare_script();
+        assert!(prep.contains("checkout-overlay-visibility-event"));
+        assert!(prep.contains("store_create_webview"));
         let ns = serde_json::to_string("fn").unwrap();
         let id = serde_json::to_string("09176f4ff7564bbbb499bbe20bd6348f").unwrap();
-        let js = build_checkout_script(&ns, &id);
-        assert!(js.contains("bridge_request_purchase"));
-        assert!(js.contains("checkout-overlay-visibility-event"));
-        assert!(js.contains("get_library_full_bundle"));
-        assert!(js.contains(r#"offerNamespace: "fn""#));
-        assert!(js.contains(r#"offerId: "09176f4ff7564bbbb499bbe20bd6348f""#));
+        let invoke = build_checkout_invoke_script(&ns, &id);
+        assert!(invoke.contains("bridge_request_purchase"));
+        assert!(invoke.contains(r#"offerNamespace: "fn""#));
+        assert!(invoke.contains(r#"offerId: "09176f4ff7564bbbb499bbe20bd6348f""#));
     }
 }

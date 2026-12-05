@@ -19,15 +19,35 @@ cleanup() { rm -rf -- "${scratch_dirs[@]}"; }
 trap cleanup EXIT
 cleanup
 mkdir -p "$stage/.cargo"
-cp Cargo.toml Cargo.lock LICENSE "$stage/"
-cp -R native backend static build scripts "$stage/"
-cargo vendor --locked --versioned-dirs "$stage/vendor" > "$stage/.cargo/config.toml"
-# cargo vendor prints a host path; the SDK needs a path relative to its sources.
-python3 - "$stage/.cargo/config.toml" <<'PY'
+cp -a Cargo.toml Cargo.lock LICENSE "$stage/"
+cp -a native backend static build scripts "$stage/"
+vendor_dir="$stage/vendor"
+vendor_target="vendor"
+vendor_mount=""
+if [[ -n "${RAESIR_FLATPAK_STATE_DIR:-}" ]]; then
+  mkdir -p "$state_dir"
+  vendor_dir="$state_dir/vendor"
+  vendor_stamp="$state_dir/vendor.lock.sha256"
+  vendor_config="$state_dir/vendor.config.toml"
+  lock_hash="$(sha256sum Cargo.lock | awk '{print $1}')"
+  if [[ ! -d "$vendor_dir" || ! -f "$vendor_config" || "$(cat "$vendor_stamp" 2>/dev/null || true)" != "$lock_hash" ]]; then
+    rm -rf -- "$vendor_dir"
+    cargo vendor --locked --versioned-dirs "$vendor_dir" > "$vendor_config"
+    printf '%s\n' "$lock_hash" > "$vendor_stamp"
+  fi
+  cp "$vendor_config" "$stage/.cargo/config.toml"
+  vendor_target="/run/raesir-vendor"
+  vendor_mount="$(realpath -- "$vendor_dir")"
+else
+  cargo vendor --locked --versioned-dirs "$vendor_dir" > "$stage/.cargo/config.toml"
+fi
+# cargo vendor prints a host path; the SDK needs a path valid inside the sandbox.
+python3 - "$stage/.cargo/config.toml" "$vendor_target" <<'PY'
 import pathlib, sys
 path = pathlib.Path(sys.argv[1])
+target = sys.argv[2]
 lines = path.read_text().splitlines()
-path.write_text('\n'.join('directory = "vendor"' if line.startswith('directory = ') else line for line in lines) + '\n')
+path.write_text('\n'.join(f'directory = "{target}"' if line.startswith('directory = ') else line for line in lines) + '\n')
 PY
 manifest=build/com.chipichapa.raesir.json
 cargo_target=""
@@ -40,7 +60,7 @@ if [[ -n "$cargo_target" || -n "${RAESIR_NEXUS_OAUTH_CLIENT_ID:-}" || -n "${RAES
   cached_manifest="dist/${manifest##*/}"
   scratch_dirs+=("$cached_manifest")
   # Only the launcher build needs access to the compiled Rust dependencies.
-  python3 - "$manifest" "$cached_manifest" "$cargo_target" <<'PY'
+  python3 - "$manifest" "$cached_manifest" "$cargo_target" "$vendor_mount" <<'PY'
 import json, os, pathlib, sys
 source, destination = map(pathlib.Path, sys.argv[1:3])
 manifest = json.loads(source.read_text())
@@ -51,10 +71,14 @@ if sys.argv[3]:
     target = "/run/raesir-cargo"
     env["CARGO_TARGET_DIR"] = target
     options.setdefault("build-args", []).append(f"--bind-mount={target}={sys.argv[3]}")
+if sys.argv[4]:
+    options.setdefault("build-args", []).append(f"--bind-mount=/run/raesir-vendor={sys.argv[4]}")
 for key in ("RAESIR_NEXUS_OAUTH_CLIENT_ID", "RAESIR_NEXUS_OAUTH_REDIRECT_URI", "RAESIR_NEXUS_OAUTH_SCOPE"):
     if value := os.environ.get(key):
         env[key] = value
 destination.write_text(json.dumps(manifest))
+st = source.stat()
+os.utime(destination, (st.st_atime, st.st_mtime))
 PY
   manifest="$cached_manifest"
 fi
