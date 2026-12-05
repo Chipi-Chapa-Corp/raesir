@@ -1,5 +1,5 @@
 use crate::{
-    Launcher, STORES, UninstallTarget,
+    Launcher, UninstallTarget,
     header::button_tooltip,
     icons::icon,
     library::FerestreSetup,
@@ -33,14 +33,23 @@ impl Launcher {
     }
 
     pub(crate) fn toggle_provider_panel(&mut self, id: ProviderId, cx: &mut Context<Self>) {
-        let prefs = self.backend.provider_preferences();
-        let next = !prefs.get(&id).is_none_or(|p| p.visible);
+        let current = self
+            .backend
+            .provider_statuses()
+            .into_iter()
+            .find(|s| s.id == id)
+            .is_some_and(|s| s.visible);
+        let next = !current;
         self.backend.set_provider_visible(id, next);
         let backend = self.backend.clone();
         cx.background_executor()
             .spawn(async move { backend.save_ui() })
             .detach();
-        if !next && self.store.is_some_and(|i| STORES[i] == id.id()) {
+        let visible_stores = self.backend.visible_stores();
+        if self
+            .store
+            .is_some_and(|i| visible_stores.len() <= 1 || !visible_stores.contains(&i))
+        {
             self.store = None;
             self.filter(cx);
         } else {
@@ -249,12 +258,17 @@ impl Launcher {
                 .child(
                     div()
                         .id("providers-list")
-                        .flex()
-                        .flex_col()
-                        .gap(rems(0.65))
+                        .w_full()
                         .max_h(rems(32.))
+                        .min_h_0()
                         .overflow_y_scroll()
-                        .children(statuses.into_iter().enumerate().map(|(idx, status)| {
+                        .track_scroll(&self.providers_scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.65))
+                                .children(statuses.into_iter().enumerate().map(|(idx, status)| {
                             let id = status.id;
                             let row_action = if id == ProviderId::Xbox {
                                 xbox_action.map(|action| match action {
@@ -291,6 +305,7 @@ impl Launcher {
                                 .unwrap_or_else(|| "No path detected".into());
 
                             div()
+                                .flex_none()
                                 .flex()
                                 .flex_col()
                                 .gap(rems(0.45))
@@ -403,8 +418,6 @@ impl Launcher {
                                                         == Some(ProviderAction::SignIn)
                                                     {
                                                         ProviderAction::SignIn.label()
-                                                    } else if status.signed_in == Some(true) {
-                                                        "Account"
                                                     } else {
                                                         "Sign in"
                                                     };
@@ -490,8 +503,9 @@ impl Launcher {
                                                     )
                                                 }),
                                         ),
-                                )
-                        })),
+                                    )
+                            })),
+                        ),
                 )
         })
         .into_any_element()

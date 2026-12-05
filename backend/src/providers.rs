@@ -76,25 +76,12 @@ impl ProviderId {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderPreference {
-    #[serde(default = "default_visible")]
-    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-}
-
-const fn default_visible() -> bool {
-    true
-}
-
-impl Default for ProviderPreference {
-    fn default() -> Self {
-        Self {
-            visible: true,
-            path: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,7 +126,6 @@ pub fn inspect(
         .into_iter()
         .map(|id| {
             let pref = prefs.get(&id);
-            let visible = pref.is_none_or(|p| p.visible);
             let custom_path = pref
                 .and_then(|p| p.path.clone())
                 .filter(|p| !p.trim().is_empty());
@@ -260,10 +246,13 @@ pub fn inspect(
                 _ => None,
             };
 
+            let detected = detected_path.is_some();
+            let visible = pref.and_then(|p| p.visible).unwrap_or(detected);
+
             ProviderStatus {
                 id,
                 visible,
-                detected: detected_path.is_some(),
+                detected,
                 detected_path,
                 custom_path,
                 managed_installed,
@@ -288,7 +277,7 @@ mod tests {
         let prefs = HashMap::from([(
             ProviderId::Ea,
             ProviderPreference {
-                visible: false,
+                visible: Some(false),
                 path: Some(custom.clone()),
             },
         )]);
@@ -299,8 +288,12 @@ mod tests {
         assert_eq!(ea.detected_path.as_deref(), Some(custom.as_str()));
         assert_eq!(ea.custom_path.as_deref(), Some(custom.as_str()));
 
+        let ubisoft = statuses.iter().find(|s| s.id == ProviderId::Ubisoft).unwrap();
+        assert!(!ubisoft.detected);
+        assert!(!ubisoft.visible);
+
         let epic_v2 = statuses.iter().find(|s| s.id == ProviderId::EpicV2).unwrap();
-        assert!(epic_v2.visible);
+        assert_eq!(epic_v2.visible, epic_v2.detected);
         assert_eq!(
             epic_v2.managed_installable,
             epic_v2::managed_install_supported()

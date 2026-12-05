@@ -83,6 +83,7 @@ struct Launcher {
     ferestre_task: Option<(library::FerestreSetup, Task<()>)>,
     ferestre_cli_checked: Option<Instant>,
     providers_open: bool,
+    providers_scroll: ScrollHandle,
     provider_task: Option<(
         raesir_backend::providers::ProviderId,
         crate::providers_ui::ProviderAction,
@@ -177,7 +178,7 @@ impl Launcher {
             this.filter(cx);
         });
         let visible_stores = backend.visible_stores();
-        let store = store.filter(|i| visible_stores.contains(i));
+        let store = store.filter(|i| visible_stores.len() > 1 && visible_stores.contains(i));
         let header_state = HeaderState {
             store,
             visible_stores,
@@ -228,6 +229,7 @@ impl Launcher {
             ferestre_task: None,
             ferestre_cli_checked: None,
             providers_open: false,
+            providers_scroll: ScrollHandle::new(),
             provider_task: None,
             nexus_account: Default::default(),
             _activation: activation,
@@ -438,6 +440,7 @@ impl Launcher {
         if self.details.is_some()
             || self.mods.is_some()
             || self.menu
+            || self.providers_open
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()

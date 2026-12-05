@@ -32,6 +32,13 @@ impl Launcher {
         // A slower refresh callback can arrive after the Xbox import has
         // published a newer inventory. Render the backend's current snapshot.
         let report = self.backend.latest_report().unwrap_or(report);
+        let visible_stores = self.backend.visible_stores();
+        if self
+            .store
+            .is_some_and(|i| visible_stores.len() <= 1 || !visible_stores.contains(&i))
+        {
+            self.store = None;
+        }
         let top = self.rows.logical_scroll_top();
         let anchor = self
             .visible

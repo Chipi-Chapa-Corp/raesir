@@ -52,6 +52,7 @@ pub struct Backend {
     game_checking: AtomicBool,
     mounts: mount::Manager,
     partition_mounts: Mutex<HashMap<String, Result<(), String>>>,
+    provider_statuses_cache: Mutex<Option<Vec<raesir_backend::providers::ProviderStatus>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -154,6 +155,7 @@ impl Backend {
             game_checking: AtomicBool::new(false),
             mounts: Default::default(),
             partition_mounts: Default::default(),
+            provider_statuses_cache: Mutex::new(None),
         })
     }
 
@@ -200,6 +202,8 @@ impl Backend {
         }
         let report = Arc::new(report);
         *current = Some(report.clone());
+        drop(current);
+        self.invalidate_provider_statuses();
         report
     }
 
@@ -208,7 +212,16 @@ impl Backend {
         let mut current = self.report.write().unwrap_or_else(|e| e.into_inner());
         let report = Arc::new(report);
         *current = Some(report.clone());
+        drop(current);
+        self.invalidate_provider_statuses();
         report
+    }
+
+    fn invalidate_provider_statuses(&self) {
+        *self
+            .provider_statuses_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub(crate) fn latest_report(&self) -> Option<Arc<Report>> {
@@ -1537,6 +1550,7 @@ impl Backend {
             FerestreSetup::SignIn | FerestreSetup::UpdateCli => matches!(result, Ok(true)),
             _ => true,
         };
+        self.invalidate_provider_statuses();
         Ok((refresh.then(|| self.scan()).transpose()?, result))
     }
 
@@ -1935,14 +1949,15 @@ impl Backend {
     }
 
     pub fn visible_stores(&self) -> Vec<usize> {
-        let prefs = self.provider_preferences();
+        let statuses = self.provider_statuses();
         crate::STORES
             .iter()
             .enumerate()
             .filter(|(_, name)| {
-                raesir_backend::providers::ProviderId::from_id(name)
-                    .and_then(|id| prefs.get(&id))
-                    .is_none_or(|pref| pref.visible)
+                statuses
+                    .iter()
+                    .find(|status| status.id.id() == **name)
+                    .is_some_and(|status| status.visible)
             })
             .map(|(i, _)| i)
             .collect()
@@ -1954,7 +1969,7 @@ impl Backend {
         visible: bool,
     ) {
         let mut prefs = self.provider_preferences();
-        prefs.entry(id).or_default().visible = visible;
+        prefs.entry(id).or_default().visible = Some(visible);
         self.write_provider_preferences(&prefs);
     }
 
@@ -1990,12 +2005,26 @@ impl Backend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert("providers".into(), serde_json::Value::Object(map));
+        self.invalidate_provider_statuses();
     }
 
     pub fn provider_statuses(&self) -> Vec<raesir_backend::providers::ProviderStatus> {
+        if let Some(cached) = self
+            .provider_statuses_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return cached;
+        }
         let report = self.report.read().unwrap_or_else(|e| e.into_inner()).clone();
         let prefs = self.provider_preferences();
-        raesir_backend::providers::inspect(report.as_deref(), &prefs)
+        let statuses = raesir_backend::providers::inspect(report.as_deref(), &prefs);
+        *self
+            .provider_statuses_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(statuses.clone());
+        statuses
     }
 
     pub fn epic_v2_custom_path(&self) -> Option<PathBuf> {
@@ -2304,7 +2333,11 @@ mod tests {
         use raesir_backend::providers::ProviderId;
         let dir = tempfile::tempdir().unwrap();
         let backend = fixture(dir.path());
-        assert_eq!(backend.visible_stores().len(), crate::STORES.len());
+        let ubisoft_index = crate::STORES
+            .iter()
+            .position(|store| *store == "ubisoft")
+            .unwrap();
+        assert!(!backend.visible_stores().contains(&ubisoft_index));
 
         backend.set_provider_visible(ProviderId::EpicV2, false);
         backend.set_provider_path(ProviderId::EpicV2, Some("/custom/eglv2".into()));
@@ -2312,7 +2345,7 @@ mod tests {
 
         let reopened = fixture(dir.path());
         let prefs = reopened.provider_preferences();
-        assert!(!prefs[&ProviderId::EpicV2].visible);
+        assert_eq!(prefs[&ProviderId::EpicV2].visible, Some(false));
         assert_eq!(
             prefs[&ProviderId::EpicV2].path.as_deref(),
             Some("/custom/eglv2")

@@ -552,47 +552,6 @@ impl Launcher {
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
             })
-            .when(
-                self.backend
-                    .provider_statuses()
-                    .into_iter()
-                    .any(|s| s.id == raesir_backend::providers::ProviderId::EpicV2 && s.detected),
-                |d| {
-                    let epic_v2_busy = self
-                        .provider_task
-                        .as_ref()
-                        .filter(|(id, _, _)| *id == raesir_backend::providers::ProviderId::EpicV2)
-                        .map(|(_, action, _)| action.label());
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child("Epic v2 account")
-                            .child(
-                                text_button(
-                                    "epic-v2-sign-in-setting",
-                                    epic_v2_busy.unwrap_or("Sign in"),
-                                )
-                                .when(epic_v2_busy.is_none(), |d| {
-                                    d.on_click(cx.listener(|this, _, _, cx| {
-                                        this.menu = false;
-                                        this.sign_in_epic_v2(None, cx);
-                                    }))
-                                }),
-                            ),
-                    )
-                },
-            )
-            .when(xbox.is_some_and(|system| system.managed_ferestre || system.ferestre_client), |d| d.child(
-                div().flex().items_center().justify_between()
-                    .child("Xbox account")
-                    .child(text_button("xbox-sign-in-setting", "Sign in")
-                        .when(self.ferestre_task.is_none(), |d| d.on_click(cx.listener(|this, _, _, cx| {
-                            this.menu = false;
-                            this.configure_ferestre(FerestreSetup::SignIn, cx);
-                        }))))
-            ))
             .when_some(xbox, |d, system| {
                 let (label, action) = if system.managed_ferestre {
                     ("Update or repair", FerestreSetup::MaintainCli)

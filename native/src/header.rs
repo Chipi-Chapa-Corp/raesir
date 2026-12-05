@@ -48,13 +48,34 @@ struct HeaderLayout {
 }
 
 impl HeaderState {
+    pub fn show_stores(&self) -> bool {
+        self.visible_stores.len() > 1
+    }
+
+    pub fn verification_in_store_slot(&self) -> bool {
+        !self.show_stores() && self.show_verification
+    }
+
     fn layout(&self) -> HeaderLayout {
         let inner = self.viewport / self.zoom - 2. * BAR_MARGIN;
-        let visible_count = self.visible_stores.len();
-        let stores = pill_width(visible_count + 1);
+        let show_stores = self.show_stores();
+        let verification_in_store_slot = self.verification_in_store_slot();
+        let left_buttons = if show_stores {
+            self.visible_stores.len() + 1
+        } else if verification_in_store_slot {
+            CompatibilityBadge::ALL.len() + 1
+        } else {
+            0
+        };
+        let left_primary = if left_buttons > 0 {
+            pill_width(left_buttons)
+        } else {
+            0.
+        };
+        let left_gap = if left_buttons > 0 { PILL_GAP } else { 0. };
         let access = pill_width(3);
         let status_and_os = 2. * pill_width(3) + PILL_GAP;
-        let verification = if self.show_verification {
+        let verification = if self.show_verification && !verification_in_store_slot {
             pill_width(CompatibilityBadge::ALL.len() + 1) + PILL_GAP
         } else {
             0.
@@ -71,7 +92,7 @@ impl HeaderState {
         });
         let search_gap = 0.8;
         let rows = if inner
-            >= stores + filters + actions + queue_width + 2. * PILL_GAP + 2. * search_gap + 10.
+            >= left_primary + left_gap + filters + actions + queue_width + PILL_GAP + 2. * search_gap + 10.
         {
             1
         } else if inner >= filters {
@@ -79,9 +100,9 @@ impl HeaderState {
         } else {
             3
         };
-        let controls = stores + actions + queue_width;
+        let controls = left_primary + actions + queue_width;
         let (search_width, top_button_width, top_gap, search_gap, queue_icon_only) = if rows == 1 {
-            let width = inner - controls - filters - 2. * PILL_GAP - 2. * search_gap;
+            let width = inner - controls - left_gap - filters - PILL_GAP - 2. * search_gap;
             (width, BUTTON_WIDTH, PILL_GAP, search_gap, false)
         } else if inner >= controls + 2. * search_gap + 7. {
             let width = inner - controls - 2. * search_gap;
@@ -95,8 +116,8 @@ impl HeaderState {
                 0.
             };
             let actions = actions - PILL_GAP + gap + queue_icon;
-            let available = inner - stores - actions - 2. * gap - 7.;
-            let delta = (available / (visible_count + 6) as f32).min(0.);
+            let available = inner - left_primary - actions - 2. * gap - 7.;
+            let delta = (available / (left_buttons + 5).max(1) as f32).min(0.);
             (7. + available.max(0.), BUTTON_WIDTH + delta, gap, gap, true)
         };
         HeaderLayout {
@@ -448,12 +469,19 @@ impl Header {
     }
 
     fn verification(&self) -> Div {
+        self.verification_sized(BUTTON_WIDTH)
+    }
+
+    fn verification_sized(&self, width: f32) -> Div {
         pill()
             .child(
-                filter_button(
-                    "all-verification",
-                    "all",
-                    self.state.verification.is_none(),
+                button_tooltip(
+                    sized_button(
+                        "all-verification",
+                        "all",
+                        self.state.verification.is_none(),
+                        width,
+                    ),
                     "All compatibility ratings",
                 )
                 .on_click(self.listener(|this, _, _, cx| {
@@ -464,6 +492,7 @@ impl Header {
             .children(CompatibilityBadge::ALL.into_iter().map(|badge| {
                 button_tooltip(
                     button_shell(badge.key(), self.state.verification == Some(badge))
+                        .w(rems(width))
                         .hover(|s| s.bg(rgba(0xffffff29)))
                         .child(badge.icon()),
                     badge.label(),
@@ -573,7 +602,10 @@ impl Render for Header {
         let layout = self.state.layout();
         let top_button_width = layout.top_button_width;
         let wide = layout.rows == 1;
-        let show_verification = self.state.show_verification;
+        let show_stores = self.state.show_stores();
+        let verification_in_store_slot = self.state.verification_in_store_slot();
+        let show_verification_right = self.state.show_verification && !verification_in_store_slot;
+        let show_left_group = show_stores || verification_in_store_slot || wide;
         let lower_row = || div().flex().w_full().gap(rems(PILL_GAP)).justify_between();
         bar()
             .h_auto()
@@ -587,14 +619,19 @@ impl Render for Header {
                     .items_start()
                     .justify_between()
                     .gap(rems(layout.search_gap))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .gap(rems(layout.top_gap))
-                            .child(self.stores(top_button_width))
-                            .when(wide, |d| d.child(self.access())),
-                    )
+                    .when(show_left_group, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .gap(rems(layout.top_gap))
+                                .when(show_stores, |d| d.child(self.stores(top_button_width)))
+                                .when(verification_in_store_slot, |d| {
+                                    d.child(self.verification_sized(top_button_width))
+                                })
+                                .when(wide, |d| d.child(self.access())),
+                        )
+                    })
                     .child(search_field(
                         "search-pill",
                         "search-games",
@@ -627,7 +664,7 @@ impl Render for Header {
                             })
                             .when(wide, |d| {
                                 d.child(self.installation())
-                                    .when(show_verification, |d| d.child(self.verification()))
+                                    .when(show_verification_right, |d| d.child(self.verification()))
                                     .child(self.os())
                             })
                             .child(
@@ -658,7 +695,7 @@ impl Render for Header {
                     lower_row()
                         .child(self.access())
                         .child(self.installation())
-                        .when(show_verification, |d| d.child(self.verification()))
+                        .when(show_verification_right, |d| d.child(self.verification()))
                         .child(self.os()),
                 )
             })
@@ -666,7 +703,7 @@ impl Render for Header {
                 d.child(
                     lower_row()
                         .child(self.access())
-                        .when(show_verification, |d| d.child(self.verification())),
+                        .when(show_verification_right, |d| d.child(self.verification())),
                 )
                 .child(lower_row().child(self.installation()).child(self.os()))
             })
