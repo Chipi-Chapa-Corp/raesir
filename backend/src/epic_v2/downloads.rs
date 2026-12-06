@@ -587,12 +587,19 @@ impl Manager {
                     .write()
                     .unwrap_or_else(|e| e.into_inner()) = Some(initial);
                 let _guard = RuntimeProgressGuard(&self.runtime_progress);
-                epic_v2::inspector::install_proton_runtime(custom_path, |update| {
-                    *self
-                        .runtime_progress
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = Some(proton_runtime_progress(&update));
-                })?;
+                epic_v2::inspector::install_proton_runtime(
+                    custom_path,
+                    &target.sandbox_id,
+                    &target.item_id,
+                    &target.artifact_id,
+                    |update| {
+                        *self
+                            .runtime_progress
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            Some(proton_runtime_progress(&update));
+                    },
+                )?;
                 drop(_guard);
                 match epic_v2::inspector::launch_game(
                     custom_path,

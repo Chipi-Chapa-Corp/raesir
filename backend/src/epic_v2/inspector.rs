@@ -655,6 +655,9 @@ pub fn launch_game(
 
 pub fn install_proton_runtime(
     custom_path: Option<&Path>,
+    namespace: &str,
+    item_id: &str,
+    app_name: &str,
     mut on_progress: impl FnMut(ProtonInstallProgress),
 ) -> Result<String, String> {
     if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
@@ -662,39 +665,45 @@ pub fn install_proton_runtime(
     }
     let mut session = ensure_hidden_session(custom_path)?;
     session.hide_window();
-    let script = r#"(() => {
+    let ns_json = serde_json::to_string(namespace).map_err(|_| "Invalid namespace")?;
+    let item_json = serde_json::to_string(item_id).map_err(|_| "Invalid item id")?;
+    let app_json = serde_json::to_string(app_name).map_err(|_| "Invalid app name")?;
+    let script = format!(
+        r#"(() => {{
         window.__raesirProtonState = 'pending';
         window.__raesirProtonProgress = '';
         const internals = window.__TAURI_INTERNALS__;
         let unlistenId = null;
-        const cleanup = () => {
-            if (unlistenId !== null) {
+        const cleanup = () => {{
+            if (unlistenId !== null) {{
                 const id = unlistenId;
                 unlistenId = null;
-                internals.invoke('plugin:event|unlisten', {
+                internals.invoke('plugin:event|unlisten', {{
                     event: 'proton-install-progress-event',
                     eventId: id
-                }).catch(() => {});
-            }
-        };
-        (async () => {
-            try {
-                const cb = internals.transformCallback((ev) => {
-                    if (ev && ev.payload && typeof ev.payload === 'object') {
+                }}).catch(() => {{}});
+            }}
+        }};
+        (async () => {{
+            try {{
+                const cb = internals.transformCallback((ev) => {{
+                    if (ev && ev.payload && typeof ev.payload === 'object') {{
                         window.__raesirProtonProgress = JSON.stringify(ev.payload);
-                    }
-                });
-                try {
-                    unlistenId = await internals.invoke('plugin:event|listen', {
+                    }}
+                }});
+                try {{
+                    unlistenId = await internals.invoke('plugin:event|listen', {{
                         event: 'proton-install-progress-event',
-                        target: { kind: 'Any' },
+                        target: {{ kind: 'Any' }},
                         handler: cb
-                    });
-                } catch (_) {}
-                const version = await internals.invoke('install_proton_runtime', {});
+                    }});
+                }} catch (_) {{}}
+                const version = await internals.invoke('install_proton_runtime', {{
+                    appId: {{ namespaceId: {ns_json}, itemId: {item_json}, appName: {app_json} }}
+                }});
                 cleanup();
                 window.__raesirProtonState = 'ok:' + String(version || '');
-            } catch (e) {
+            }} catch (e) {{
                 cleanup();
                 const msg = typeof e === 'string'
                     ? e
@@ -702,11 +711,12 @@ pub fn install_proton_runtime(
                         ? String(e.message)
                         : JSON.stringify(e);
                 window.__raesirProtonState = 'err:' + msg;
-            }
-        })();
+            }}
+        }})();
         return 'started';
-    })()"#;
-    session.eval_string(script)?;
+    }})()"#
+    );
+    session.eval_string(&script)?;
     let deadline = Instant::now() + Duration::from_secs(900);
     let mut last_progress = String::new();
     while Instant::now() < deadline {
