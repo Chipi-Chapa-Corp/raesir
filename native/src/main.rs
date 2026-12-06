@@ -233,7 +233,7 @@ impl Launcher {
                 this.refresh_on_focus(cx);
             }
         });
-        Self {
+        let mut launcher = Self {
             backend,
             report: None,
             host,
@@ -321,7 +321,11 @@ impl Launcher {
             wheel_needs_sync: true,
             frame_pending: false,
             row_height: 0.,
+        };
+        if std::env::var_os("RAESIR_EAC_FIXTURE").is_some() {
+            launcher.open_eac_setup(cx);
         }
+        launcher
     }
 
     pub(crate) fn in_store_mode(&self) -> bool {

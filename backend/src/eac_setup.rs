@@ -151,6 +151,7 @@ impl BoardVendor {
 
 #[derive(Clone, Debug, Default)]
 pub struct HostSnapshot {
+    pub os_name: String,
     pub cmdline: String,
     pub staged_kargs: String,
     pub lockdown: String,
@@ -229,18 +230,18 @@ fn format_apply_command(bootloader: &Bootloader, missing: &[&str]) -> Option<Str
         }
         Bootloader::GrubUpdate => {
             format!(
-                "Add `{}` to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub && sudo update-grub",
+                "sudo sed -i -E 's|^(GRUB_CMDLINE_LINUX_DEFAULT=\"[^\"]*)\"|\\1 {}\"|' /etc/default/grub && sudo update-grub",
                 missing.join(" ")
             )
         }
         Bootloader::Grub2Mkconfig { output } => {
             format!(
-                "Add `{}` to GRUB_CMDLINE_LINUX_DEFAULT in /etc/default/grub && sudo grub2-mkconfig -o {output}",
+                "sudo sed -i -E 's|^(GRUB_CMDLINE_LINUX_DEFAULT=\"[^\"]*)\"|\\1 {}\"|' /etc/default/grub && sudo grub2-mkconfig -o {output}",
                 missing.join(" ")
             )
         }
         Bootloader::Manual => {
-            format!("Add to kernel command line: {}", missing.join(" "))
+            format!("# Add to your bootloader kernel cmdline:\n{}", missing.join(" "))
         }
     })
 }
@@ -269,7 +270,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
                 title,
                 category: CheckCategory::KernelFlag,
                 status: CheckStatus::StagedRebootRequired,
-                detail: format!("`{token}` is staged — reboot to activate."),
+                detail: token.to_owned(),
                 bios_hint: None,
             });
         } else {
@@ -294,28 +295,28 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
         "Kernel lockdown (integrity)",
         "lockdown=integrity",
         lockdown_integrity && lsm_has("lockdown"),
-        "Requires `lockdown=integrity` on the kernel command line.",
+        "lockdown=integrity",
     );
     check_karg(
         "kexec",
         "Disable kexec loading",
         "sysctl.kernel.kexec_load_disabled=1",
         snapshot.kexec_disabled == Some(1),
-        "Requires `sysctl.kernel.kexec_load_disabled=1` on the kernel command line.",
+        "sysctl.kernel.kexec_load_disabled=1",
     );
     check_karg(
         "iommu-passthrough",
         "IOMMU strict DMA translation",
         "iommu.passthrough=0",
         true,
-        "Requires `iommu.passthrough=0` on the kernel command line.",
+        "iommu.passthrough=0",
     );
     check_karg(
         "intel-iommu",
         "IOMMU boot parameter",
         "intel_iommu=on",
         true,
-        "EAC checks for `intel_iommu=on` on the kernel command line (safe on AMD CPUs too).",
+        "intel_iommu=on",
     );
 
     let mut reboot_to_bios = false;
@@ -369,7 +370,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
             title: "BPF LSM kernel support",
             category: CheckCategory::KernelFeature,
             status: CheckStatus::Missing,
-            detail: "Kernel does not expose `bpf` in /sys/kernel/security/lsm.".into(),
+            detail: "Kernel does not expose bpf in /sys/kernel/security/lsm.".into(),
             bios_hint: None,
         });
     }
@@ -389,10 +390,15 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("System Product Name"))
         .collect::<Vec<_>>()
         .join(" ");
-    let system_summary = if board.is_empty() {
-        bootloader.label().to_owned()
+    let os_label = if snapshot.os_name.trim().is_empty() {
+        bootloader.label()
     } else {
-        format!("{} · {board}", bootloader.label())
+        snapshot.os_name.trim()
+    };
+    let system_summary = if board.is_empty() {
+        os_label.to_owned()
+    } else {
+        format!("{os_label} · {board}")
     };
     let apply_command_display = format_apply_command(&bootloader, &missing_kargs);
     let reboot_command_display = if reboot_to_bios {
@@ -423,6 +429,7 @@ fn parse_probe_output(output: &str) -> HostSnapshot {
         };
         let value = value.trim();
         match key {
+            "OS_NAME" => snap.os_name = value.trim_matches('"').to_owned(),
             "CMDLINE" => snap.cmdline = value.to_owned(),
             "STAGED" => snap.staged_kargs = value.to_owned(),
             "LOCKDOWN" => snap.lockdown = value.to_owned(),
@@ -470,6 +477,11 @@ fn parse_probe_output(output: &str) -> HostSnapshot {
 
 #[cfg(target_os = "linux")]
 pub fn probe() -> Result<EacReport, String> {
+    if let Some(fixture) = std::env::var_os("RAESIR_EAC_FIXTURE") {
+        let text = std::fs::read_to_string(&fixture)
+            .map_err(|err| format!("Could not read EAC fixture: {err}"))?;
+        return Ok(evaluate(&parse_probe_output(&text)));
+    }
     let script = r#"
 read_one() { [ -r "$1" ] && tr '\n' ' ' < "$1" | sed 's/  */ /g; s/^ //; s/ $//' || true; }
 efi_byte() {
@@ -477,6 +489,7 @@ efi_byte() {
     od -An -tu1 -j4 -N1 "$1" 2>/dev/null | tr -d ' \n'
   fi
 }
+printf 'OS_NAME=%s\n' "$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')"
 printf 'CMDLINE=%s\n' "$(read_one /proc/cmdline)"
 printf 'LOCKDOWN=%s\n' "$(read_one /sys/kernel/security/lockdown)"
 printf 'LSM=%s\n' "$(read_one /sys/kernel/security/lsm)"
@@ -673,6 +686,7 @@ mod tests {
 
     fn passing_snapshot() -> HostSnapshot {
         HostSnapshot {
+            os_name: String::new(),
             cmdline: "rhgb quiet sysctl.kernel.kexec_load_disabled=1 iommu.passthrough=0 intel_iommu=on lockdown=integrity".into(),
             staged_kargs: String::new(),
             lockdown: "none [integrity] confidentiality".into(),

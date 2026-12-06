@@ -194,7 +194,8 @@ impl Launcher {
 
         modal(46., |panel| {
             panel
-                .max_h(relative(0.86))
+                .bg(rgba(0x16161cf2))
+                .max_h(relative(0.88))
                 .child(
                     div()
                         .flex()
@@ -274,11 +275,25 @@ impl Launcher {
                         )
                     })
                     .when(!report.checks.is_empty(), |d| {
+                        let flag_checks: Vec<_> = report
+                            .checks
+                            .iter()
+                            .filter(|c| c.category == CheckCategory::KernelFlag)
+                            .collect();
+                        let other_checks: Vec<_> = report
+                            .checks
+                            .iter()
+                            .filter(|c| c.category != CheckCategory::KernelFlag)
+                            .collect();
+                        let all_flags_staged = !flag_checks.is_empty()
+                            && flag_checks
+                                .iter()
+                                .all(|c| c.status == CheckStatus::StagedRebootRequired);
                         d.child(
                             div()
                                 .id("eac-checks-list")
                                 .w_full()
-                                .max_h(rems(20.))
+                                .max_h(rems(22.))
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .track_scroll(&state.scroll)
@@ -287,14 +302,85 @@ impl Launcher {
                                         .flex()
                                         .flex_col()
                                         .gap(rems(0.5))
-                                        .children(report.checks.iter().map(|check| {
-                                            let staged =
-                                                check.status == CheckStatus::StagedRebootRequired;
-                                            let badge_text = match (check.category, staged) {
-                                                (_, true) => "Staged · Reboot",
-                                                (CheckCategory::Bios, false) => "BIOS",
-                                                (CheckCategory::KernelFlag, false) => "Boot flag",
-                                                (CheckCategory::KernelFeature, false) => "Kernel",
+                                        .when(!flag_checks.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(rems(0.45))
+                                                    .p(rems(0.75))
+                                                    .rounded(rems(0.8))
+                                                    .bg(rgba(0xffffff0f))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(rems(0.5))
+                                                            .child(
+                                                                div()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .child("Kernel boot flags"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_none()
+                                                                    .px(rems(0.45))
+                                                                    .py(rems(0.1))
+                                                                    .rounded_full()
+                                                                    .text_size(rems(0.8))
+                                                                    .bg(if all_flags_staged {
+                                                                        rgba(0x9ff4bc22)
+                                                                    } else {
+                                                                        rgba(0xffcf7026)
+                                                                    })
+                                                                    .text_color(if all_flags_staged {
+                                                                        rgb(0x9ff4bc)
+                                                                    } else {
+                                                                        rgb(0xffcf70)
+                                                                    })
+                                                                    .child(if all_flags_staged {
+                                                                        "Staged · Reboot"
+                                                                    } else {
+                                                                        "Auto-apply"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap(rems(0.35))
+                                                            .children(flag_checks.iter().map(|check| {
+                                                                let staged = check.status
+                                                                    == CheckStatus::StagedRebootRequired;
+                                                                div()
+                                                                    .px(rems(0.45))
+                                                                    .py(rems(0.15))
+                                                                    .rounded(rems(0.4))
+                                                                    .font_family("monospace")
+                                                                    .text_size(rems(0.84))
+                                                                    .bg(if staged {
+                                                                        rgba(0x9ff4bc1c)
+                                                                    } else {
+                                                                        rgba(0xffffff12)
+                                                                    })
+                                                                    .text_color(if staged {
+                                                                        rgb(0x9ff4bc)
+                                                                    } else {
+                                                                        rgb(0xe8f2ec)
+                                                                    })
+                                                                    .child(check.detail.clone())
+                                                            })),
+                                                    ),
+                                            )
+                                        })
+                                        .children(other_checks.into_iter().map(|check| {
+                                            let badge_text = match check.category {
+                                                CheckCategory::Bios => "BIOS",
+                                                CheckCategory::KernelFeature => "Kernel",
+                                                CheckCategory::KernelFlag => "Boot flag",
                                             };
                                             div()
                                                 .flex_none()
@@ -322,16 +408,8 @@ impl Launcher {
                                                                 .py(rems(0.1))
                                                                 .rounded_full()
                                                                 .text_size(rems(0.8))
-                                                                .bg(if staged {
-                                                                    rgba(0x9ff4bc22)
-                                                                } else {
-                                                                    rgba(0xffcf7026)
-                                                                })
-                                                                .text_color(if staged {
-                                                                    rgb(0x9ff4bc)
-                                                                } else {
-                                                                    rgb(0xffcf70)
-                                                                })
+                                                                .bg(rgba(0xffcf7026))
+                                                                .text_color(rgb(0xffcf70))
                                                                 .child(badge_text),
                                                         ),
                                                 )
