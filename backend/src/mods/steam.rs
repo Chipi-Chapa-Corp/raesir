@@ -15,11 +15,20 @@ pub(super) enum Request {
         expected: Option<String>,
         value: Option<String>,
     },
+    Ready {
+        appid: u32,
+        #[serde(default)]
+        installed_at: Option<PathBuf>,
+        #[serde(default)]
+        wait_for_logon: bool,
+    },
     Launch {
         appid: u32,
         args: String,
         #[serde(default)]
         installed_at: Option<PathBuf>,
+        #[serde(default)]
+        wait_for_logon: bool,
     },
     WorkshopSubscribe {
         appid: u32,
@@ -31,9 +40,11 @@ pub(super) enum Request {
     },
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Error {
+    NotRunning,
     NotReady,
+    AppNotReady,
     Unavailable(String),
     Failed(String),
 }
@@ -41,10 +52,29 @@ pub(crate) enum Error {
 impl From<Error> for String {
     fn from(error: Error) -> Self {
         match error {
-            Error::NotReady => "Finish signing in to Steam, then retry the launch".into(),
+            Error::NotRunning | Error::NotReady | Error::AppNotReady => {
+                "Finish signing in to Steam, then retry the launch".into()
+            }
             Error::Unavailable(message) | Error::Failed(message) => message,
         }
     }
+}
+
+pub(crate) fn ensure_ready(
+    root: &Path,
+    appid: u32,
+    installed_at: Option<&Path>,
+    wait_for_logon: bool,
+) -> Result<(), Error> {
+    call(
+        root,
+        Request::Ready {
+            appid,
+            installed_at: installed_at.map(Path::to_path_buf),
+            wait_for_logon,
+        },
+    )
+    .map(|_| ())
 }
 
 pub(crate) fn launch_app(
@@ -52,6 +82,7 @@ pub(crate) fn launch_app(
     appid: u32,
     args: &[String],
     installed_at: Option<&Path>,
+    wait_for_logon: bool,
 ) -> Result<(), Error> {
     let args = shlex::try_join(args.iter().map(String::as_str))
         .map_err(|e| Error::Failed(e.to_string()))?;
@@ -61,6 +92,7 @@ pub(crate) fn launch_app(
             appid,
             args,
             installed_at: installed_at.map(Path::to_path_buf),
+            wait_for_logon,
         },
     )
     .map(|_| ())
@@ -106,7 +138,7 @@ pub(super) fn call(root: &Path, request: Request) -> Result<Option<String>, Erro
         .map_err(|e| Error::Unavailable(format!("Could not start the Steam launch helper: {e}")))?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let failure = |message: &str| {
-        if matches!(request, Request::Launch { .. })
+        if matches!(request, Request::Ready { .. } | Request::Launch { .. })
             && fs::read(output.path()).is_ok_and(|bytes| bytes.is_empty())
         {
             Error::Unavailable(message.into())
@@ -139,7 +171,7 @@ pub fn helper(root: &Path, input: &Path, output: &Path) {
         let bytes = fs::read(input).map_err(|e| Error::Unavailable(e.to_string()))?;
         let request: Request =
             serde_json::from_slice(&bytes).map_err(|e| Error::Unavailable(e.to_string()))?;
-        if !matches!(&request, Request::Read { .. })
+        if !matches!(&request, Request::Read { .. } | Request::Ready { .. })
             && std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some()
             && !super::diagnostic_launch_enabled()
         {
@@ -233,13 +265,91 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
             user: 0,
         };
         if session.pipe == 0 {
-            return Err(Error::NotReady);
+            return Err(Error::NotRunning);
         }
         session.user =
             method::<unsafe extern "C" fn(Object, i32) -> i32>(client, 2)(client, session.pipe);
         if session.user == 0 {
             return Err(Error::NotReady);
         }
+        type GetInterface = unsafe extern "C" fn(Object, i32, i32, *const c_char) -> Object;
+        let user = method::<GetInterface>(client, 5)(
+            client,
+            session.user,
+            session.pipe,
+            c"SteamUser019".as_ptr(),
+        );
+        if user.is_null() {
+            return Err(Error::Unavailable(
+                "Steam's user interface is unavailable".into(),
+            ));
+        }
+        let steam_id = method::<unsafe extern "C" fn(Object) -> u64>(user, 2)(user);
+        if steam_id == 0 {
+            return Err(Error::NotReady);
+        }
+        let logged_on = method::<unsafe extern "C" fn(Object) -> bool>(user, 1)(user);
+        let verify_launch_ready = |appid: u32,
+                                   installed_at: Option<PathBuf>,
+                                   wait_for_logon: bool|
+         -> Result<(), Error> {
+            if appid == 0 {
+                return Err(Error::Failed("Invalid Steam app ID".into()));
+            }
+            if wait_for_logon && !logged_on {
+                return Err(Error::NotReady);
+            }
+            if let Some(expected) = installed_at {
+                // The client library can connect to Steam across a PID namespace.
+                // Verify the live session sees the selected game installation.
+                let apps = method::<GetInterface>(client, 15)(
+                    client,
+                    session.user,
+                    session.pipe,
+                    c"STEAMAPPS_INTERFACE_VERSION008".as_ptr(),
+                );
+                type Subscribed = unsafe extern "C" fn(Object, u32) -> bool;
+                type IsInstalled = unsafe extern "C" fn(Object, u32) -> bool;
+                type InstallDir = unsafe extern "C" fn(Object, u32, *mut c_char, u32) -> u32;
+                let mismatch = || {
+                    Error::Unavailable(
+                        "The running Steam session does not recognize this installation".into(),
+                    )
+                };
+                let not_ready = || {
+                    if logged_on {
+                        Error::AppNotReady
+                    } else {
+                        Error::NotReady
+                    }
+                };
+                if apps.is_null() {
+                    return Err(mismatch());
+                }
+                if !method::<IsInstalled>(apps, 19)(apps, appid) {
+                    return Err(not_ready());
+                }
+                let mut path = [0u8; 4096];
+                let len = method::<InstallDir>(apps, 18)(
+                    apps,
+                    appid,
+                    path.as_mut_ptr().cast(),
+                    path.len() as u32,
+                ) as usize;
+                if len == 0 || len >= path.len() {
+                    return Err(not_ready());
+                }
+                let reported = CStr::from_bytes_until_nul(&path).map_err(|_| mismatch())?;
+                let reported = Path::new(OsStr::from_bytes(reported.to_bytes()));
+                if reported.canonicalize().ok().as_deref() != Some(expected.as_path()) {
+                    return Err(mismatch());
+                }
+                if wait_for_logon && !method::<Subscribed>(apps, 6)(apps, appid) {
+                    return Err(Error::AppNotReady);
+                }
+            }
+            Ok(())
+        };
         type Get = unsafe extern "C" fn(Object, i32, i32) -> Object;
         let (appid, change) = match request {
             Request::Read { appid } => (appid, None),
@@ -248,50 +358,21 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
                 expected,
                 value,
             } => (appid, Some((expected, value))),
+            Request::Ready {
+                appid,
+                installed_at,
+                wait_for_logon,
+            } => {
+                verify_launch_ready(appid, installed_at, wait_for_logon)?;
+                return Ok(None);
+            }
             Request::Launch {
                 appid,
                 args,
                 installed_at,
+                wait_for_logon,
             } => {
-                if appid == 0 {
-                    return Err(Error::Failed("Invalid Steam app ID".into()));
-                }
-                if let Some(expected) = installed_at {
-                    // The client library can connect to Steam across a PID namespace.
-                    // Verify the live session sees the selected game installation.
-                    type GetApps = unsafe extern "C" fn(Object, i32, i32, *const c_char) -> Object;
-                    let apps = method::<GetApps>(client, 15)(
-                        client,
-                        session.user,
-                        session.pipe,
-                        c"STEAMAPPS_INTERFACE_VERSION008".as_ptr(),
-                    );
-                    type IsInstalled = unsafe extern "C" fn(Object, u32) -> bool;
-                    type InstallDir = unsafe extern "C" fn(Object, u32, *mut c_char, u32) -> u32;
-                    let mismatch = || {
-                        Error::Unavailable(
-                            "The running Steam session does not recognize this installation".into(),
-                        )
-                    };
-                    if apps.is_null() || !method::<IsInstalled>(apps, 19)(apps, appid) {
-                        return Err(mismatch());
-                    }
-                    let mut path = [0u8; 4096];
-                    let len = method::<InstallDir>(apps, 18)(
-                        apps,
-                        appid,
-                        path.as_mut_ptr().cast(),
-                        path.len() as u32,
-                    ) as usize;
-                    if len == 0 || len >= path.len() {
-                        return Err(mismatch());
-                    }
-                    let reported = CStr::from_bytes_until_nul(&path).map_err(|_| mismatch())?;
-                    let reported = Path::new(OsStr::from_bytes(reported.to_bytes()));
-                    if reported.canonicalize().ok().as_deref() != Some(expected.as_path()) {
-                        return Err(mismatch());
-                    }
-                }
+                verify_launch_ready(appid, installed_at, wait_for_logon)?;
                 let manager = method::<Get>(engine, 43)(engine, session.user, session.pipe);
                 // The November 2026 client changed the wire IDs while retaining
                 // slot 2 and the LaunchApp(game_id, option, source, args) ABI.
@@ -318,7 +399,11 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
                 // Launch option 0 is the client's default; 300 denotes its
                 // command-line launcher. Steam owns the runtime and process.
                 if method::<Launch>(manager, 2)(manager, &game_id, 0, 300, args.as_ptr()) == 0 {
-                    return Err(Error::Failed("Steam rejected the game launch".into()));
+                    return Err(if wait_for_logon {
+                        Error::AppNotReady
+                    } else {
+                        Error::Failed("Steam rejected the game launch".into())
+                    });
                 }
                 return Ok(None);
             }
@@ -471,5 +556,184 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
             Ok(value)
         })()
         .map_err(Error::Failed)
+    }
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launch_distinguishes_startup_states_offline_mode_and_install_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let game_dir = dir.path().join("steamapps/common/Noita");
+        let other_dir = dir.path().join("other/Noita");
+        fs::create_dir_all(dir.path().join("linux64")).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
+        let game_dir = game_dir.canonicalize().unwrap();
+        let other_dir = other_dir.canonicalize().unwrap();
+
+        let source = dir.path().join("fixture.c");
+        let library = dir.path().join("linux64/steamclient.so");
+        fs::write(
+            &source,
+            r#"
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { void **vtable; } Object;
+static Object client, engine, user, apps, manager;
+static void *client_table[16], *engine_table[45], *user_table[3], *apps_table[20], *manager_table[4];
+static struct { void *unused; const char *name; } manager_info = {0, "20IClientAppManagerMap"};
+
+static int f_pipe = 7, f_user = 8;
+static uint64_t f_steam_id = 76561198000000000ULL;
+static bool f_logged_on = true, f_installed = true, f_subscribed = true, f_accept_launch = true;
+static char f_install_dir[4096] = "";
+static uint32_t f_launches = 0;
+
+static int create_pipe(void *self) { return f_pipe; }
+static bool release_pipe(void *self, int pipe) { return pipe == f_pipe; }
+static int connect_user(void *self, int pipe) { return f_user; }
+static void release_user(void *self, int pipe, int handle) {}
+static void *get_user(void *self, int h, int p, const char *v) { return strcmp(v, "SteamUser019") == 0 ? &user : 0; }
+static void *get_apps(void *self, int h, int p, const char *v) { return strcmp(v, "STEAMAPPS_INTERFACE_VERSION008") == 0 ? &apps : 0; }
+static bool logged_on(void *self) { return f_logged_on; }
+static uint64_t steam_id(void *self) { return f_steam_id; }
+static bool subscribed(void *self, uint32_t app) { return app == 881100 && f_subscribed; }
+static uint32_t install_dir(void *self, uint32_t app, char *out, uint32_t cap) {
+    if (app != 881100 || !f_install_dir[0]) return 0;
+    size_t len = strlen(f_install_dir) + 1;
+    if (len > cap) return 0;
+    memcpy(out, f_install_dir, len);
+    return (uint32_t)len;
+}
+static bool is_installed(void *self, uint32_t app) { return app == 881100 && f_installed; }
+static void *get_manager(void *self, int h, int p) { return &manager; }
+
+__attribute__((used, noinline)) static uint64_t launch_body(void *self, const uint64_t *gid, uint32_t opt, uint32_t src, const char *args) {
+    if (*gid != 881100 || opt != 0 || src != 300) abort();
+    if (!f_accept_launch) return 0;
+    f_launches++;
+    return 1;
+}
+__attribute__((naked, noinline)) static uint64_t launch_map(void *self, const uint64_t *gid, uint32_t opt, uint32_t src, const char *args) {
+    __asm__("jmp launch_body\n.long 0x0f248f7f\n.long 0x1141c985\n");
+}
+
+void fixture_set(int pipe, int u, uint64_t sid, bool online, bool inst, bool sub, bool accept, const char *path) {
+    f_pipe = pipe; f_user = u; f_steam_id = sid;
+    f_logged_on = online; f_installed = inst; f_subscribed = sub; f_accept_launch = accept;
+    strncpy(f_install_dir, path ? path : "", sizeof(f_install_dir) - 1);
+    f_install_dir[sizeof(f_install_dir) - 1] = 0;
+}
+uint32_t fixture_launches(void) { return f_launches; }
+
+void *CreateInterface(const char *version, int *result) {
+    client_table[0] = create_pipe; client_table[1] = release_pipe;
+    client_table[2] = connect_user; client_table[4] = release_user;
+    client_table[5] = get_user; client_table[15] = get_apps;
+    user_table[1] = logged_on; user_table[2] = steam_id;
+    apps_table[6] = subscribed; apps_table[18] = install_dir; apps_table[19] = is_installed;
+    engine_table[43] = get_manager;
+    manager_table[0] = &manager_info;
+    manager_table[3] = launch_map;
+    client.vtable = client_table; engine.vtable = engine_table;
+    user.vtable = user_table; apps.vtable = apps_table;
+    manager.vtable = &manager_table[1];
+    if (strcmp(version, "SteamClient017") == 0) return &client;
+    if (strcmp(version, "CLIENTENGINE_INTERFACE_VERSION005") == 0) return &engine;
+    return 0;
+}
+"#,
+        )
+        .unwrap();
+        let status = Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&library)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let lib = unsafe { libloading::Library::new(&library).unwrap() };
+        let set: libloading::Symbol<
+            unsafe extern "C" fn(i32, i32, u64, bool, bool, bool, bool, *const std::ffi::c_char),
+        > = unsafe { lib.get(b"fixture_set\0").unwrap() };
+        let launches: libloading::Symbol<unsafe extern "C" fn() -> u32> =
+            unsafe { lib.get(b"fixture_launches\0").unwrap() };
+
+        let game_c = std::ffi::CString::new(game_dir.to_str().unwrap()).unwrap();
+        let other_c = std::ffi::CString::new(other_dir.to_str().unwrap()).unwrap();
+        let empty_c = std::ffi::CString::new("").unwrap();
+        let out = tempfile::NamedTempFile::new().unwrap();
+        let ready = |wait_for_logon| {
+            request_impl(
+                dir.path(),
+                Request::Ready {
+                    appid: 881100,
+                    installed_at: Some(game_dir.clone()),
+                    wait_for_logon,
+                },
+                out.path(),
+            )
+        };
+        let run = |wait_for_logon| {
+            request_impl(
+                dir.path(),
+                Request::Launch {
+                    appid: 881100,
+                    args: String::new(),
+                    installed_at: Some(game_dir.clone()),
+                    wait_for_logon,
+                },
+                out.path(),
+            )
+        };
+
+        unsafe {
+            set(0, 0, 0, false, false, false, true, empty_c.as_ptr());
+            assert_eq!(run(false), Err(Error::NotRunning));
+
+            set(7, 0, 0, false, false, false, true, empty_c.as_ptr());
+            assert_eq!(run(false), Err(Error::NotReady));
+
+            set(7, 8, 0, false, false, false, true, empty_c.as_ptr());
+            assert_eq!(run(true), Err(Error::NotReady));
+
+            set(7, 8, 12345, false, false, false, true, empty_c.as_ptr());
+            assert_eq!(run(false), Err(Error::NotReady));
+            assert_eq!(run(true), Err(Error::NotReady));
+
+            set(7, 8, 12345, false, true, false, true, game_c.as_ptr());
+            assert_eq!(ready(true), Err(Error::NotReady));
+            assert_eq!(ready(false), Ok(None));
+            assert_eq!(launches(), 0);
+            assert_eq!(run(true), Err(Error::NotReady));
+            assert_eq!(run(false), Ok(None));
+            assert_eq!(launches(), 1);
+
+            set(7, 8, 12345, true, false, false, true, empty_c.as_ptr());
+            assert_eq!(run(true), Err(Error::AppNotReady));
+
+            set(7, 8, 12345, true, true, false, true, game_c.as_ptr());
+            assert_eq!(run(true), Err(Error::AppNotReady));
+
+            set(7, 8, 12345, true, true, true, false, game_c.as_ptr());
+            assert_eq!(run(true), Err(Error::AppNotReady));
+            assert!(matches!(run(false), Err(Error::Failed(_))));
+
+            set(7, 8, 12345, true, true, true, true, other_c.as_ptr());
+            assert!(matches!(run(true), Err(Error::Unavailable(_))));
+
+            set(7, 8, 12345, true, true, true, true, game_c.as_ptr());
+            assert_eq!(ready(true), Ok(None));
+            assert_eq!(launches(), 1);
+            assert_eq!(run(true), Ok(None));
+            assert_eq!(launches(), 2);
+        }
     }
 }

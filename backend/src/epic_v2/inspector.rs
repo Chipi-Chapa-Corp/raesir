@@ -370,6 +370,15 @@ impl Session {
             "(() => { try { window.__TAURI_INTERNALS__.invoke('patch_settings', { patch: { enableNotifications: false } }); } catch (_) {} try { window.__TAURI_INTERNALS__.invoke('plugin:window|hide', { label: 'toast-window' }); } catch (_) {} return 'ok'; })()",
         );
     }
+
+    pub fn keep_hidden_briefly(mut self) {
+        thread::spawn(move || {
+            for _ in 0..8 {
+                thread::sleep(Duration::from_millis(300));
+                self.hide_window();
+            }
+        });
+    }
 }
 
 pub fn ensure_hidden_session(custom_path: Option<&Path>) -> Result<Session, String> {
@@ -510,6 +519,7 @@ pub fn install_game(
             .eval_string("window.__raesirInstallState || 'pending'")
             .unwrap_or_else(|_| "err:Epic Games Launcher v2 connection closed".into());
         if state == "ok" {
+            session.keep_hidden_briefly();
             return Ok(());
         }
         if let Some(err) = state.strip_prefix("err:") {
@@ -646,7 +656,11 @@ pub fn launch_game(
                     .into()
             });
         if state != "pending" {
-            return parse_launch_result(&state);
+            let outcome = parse_launch_result(&state);
+            if matches!(outcome, Ok(LaunchOutcome::Launched)) {
+                session.keep_hidden_briefly();
+            }
+            return outcome;
         }
         thread::sleep(Duration::from_millis(120));
     }

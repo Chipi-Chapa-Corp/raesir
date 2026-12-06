@@ -27,11 +27,11 @@ pub struct Client {
 }
 
 impl Client {
-    fn command(&self, argument: &str) -> Command {
+    fn command(&self, args: &[&str]) -> Command {
         let mut command = Command::new(&self.program);
         command
             .args(&self.prefix)
-            .arg(argument)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -101,6 +101,57 @@ pub fn clients() -> Vec<Client> {
     result
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn ensure_steam_ready(
+    root: &Path,
+    appid: u32,
+    installation: &Path,
+) -> Result<(), String> {
+    if env::var_os("RAESIR_DISABLE_STEAM_IPC").is_some() {
+        return Ok(());
+    }
+    let (Ok(root), Ok(installation)) = (root.canonicalize(), installation.canonicalize()) else {
+        return Ok(());
+    };
+    let Some((program, mut argv)) = steam_launcher(&root) else {
+        return Ok(());
+    };
+    argv.extend(STEAM_BACKGROUND_FLAGS.map(str::to_owned));
+    let target = crate::catalog::command("Steam", program.to_string_lossy().into_owned(), argv);
+    let _ = run_steam_ipc(&root, &target.target, |wait_for_logon| {
+        crate::mods::steam::ensure_ready(&root, appid, Some(&installation), wait_for_logon)
+    })?;
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn run_steam_ipc(
+    root: &Path,
+    start_target: &crate::model::ActionTarget,
+    action: impl FnMut(bool) -> Result<(), crate::mods::steam::Error>,
+) -> Result<bool, String> {
+    // Serialize startup requests so a second Play can reuse the same client.
+    static LAUNCH: Mutex<()> = Mutex::new(());
+    let _launch = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
+    let root_text = root.to_string_lossy();
+    launch_through_ipc(
+        action,
+        || {
+            if snapshot()
+                .processes()
+                .values()
+                .any(|process| belongs_to(process, &root_text))
+            {
+                return Ok(());
+            }
+            crate::actions::dispatch_background(start_target)
+        },
+        Duration::from_secs(45),
+        Duration::from_secs(5),
+        Duration::from_millis(250),
+    )
+}
+
 pub(crate) fn launch_app(
     root: &Path,
     appid: u32,
@@ -118,24 +169,14 @@ pub(crate) fn launch_app(
     if env::var_os("RAESIR_DISABLE_STEAM_IPC").is_none()
         && let (Ok(root), Ok(installation)) = (root.canonicalize(), installation.canonicalize())
     {
-        // Serialize startup requests so a second Play can reuse the same client.
-        static LAUNCH: Mutex<()> = Mutex::new(());
-        let _launch = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
-        let root_text = root.to_string_lossy();
-        let launched = launch_through_ipc(
-            || crate::mods::steam::launch_app(&root, appid, args, Some(&installation)),
-            || {
-                if snapshot()
-                    .processes()
-                    .values()
-                    .any(|process| belongs_to(process, &root_text))
-                {
-                    return Ok(());
-                }
-                send(argv.clone())
-            },
-            Duration::from_secs(30),
-        )?;
+        let start_target = crate::catalog::command(
+            "Steam",
+            program.to_string_lossy().into_owned(),
+            argv.clone(),
+        );
+        let launched = run_steam_ipc(&root, &start_target.target, |wait_for_logon| {
+            crate::mods::steam::launch_app(&root, appid, args, Some(&installation), wait_for_logon)
+        })?;
         if launched {
             return Ok(());
         }
@@ -149,23 +190,48 @@ pub(crate) fn launch_app(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn launch_through_ipc(
-    mut launch: impl FnMut() -> Result<(), crate::mods::steam::Error>,
+    mut launch: impl FnMut(bool) -> Result<(), crate::mods::steam::Error>,
     start_if_needed: impl FnOnce() -> Result<(), String>,
     startup_wait: Duration,
+    app_grace: Duration,
+    interval: Duration,
 ) -> Result<bool, String> {
     use crate::mods::steam::Error;
-    let mut result = launch();
-    if matches!(result, Err(Error::NotReady)) {
-        start_if_needed()?;
+    let mut result = launch(false);
+    if matches!(result, Err(Error::NotRunning | Error::NotReady)) {
+        if matches!(result, Err(Error::NotRunning)) {
+            start_if_needed()?;
+        }
         let deadline = Instant::now() + startup_wait;
-        while matches!(result, Err(Error::NotReady)) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(250));
-            result = launch();
+        let mut app_deadline: Option<Instant> = None;
+        loop {
+            match result {
+                Err(Error::NotRunning | Error::NotReady) if Instant::now() < deadline => {
+                    thread::sleep(interval);
+                    result = launch(true);
+                }
+                Err(Error::AppNotReady) => {
+                    let limit = *app_deadline
+                        .get_or_insert_with(|| (Instant::now() + app_grace).min(deadline));
+                    if Instant::now() < limit {
+                        thread::sleep(interval);
+                        result = launch(true);
+                    } else {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        if matches!(result, Err(Error::NotReady | Error::AppNotReady)) {
+            result = launch(false);
         }
     }
     match result {
         Ok(()) => Ok(true),
-        Err(Error::NotReady | Error::Unavailable(_)) => Ok(false),
+        Err(Error::NotRunning | Error::NotReady | Error::AppNotReady | Error::Unavailable(_)) => {
+            Ok(false)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -333,7 +399,7 @@ impl Lease {
                     .process(id.pid)
                     .is_some_and(|p| p.start_time() == id.started && is_steam(p.name()))
             });
-            if has_our_steam && let Ok(mut shutdown) = self.client.command("-shutdown").spawn() {
+            if has_our_steam && let Ok(mut shutdown) = self.client.command(&["-shutdown"]).spawn() {
                 let until = Instant::now() + Duration::from_secs(3);
                 while Instant::now() < until {
                     if shutdown.try_wait().ok().flatten().is_some() {
@@ -548,7 +614,7 @@ impl Manager {
                 })
                 .collect();
             let child = client
-                .command("-silent")
+                .command(&STEAM_BACKGROUND_FLAGS)
                 .spawn()
                 .map_err(|e| format!("Could not start Steam: {e}"))?;
             started = true;
@@ -811,47 +877,137 @@ mod tests {
     #[test]
     fn game_launch_retries_startup_without_resubmitting_a_launch() {
         use crate::mods::steam::Error;
+        let fast = Duration::from_millis(1);
 
         assert_eq!(
             launch_through_ipc(
-                || Ok(()),
+                |wait| {
+                    assert!(!wait);
+                    Ok(())
+                },
                 || panic!("Steam is already ready"),
-                Duration::ZERO
+                Duration::ZERO,
+                Duration::ZERO,
+                fast,
             ),
             Ok(true)
         );
-        let mut results = [Err(Error::NotReady), Ok(())].into_iter();
+
+        let mut sequence = [
+            Err(Error::NotRunning),
+            Err(Error::NotRunning),
+            Err(Error::NotReady),
+            Err(Error::AppNotReady),
+            Ok(()),
+        ]
+        .into_iter();
+        let mut wait_flags = Vec::new();
         let mut starts = 0;
         assert_eq!(
             launch_through_ipc(
-                || results.next().expect("launch attempted again"),
+                |wait| {
+                    wait_flags.push(wait);
+                    sequence.next().expect("launch attempted again")
+                },
                 || {
                     starts += 1;
                     Ok(())
                 },
                 Duration::from_secs(2),
+                Duration::from_secs(1),
+                fast,
             ),
             Ok(true)
         );
         assert_eq!(starts, 1);
-        assert!(results.next().is_none());
-        assert_eq!(
-            launch_through_ipc(|| Err(Error::NotReady), || Ok(()), Duration::ZERO),
-            Ok(false)
-        );
+        assert_eq!(wait_flags, vec![false, true, true, true, true]);
+        assert!(sequence.next().is_none());
+
+        let mut mid_start = [Err(Error::NotReady), Err(Error::AppNotReady), Ok(())].into_iter();
         assert_eq!(
             launch_through_ipc(
-                || Err(Error::Unavailable("incompatible client".into())),
-                || panic!("an incompatible IPC interface cannot become ready"),
-                Duration::ZERO,
+                |_| mid_start.next().expect("mid-startup retry"),
+                || panic!("Steam is already starting"),
+                Duration::from_secs(2),
+                Duration::from_secs(1),
+                fast,
+            ),
+            Ok(true)
+        );
+
+        let mut offline_cold = [Err(Error::NotRunning), Err(Error::NotReady), Ok(())].into_iter();
+        let mut offline_waits = Vec::new();
+        assert_eq!(
+            launch_through_ipc(
+                |wait| {
+                    offline_waits.push(wait);
+                    offline_cold.next().unwrap_or(Err(Error::NotReady))
+                },
+                || Ok(()),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+            ),
+            Ok(true)
+        );
+        assert_eq!(offline_waits, vec![false, true, false]);
+
+        let started = Instant::now();
+        assert_eq!(
+            launch_through_ipc(
+                |wait| {
+                    if wait {
+                        Err(Error::AppNotReady)
+                    } else {
+                        Err(Error::NotRunning)
+                    }
+                },
+                || Ok(()),
+                Duration::from_secs(5),
+                Duration::from_millis(15),
+                fast,
+            ),
+            Ok(false)
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        assert_eq!(
+            launch_through_ipc(
+                |_| Err(Error::AppNotReady),
+                || panic!("already-running mismatched session should not start Steam"),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                fast,
             ),
             Ok(false)
         );
         assert_eq!(
             launch_through_ipc(
-                || Err(Error::Failed("Steam's reply was lost".into())),
+                |_| Err(Error::NotRunning),
+                || Ok(()),
+                Duration::ZERO,
+                Duration::ZERO,
+                fast,
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            launch_through_ipc(
+                |_| Err(Error::Unavailable("incompatible client".into())),
+                || panic!("an incompatible IPC interface cannot become ready"),
+                Duration::ZERO,
+                Duration::ZERO,
+                fast,
+            ),
+            Ok(false)
+        );
+        assert_eq!(
+            launch_through_ipc(
+                |_| Err(Error::Failed("Steam's reply was lost".into())),
                 || panic!("Steam may already have launched the game"),
                 Duration::ZERO,
+                Duration::ZERO,
+                fast,
             ),
             Err("Steam's reply was lost".into())
         );

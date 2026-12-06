@@ -432,6 +432,8 @@ pub(super) fn prepare(
     fs::write(&wrapper, contents).map_err(|e| e.to_string())?;
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(wrapper, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    crate::client_control::ensure_steam_ready(&root, 881100, Path::new(&install.path))?;
     session(&root, &helper, &file)
 }
 

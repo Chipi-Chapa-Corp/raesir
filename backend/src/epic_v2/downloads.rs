@@ -162,12 +162,7 @@ pub fn ensure_api(custom_path: Option<&Path>) -> Result<ApiEndpoint, String> {
             if let Some(api) = discover_api(custom_path)
                 && is_alive(&client, &api)
             {
-                std::thread::spawn(move || {
-                    for _ in 0..8 {
-                        std::thread::sleep(Duration::from_millis(300));
-                        session.hide_window();
-                    }
-                });
+                session.keep_hidden_briefly();
                 return Ok(api);
             }
             std::thread::sleep(Duration::from_millis(200));

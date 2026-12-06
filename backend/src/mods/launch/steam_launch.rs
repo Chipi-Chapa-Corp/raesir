@@ -120,6 +120,8 @@ impl Manager {
         fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
         let result = if cfg!(target_os = "linux") {
             (|| {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                crate::client_control::ensure_steam_ready(&root, appid, &game_dir)?;
                 let wrapper = root.join("raesir/wrappers/launch.sh");
                 write_wrapper(&wrapper)?;
                 let original = steam::call(&root, Request::Read { appid })?;
@@ -141,7 +143,7 @@ impl Manager {
                         value: Some(installed),
                     },
                 )?;
-                steam::launch_app(&root, appid, &args, None)?;
+                steam::launch_app(&root, appid, &args, None, false)?;
                 Ok::<_, String>(())
             })()
         } else {
@@ -185,6 +187,8 @@ impl Manager {
         restore_session(&staged)?;
         fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
         let result = (|| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            crate::client_control::ensure_steam_ready(&root, appid, &game_dir)?;
             let wrapper = root.join("raesir/wrappers/direct.sh");
             write_direct_wrapper(&wrapper)?;
             let original = steam::call(&root, Request::Read { appid })?;
@@ -206,7 +210,7 @@ impl Manager {
                     value: Some(installed),
                 },
             )?;
-            steam::launch_app(&root, appid, &args, None)?;
+            steam::launch_app(&root, appid, &args, None, false)?;
             Ok::<_, String>(())
         })();
         if let Err(error) = result {

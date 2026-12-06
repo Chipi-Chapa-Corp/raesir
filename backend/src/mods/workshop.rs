@@ -12,7 +12,7 @@ pub fn check_manage(game: &LibraryGame) -> Result<(), &'static str> {
     management_target(game).map(|_| ())
 }
 
-fn management_target(game: &LibraryGame) -> Result<(u32, PathBuf), &'static str> {
+fn management_target(game: &LibraryGame) -> Result<(u32, PathBuf, PathBuf), &'static str> {
     if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         return Err("Manage Workshop items in Steam on this device.");
     }
@@ -22,17 +22,21 @@ fn management_target(game: &LibraryGame) -> Result<(u32, PathBuf), &'static str>
         .ok()
         .filter(|_| game.store == "steam")
         .ok_or("Workshop requires the Steam edition.")?;
-    let root = steam_root_for_game(game).ok_or("Install the game through Steam first.")?;
-    Ok((app, root))
+    let (root, game_dir) =
+        steam_target_for_game(game).ok_or("Install the game through Steam first.")?;
+    Ok((app, root, game_dir))
 }
 
-fn steam_root_for_game(game: &LibraryGame) -> Option<PathBuf> {
+fn steam_target_for_game(game: &LibraryGame) -> Option<(PathBuf, PathBuf)> {
     game.installations
         .iter()
         .filter(|i| {
             i.os == crate::model::Os::host() && matches!(i.state.as_str(), "installed" | "external")
         })
-        .find_map(|i| crate::runtime::steam_client_root(Path::new(&i.library)))
+        .find_map(|i| {
+            crate::runtime::steam_client_root(Path::new(&i.library))
+                .map(|root| (root, PathBuf::from(&i.path)))
+        })
 }
 
 fn steamapps_dir(library: &Path) -> PathBuf {
@@ -108,12 +112,14 @@ impl Manager {
         subscribe: bool,
     ) -> Result<Vec<u64>, String> {
         install::changes_allowed()?;
-        let (appid, root) = management_target(game)?;
+        let (appid, root, game_dir) = management_target(game)?;
         let item = package
             .strip_prefix("workshop:")
             .and_then(|id| id.parse::<u64>().ok())
             .filter(|&id| id > 0)
             .ok_or("Invalid Steam Workshop item")?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        crate::client_control::ensure_steam_ready(&root, appid, &game_dir)?;
         steam::workshop_subscribe(&root, appid, item, subscribe).map_err(String::from)?;
         let mut ids: std::collections::BTreeSet<u64> =
             self.workshop_installed(game).into_iter().collect();
