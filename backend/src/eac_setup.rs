@@ -51,13 +51,19 @@ pub enum CheckStatus {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BiosInstruction {
+    pub path: Vec<&'static str>,
+    pub value: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EacCheck {
     pub id: &'static str,
     pub title: &'static str,
     pub category: CheckCategory,
     pub status: CheckStatus,
     pub detail: String,
-    pub bios_steps: Vec<&'static str>,
+    pub bios_steps: Vec<BiosInstruction>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,48 +110,84 @@ impl BoardVendor {
         }
     }
 
-    fn secure_boot_steps(self) -> Vec<&'static str> {
+    fn secure_boot_steps(self) -> Vec<BiosInstruction> {
+        let step = |path: &[&'static str], value: &'static str| BiosInstruction {
+            path: path.to_vec(),
+            value,
+        };
         match self {
             Self::Asus => vec![
-                "Boot -> Secure Boot -> OS Type: Windows UEFI mode",
-                "Boot -> Secure Boot -> Key Management: Standard",
+                step(&["Boot", "Secure Boot", "OS Type"], "Windows UEFI mode"),
+                step(&["Boot", "Secure Boot", "Key Management"], "Standard"),
             ],
             Self::Msi => vec![
-                "Settings -> Advanced -> Windows OS Configuration",
-                "Secure Boot: Enabled (Mode: Standard)",
+                step(
+                    &["Settings", "Advanced", "Windows OS Configuration", "Secure Boot"],
+                    "Enabled",
+                ),
+                step(&["Secure Boot Mode"], "Standard"),
             ],
             Self::Gigabyte => vec![
-                "Boot -> Secure Boot: Enabled",
-                "Secure Boot Mode: Standard",
+                step(&["Boot", "Secure Boot"], "Enabled"),
+                step(&["Boot", "Secure Boot Mode"], "Standard"),
             ],
             Self::Asrock => vec![
-                "Security -> Secure Boot: Enabled",
-                "Secure Boot Mode: Standard",
+                step(&["Security", "Secure Boot"], "Enabled"),
+                step(&["Security", "Secure Boot Mode"], "Standard"),
             ],
             Self::Generic => vec![
-                "Enable Secure Boot (Windows UEFI mode)",
-                "Set Secure Boot Mode to Standard (not Setup Mode)",
+                step(&["Secure Boot"], "Enabled (Windows UEFI)"),
+                step(&["Secure Boot Mode"], "Standard"),
             ],
         }
     }
 
-    fn tpm_steps(self) -> Vec<&'static str> {
+    fn tpm_steps(self) -> Vec<BiosInstruction> {
+        let step = |path: &[&'static str], value: &'static str| BiosInstruction {
+            path: path.to_vec(),
+            value,
+        };
         match self {
-            Self::Asus => vec!["Advanced -> AMD fTPM / PCH-FW -> Firmware TPM: Enabled"],
-            Self::Msi => vec!["Settings -> Security -> Trusted Computing -> Security Device: Enabled"],
-            Self::Gigabyte => vec!["Settings -> Miscellaneous -> AMD CPU fTPM / Intel PTT: Enabled"],
-            Self::Asrock => vec!["Security -> AMD fTPM Switch / Intel PTT: Enabled"],
-            Self::Generic => vec!["Enable TPM 2.0 (AMD fTPM / Intel PTT)"],
+            Self::Asus => vec![step(
+                &["Advanced", "AMD fTPM / PCH-FW", "Firmware TPM"],
+                "Enabled",
+            )],
+            Self::Msi => vec![step(
+                &["Settings", "Security", "Trusted Computing", "Security Device"],
+                "Enabled",
+            )],
+            Self::Gigabyte => vec![step(
+                &["Settings", "Miscellaneous", "AMD fTPM / Intel PTT"],
+                "Enabled",
+            )],
+            Self::Asrock => vec![step(
+                &["Security", "AMD fTPM / Intel PTT"],
+                "Enabled",
+            )],
+            Self::Generic => vec![step(&["TPM 2.0 (AMD fTPM / Intel PTT)"], "Enabled")],
         }
     }
 
-    fn iommu_steps(self) -> Vec<&'static str> {
+    fn iommu_steps(self) -> Vec<BiosInstruction> {
+        let step = |path: &[&'static str], value: &'static str| BiosInstruction {
+            path: path.to_vec(),
+            value,
+        };
         match self {
-            Self::Asus => vec!["Advanced -> AMD CBS / NBIO (or Intel VT-d) -> IOMMU: Enabled"],
-            Self::Msi => vec!["Settings -> CPU Features -> SVM Mode & IOMMU (or VT-d): Enabled"],
-            Self::Gigabyte => vec!["Settings -> IO Ports -> IOMMU (or Intel VT-d): Enabled"],
-            Self::Asrock => vec!["Advanced -> AMD CBS -> IOMMU (or Intel VT-d): Enabled"],
-            Self::Generic => vec!["Enable IOMMU (AMD-Vi / Intel VT-d)"],
+            Self::Asus => vec![step(
+                &["Advanced", "AMD CBS / NBIO (or VT-d)", "IOMMU"],
+                "Enabled",
+            )],
+            Self::Msi => vec![step(
+                &["Settings", "CPU Features", "SVM Mode & IOMMU"],
+                "Enabled",
+            )],
+            Self::Gigabyte => vec![step(
+                &["Settings", "IO Ports", "IOMMU (or VT-d)"],
+                "Enabled",
+            )],
+            Self::Asrock => vec![step(&["Advanced", "AMD CBS", "IOMMU"], "Enabled")],
+            Self::Generic => vec![step(&["IOMMU (AMD-Vi / Intel VT-d)"], "Enabled")],
         }
     }
 }
@@ -749,8 +791,8 @@ mod tests {
             )
         );
         let sb = report.checks.iter().find(|c| c.id == "secure-boot").unwrap();
-        assert!(sb.bios_steps.iter().any(|s| s.contains("Windows UEFI mode")));
-        assert!(sb.bios_steps.iter().any(|s| s.contains("Standard")));
+        assert!(sb.bios_steps.iter().any(|s| s.value == "Windows UEFI mode"));
+        assert!(sb.bios_steps.iter().any(|s| s.value == "Standard"));
     }
 
     #[test]
