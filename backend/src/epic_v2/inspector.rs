@@ -524,6 +524,216 @@ pub fn install_game(
     Err("Epic Games Launcher v2 install request timed out".into())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchOutcome {
+    Launched,
+    ProtonRuntimeMissing(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProtonInstallProgress {
+    pub version: Option<String>,
+    pub phase: String,
+    pub downloaded: Option<u64>,
+    pub total: Option<u64>,
+}
+
+fn parse_launch_result(raw: &str) -> Result<LaunchOutcome, String> {
+    let payload: Value =
+        serde_json::from_str(raw).map_err(|_| "Epic Games Launcher v2 returned an invalid launch response".to_owned())?;
+    if payload.get("ok").and_then(Value::as_bool) == Some(true) {
+        return Ok(LaunchOutcome::Launched);
+    }
+    let code = payload
+        .get("code")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    let message = payload
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("Launch failed")
+        .trim();
+    let lower_code = code.to_ascii_lowercase();
+    let lower_msg = message.to_ascii_lowercase();
+    if lower_code == "proton_runtime_missing" || lower_msg.contains("proton runtime missing") {
+        return Ok(LaunchOutcome::ProtonRuntimeMissing(message.to_owned()));
+    }
+    if lower_code.contains("auth")
+        || lower_code.contains("not_authenticated")
+        || lower_msg.contains("not authenticated")
+    {
+        return Err(crate::steam_control::Error::EpicV2SignInRequired.message().into());
+    }
+    Err(format!("Epic Games Launcher v2: {message}"))
+}
+
+fn parse_proton_progress(raw: &str) -> Option<ProtonInstallProgress> {
+    let payload: Value = serde_json::from_str(raw).ok()?;
+    let phase = payload
+        .get("phase")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let version = payload
+        .get("version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let downloaded = payload.get("downloaded").and_then(Value::as_u64);
+    let total = payload
+        .get("total")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+    Some(ProtonInstallProgress {
+        version,
+        phase,
+        downloaded,
+        total,
+    })
+}
+
+pub fn launch_game(
+    custom_path: Option<&Path>,
+    namespace: &str,
+    item_id: &str,
+    app_name: &str,
+) -> Result<LaunchOutcome, String> {
+    if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
+        return Err("Game actions are disabled in this diagnostic profile.".into());
+    }
+    let mut session = ensure_hidden_session(custom_path)?;
+    session.hide_window();
+    let ns_json = serde_json::to_string(namespace).map_err(|_| "Invalid namespace")?;
+    let item_json = serde_json::to_string(item_id).map_err(|_| "Invalid item id")?;
+    let app_json = serde_json::to_string(app_name).map_err(|_| "Invalid app name")?;
+    let script = format!(
+        r#"(() => {{
+            window.__raesirLaunchState = 'pending';
+            (async () => {{
+                try {{
+                    await window.__TAURI_INTERNALS__.invoke('launch_game', {{
+                        appId: {{ namespaceId: {ns_json}, itemId: {item_json}, appName: {app_json} }},
+                        extraLaunchOptionId: null,
+                        catalogRefresh: null,
+                        prereqChoice: null,
+                        playOffline: false
+                    }});
+                    window.__raesirLaunchState = JSON.stringify({{ ok: true }});
+                }} catch (e) {{
+                    const code = (e && typeof e === 'object' && e.code) ? String(e.code) : '';
+                    const message = typeof e === 'string'
+                        ? e
+                        : (e && typeof e === 'object' && e.message)
+                            ? String(e.message)
+                            : JSON.stringify(e);
+                    window.__raesirLaunchState = JSON.stringify({{ ok: false, code, message }});
+                }}
+            }})();
+            return 'started';
+        }})()"#
+    );
+    session.eval_string(&script)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        session.hide_window();
+        let state = session
+            .eval_string("window.__raesirLaunchState || 'pending'")
+            .unwrap_or_else(|_| {
+                r#"{"ok":false,"code":"","message":"Epic Games Launcher v2 connection closed"}"#
+                    .into()
+            });
+        if state != "pending" {
+            return parse_launch_result(&state);
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+    Err("Epic Games Launcher v2 launch request timed out".into())
+}
+
+pub fn install_proton_runtime(
+    custom_path: Option<&Path>,
+    mut on_progress: impl FnMut(ProtonInstallProgress),
+) -> Result<String, String> {
+    if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
+        return Err("Game actions are disabled in this diagnostic profile.".into());
+    }
+    let mut session = ensure_hidden_session(custom_path)?;
+    session.hide_window();
+    let script = r#"(() => {
+        window.__raesirProtonState = 'pending';
+        window.__raesirProtonProgress = '';
+        const internals = window.__TAURI_INTERNALS__;
+        let unlistenId = null;
+        const cleanup = () => {
+            if (unlistenId !== null) {
+                const id = unlistenId;
+                unlistenId = null;
+                internals.invoke('plugin:event|unlisten', {
+                    event: 'proton-install-progress-event',
+                    eventId: id
+                }).catch(() => {});
+            }
+        };
+        (async () => {
+            try {
+                const cb = internals.transformCallback((ev) => {
+                    if (ev && ev.payload && typeof ev.payload === 'object') {
+                        window.__raesirProtonProgress = JSON.stringify(ev.payload);
+                    }
+                });
+                try {
+                    unlistenId = await internals.invoke('plugin:event|listen', {
+                        event: 'proton-install-progress-event',
+                        target: { kind: 'Any' },
+                        handler: cb
+                    });
+                } catch (_) {}
+                const version = await internals.invoke('install_proton_runtime', {});
+                cleanup();
+                window.__raesirProtonState = 'ok:' + String(version || '');
+            } catch (e) {
+                cleanup();
+                const msg = typeof e === 'string'
+                    ? e
+                    : (e && typeof e === 'object' && e.message)
+                        ? String(e.message)
+                        : JSON.stringify(e);
+                window.__raesirProtonState = 'err:' + msg;
+            }
+        })();
+        return 'started';
+    })()"#;
+    session.eval_string(script)?;
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let mut last_progress = String::new();
+    while Instant::now() < deadline {
+        session.hide_window();
+        if let Ok(raw_progress) = session.eval_string("window.__raesirProtonProgress || ''")
+            && !raw_progress.is_empty()
+            && raw_progress != last_progress
+        {
+            if let Some(parsed) = parse_proton_progress(&raw_progress) {
+                on_progress(parsed);
+            }
+            last_progress = raw_progress;
+        }
+        let state = session
+            .eval_string("window.__raesirProtonState || 'pending'")
+            .unwrap_or_else(|_| "err:Epic Games Launcher v2 connection closed".into());
+        if let Some(version) = state.strip_prefix("ok:") {
+            return Ok(version.trim().to_owned());
+        }
+        if let Some(err) = state.strip_prefix("err:") {
+            return Err(format!("Epic Games Launcher v2: {err}"));
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    Err("Epic Games Launcher v2 Proton runtime installation timed out".into())
+}
+
 pub fn restart_hidden_session(
     session: &mut Session,
     custom_path: Option<&Path>,
@@ -1067,5 +1277,44 @@ mod tests {
         assert_eq!(read_port_file(&file), None);
         write_port_file(&file, 32931);
         assert_eq!(read_port_file(&file), Some(32931));
+    }
+
+    #[test]
+    fn parses_launch_outcomes_and_proton_install_progress() {
+        assert_eq!(
+            parse_launch_result(r#"{"ok":true}"#).unwrap(),
+            LaunchOutcome::Launched
+        );
+        assert_eq!(
+            parse_launch_result(
+                r#"{"ok":false,"code":"PROTON_RUNTIME_MISSING","message":"Proton runtime missing: GE-Proton11-14"}"#
+            )
+            .unwrap(),
+            LaunchOutcome::ProtonRuntimeMissing("Proton runtime missing: GE-Proton11-14".into())
+        );
+        assert!(
+            parse_launch_result(
+                r#"{"ok":false,"code":"EULA_DECLINED","message":"EULA must be accepted"}"#
+            )
+            .unwrap_err()
+            .contains("EULA must be accepted")
+        );
+        assert_eq!(
+            parse_launch_result(
+                r#"{"ok":false,"code":"LAUNCH_AUTH_UNAVAILABLE","message":"Not authenticated"}"#
+            )
+            .unwrap_err(),
+            crate::steam_control::Error::EpicV2SignInRequired.message()
+        );
+
+        let progress = parse_proton_progress(
+            r#"{"version":"GE-Proton11-14","phase":"downloading","downloaded":250,"total":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(progress.version.as_deref(), Some("GE-Proton11-14"));
+        assert_eq!(progress.phase, "downloading");
+        assert_eq!(progress.downloaded, Some(250));
+        assert_eq!(progress.total, Some(1000));
+        assert_eq!(parse_proton_progress(r#"{"phase":""}"#), None);
     }
 }

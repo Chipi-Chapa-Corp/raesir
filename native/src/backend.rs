@@ -486,6 +486,12 @@ impl Backend {
                     return actions::launch_with_args(&report, key, &args);
                 }
             }
+            if cfg!(target_os = "linux") && game.store == "epic_v2" {
+                let custom = self.epic_v2_custom_path();
+                self.epic_v2_downloads
+                    .launch_game(game, custom.as_deref())?;
+                return Ok("Sent to Epic v2".into());
+            }
         }
         if kind == "update" {
             self.current_download_progress()

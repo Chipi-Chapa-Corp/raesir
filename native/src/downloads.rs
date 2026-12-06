@@ -17,6 +17,10 @@ use std::{
 };
 
 const SIGN_IN: &str = "Sign in";
+const RUNTIME_JOBS: [(&str, &str); 2] = [
+    (raesir_backend::ferestre::RUNTIME_JOB, "Xbox runtime"),
+    (raesir_backend::epic_v2::RUNTIME_JOB, "Epic runtime"),
+];
 
 #[derive(Default)]
 pub(crate) struct DownloadRates {
@@ -260,12 +264,14 @@ impl Launcher {
                 download_entry(progress).then_some((key, progress))
             })
             .collect();
-        if let Some((key, progress)) = self
-            .download_operations
-            .get_key_value(raesir_backend::ferestre::RUNTIME_JOB)
-            .filter(|(_, progress)| progress.active())
-        {
-            installing.push((key, progress));
+        for &(runtime_key, _) in &RUNTIME_JOBS {
+            if let Some((key, progress)) = self
+                .download_operations
+                .get_key_value(runtime_key)
+                .filter(|(_, progress)| progress.active())
+            {
+                installing.push((key, progress));
+            }
         }
         installing.sort_by_key(|(key, p)| (queue_order(p), *key));
         let (_, state) = installing
@@ -316,7 +322,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> bool {
         progress.retain(|key, _| {
-            key == raesir_backend::ferestre::RUNTIME_JOB
+            RUNTIME_JOBS.iter().any(|(runtime_key, _)| key == runtime_key)
                 || self.games.iter().any(|game| &game.source.key == key)
         });
         if let Some(pending) = &self.pending_action
@@ -341,10 +347,16 @@ impl Launcher {
     pub(crate) fn download_popup(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let progress = &self.download_operations;
         let speed = self.download_rates.label(progress);
-        let runtime = progress
-            .get(raesir_backend::ferestre::RUNTIME_JOB)
-            .filter(|state| state.active())
-            .cloned();
+        let runtimes: Vec<_> = RUNTIME_JOBS
+            .iter()
+            .filter_map(|&(key, title)| {
+                progress
+                    .get(key)
+                    .filter(|state| state.active())
+                    .cloned()
+                    .map(|state| (title, state))
+            })
+            .collect();
         let mut entries: Vec<_> = self
             .games
             .iter()
@@ -451,22 +463,37 @@ impl Launcher {
                                 d.child(div().text_color(rgb(0xaabbb2)).child(speed))
                             }),
                     )
-                    .when_some(runtime.as_ref(), |d, state| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.25))
-                                .child("Xbox runtime")
-                                .child(
+                    .children(runtimes.iter().map(|(title, state)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.3))
+                            .child(*title)
+                            .child(
+                                div()
+                                    .text_color(rgb(0xaabbb2))
+                                    .whitespace_normal()
+                                    .child(state.label()),
+                            )
+                            .when_some(state.percent, |d, percent| {
+                                d.child(
                                     div()
-                                        .text_color(rgb(0xaabbb2))
-                                        .whitespace_normal()
-                                        .child(state.label()),
-                                ),
-                        )
-                    })
-                    .when(count == 0 && runtime.is_none(), |d| {
+                                        .w_full()
+                                        .h(rems(0.3))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffff1a))
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .rounded_full()
+                                                .bg(rgb(0x9ff4bc))
+                                                .w(relative(percent as f32 / 100.)),
+                                        ),
+                                )
+                            })
+                    }))
+                    .when(count == 0 && runtimes.is_empty(), |d| {
                         d.child(
                             div()
                                 .py(rems(1.))

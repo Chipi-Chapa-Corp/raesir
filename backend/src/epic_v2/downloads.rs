@@ -452,7 +452,58 @@ fn parse_operation(value: &Value, bucket: &str, base_operation: Operation) -> Op
 pub struct Manager {
     file: PathBuf,
     jobs: RwLock<HashMap<String, Job>>,
+    runtime_progress: RwLock<Option<Progress>>,
     last_poll: Mutex<Option<Instant>>,
+}
+
+struct RuntimeProgressGuard<'a>(&'a RwLock<Option<Progress>>);
+
+impl Drop for RuntimeProgressGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn proton_runtime_progress(update: &epic_v2::inspector::ProtonInstallProgress) -> Progress {
+    let label_version = update.version.as_deref().unwrap_or("Proton runtime");
+    let phase_lower = update.phase.to_ascii_lowercase();
+    let mut progress = Progress::starting(Operation::Install);
+    progress.controllable = false;
+    match phase_lower.as_str() {
+        "downloading" => {
+            progress.phase = Phase::Downloading;
+            progress.downloaded_bytes = update.downloaded;
+            progress.percent = match (update.downloaded, update.total) {
+                (Some(done), Some(total)) if total > 0 => {
+                    Some(((done.min(total) * 100) / total) as u8)
+                }
+                _ => None,
+            };
+            progress.detail = Some(match (update.downloaded, update.total) {
+                (Some(done), Some(total)) if total > 0 => format!(
+                    "Downloading {label_version} ({} / {})",
+                    crate::downloads::format_bytes(done),
+                    crate::downloads::format_bytes(total)
+                ),
+                _ => format!("Downloading {label_version}…"),
+            });
+        }
+        "verifying" => {
+            progress.phase = Phase::Installing;
+            progress.percent = Some(100);
+            progress.detail = Some(format!("Verifying {label_version}…"));
+        }
+        "extracting" => {
+            progress.phase = Phase::Installing;
+            progress.percent = Some(100);
+            progress.detail = Some(format!("Extracting {label_version}…"));
+        }
+        _ => {
+            progress.phase = Phase::Installing;
+            progress.detail = Some(format!("Installing {label_version}…"));
+        }
+    }
+    progress
 }
 
 impl Manager {
@@ -466,6 +517,7 @@ impl Manager {
         Self {
             file,
             jobs: RwLock::new(jobs),
+            runtime_progress: RwLock::new(None),
             last_poll: Mutex::new(None),
         }
     }
@@ -480,20 +532,81 @@ impl Manager {
     }
 
     pub fn observing(&self) -> bool {
-        self.jobs
+        self.runtime_progress
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|job| job.progress.active())
+            .as_ref()
+            .is_some_and(Progress::active)
+            || self
+                .jobs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .any(|job| job.progress.active())
     }
 
     pub fn snapshot(&self) -> HashMap<String, Progress> {
-        self.jobs
+        let mut map: HashMap<String, Progress> = self
+            .jobs
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .map(|(k, job)| (k.clone(), job.progress.clone()))
-            .collect()
+            .collect();
+        if let Some(runtime) = self
+            .runtime_progress
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            map.insert(epic_v2::RUNTIME_JOB.into(), runtime);
+        }
+        map
+    }
+
+    pub fn launch_game(
+        &self,
+        game: &LibraryGame,
+        custom_path: Option<&Path>,
+    ) -> Result<(), String> {
+        let profiles = epic_v2::profile_dirs(custom_path);
+        let target = resolve_target_in(&profiles, game)?;
+        match epic_v2::inspector::launch_game(
+            custom_path,
+            &target.sandbox_id,
+            &target.item_id,
+            &target.artifact_id,
+        )? {
+            epic_v2::inspector::LaunchOutcome::Launched => Ok(()),
+            epic_v2::inspector::LaunchOutcome::ProtonRuntimeMissing(_) => {
+                let mut initial = Progress::starting(Operation::Install);
+                initial.controllable = false;
+                initial.detail = Some("Installing Epic compatibility runtime…".into());
+                *self
+                    .runtime_progress
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(initial);
+                let _guard = RuntimeProgressGuard(&self.runtime_progress);
+                epic_v2::inspector::install_proton_runtime(custom_path, |update| {
+                    *self
+                        .runtime_progress
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(proton_runtime_progress(&update));
+                })?;
+                drop(_guard);
+                match epic_v2::inspector::launch_game(
+                    custom_path,
+                    &target.sandbox_id,
+                    &target.item_id,
+                    &target.artifact_id,
+                )? {
+                    epic_v2::inspector::LaunchOutcome::Launched => Ok(()),
+                    epic_v2::inspector::LaunchOutcome::ProtonRuntimeMissing(msg) => {
+                        Err(format!("Epic Games Launcher v2: {msg}"))
+                    }
+                }
+            }
+        }
     }
 
     pub fn start_install(
@@ -925,5 +1038,44 @@ mod tests {
         assert!(requests[0].contains("x-epic-machine-secret: test-secret"));
         assert!(requests[1].starts_with("DELETE /api/v1/installation/operations/OP1 "));
         assert!(requests[2].starts_with("POST /api/v1/installation/operations/install "));
+    }
+
+    #[test]
+    fn proton_runtime_progress_maps_phases_and_clears_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Manager::new(dir.path());
+        assert!(!manager.observing());
+
+        let downloading = proton_runtime_progress(&epic_v2::inspector::ProtonInstallProgress {
+            version: Some("GE-Proton11-14".into()),
+            phase: "downloading".into(),
+            downloaded: Some(250_000_000),
+            total: Some(500_000_000),
+        });
+        assert_eq!(downloading.phase, Phase::Downloading);
+        assert_eq!(downloading.percent, Some(50));
+        assert!(downloading.detail.as_deref().unwrap().contains("GE-Proton11-14"));
+
+        let extracting = proton_runtime_progress(&epic_v2::inspector::ProtonInstallProgress {
+            version: Some("GE-Proton11-14".into()),
+            phase: "extracting".into(),
+            downloaded: None,
+            total: None,
+        });
+        assert_eq!(extracting.phase, Phase::Installing);
+        assert_eq!(extracting.percent, Some(100));
+        assert_eq!(
+            extracting.detail.as_deref(),
+            Some("Extracting GE-Proton11-14…")
+        );
+
+        {
+            *manager.runtime_progress.write().unwrap() = Some(downloading);
+            let _guard = RuntimeProgressGuard(&manager.runtime_progress);
+            assert!(manager.observing());
+            assert!(manager.snapshot().contains_key(epic_v2::RUNTIME_JOB));
+        }
+        assert!(!manager.observing());
+        assert!(!manager.snapshot().contains_key(epic_v2::RUNTIME_JOB));
     }
 }

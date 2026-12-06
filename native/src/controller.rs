@@ -580,6 +580,9 @@ impl Launcher {
             let title = game.title.clone();
             self.notice_until_replaced(format!("Uninstalling {title}…"), cx);
         }
+        if launching && key.starts_with("epic_v2:") {
+            self.watch_downloads(cx);
+        }
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
             let action_key = key.clone();
@@ -828,7 +831,11 @@ impl Launcher {
                     || self.downloads_open
                         && key.starts_with("steam:")
                         && progress.phase == Phase::Available
-            }) || self.backend.watch_client_downloads())
+            }) || self.backend.watch_client_downloads()
+                || self
+                    .pending_action
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("epic_v2:")))
     }
 
     pub(crate) fn watch_downloads(&mut self, cx: &mut Context<Self>) {

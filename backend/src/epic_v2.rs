@@ -14,6 +14,7 @@ use std::{
 pub const DOWNLOAD_URL: &str = "https://launcher-public-service-prod06.ol.epicgames.com/launcher/api/installer/download/EpicGamesLauncher-x86_64.AppImage";
 pub const APPIMAGE_NAME: &str = "EpicGamesLauncher-x86_64.AppImage";
 pub const FLATPAK_IDS: [&str; 2] = ["com.epicgames.eglv2", "com.epicgames.launcher"];
+pub const RUNTIME_JOB: &str = "epic_v2:runtime";
 const DOWNLOAD_LIMIT: u64 = 512 * 1024 * 1024;
 const ELF_MAGIC: [u8; 4] = *b"\x7fELF";
 
