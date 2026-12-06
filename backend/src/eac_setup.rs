@@ -57,7 +57,7 @@ pub struct EacCheck {
     pub category: CheckCategory,
     pub status: CheckStatus,
     pub detail: String,
-    pub bios_hint: Option<String>,
+    pub bios_steps: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,47 +104,48 @@ impl BoardVendor {
         }
     }
 
-    fn secure_boot_hint(self) -> &'static str {
+    fn secure_boot_steps(self) -> Vec<&'static str> {
         match self {
-            Self::Asus => {
-                "ASUS BIOS: Boot -> Secure Boot -> OS Type: Windows UEFI mode, Key Management -> Standard"
-            }
-            Self::Msi => {
-                "MSI BIOS: Settings -> Advanced -> Windows OS Configuration -> Secure Boot: Enabled (Standard)"
-            }
-            Self::Gigabyte => "Gigabyte BIOS: Boot -> Secure Boot: Enabled, Secure Boot Mode: Standard",
-            Self::Asrock => "ASRock BIOS: Security -> Secure Boot: Enabled, Mode: Standard",
-            Self::Generic => {
-                "BIOS: Enable Secure Boot (Windows UEFI / Standard mode, out of Setup Mode)"
-            }
+            Self::Asus => vec![
+                "Boot -> Secure Boot -> OS Type: Windows UEFI mode",
+                "Boot -> Secure Boot -> Key Management: Standard",
+            ],
+            Self::Msi => vec![
+                "Settings -> Advanced -> Windows OS Configuration",
+                "Secure Boot: Enabled (Mode: Standard)",
+            ],
+            Self::Gigabyte => vec![
+                "Boot -> Secure Boot: Enabled",
+                "Secure Boot Mode: Standard",
+            ],
+            Self::Asrock => vec![
+                "Security -> Secure Boot: Enabled",
+                "Secure Boot Mode: Standard",
+            ],
+            Self::Generic => vec![
+                "Enable Secure Boot (Windows UEFI mode)",
+                "Set Secure Boot Mode to Standard (not Setup Mode)",
+            ],
         }
     }
 
-    fn tpm_hint(self) -> &'static str {
+    fn tpm_steps(self) -> Vec<&'static str> {
         match self {
-            Self::Asus => {
-                "ASUS BIOS: Advanced -> AMD fTPM / PCH-FW Configuration -> Firmware TPM: Enabled"
-            }
-            Self::Msi => {
-                "MSI BIOS: Settings -> Security -> Trusted Computing -> Security Device Support: Enabled"
-            }
-            Self::Gigabyte => {
-                "Gigabyte BIOS: Settings -> Miscellaneous -> AMD CPU fTPM / Intel PTT: Enabled"
-            }
-            Self::Asrock => {
-                "ASRock BIOS: Security -> AMD fTPM Switch / Intel Platform Trust Technology: Enabled"
-            }
-            Self::Generic => "BIOS: Enable TPM 2.0 (AMD fTPM / Intel PTT)",
+            Self::Asus => vec!["Advanced -> AMD fTPM / PCH-FW -> Firmware TPM: Enabled"],
+            Self::Msi => vec!["Settings -> Security -> Trusted Computing -> Security Device: Enabled"],
+            Self::Gigabyte => vec!["Settings -> Miscellaneous -> AMD CPU fTPM / Intel PTT: Enabled"],
+            Self::Asrock => vec!["Security -> AMD fTPM Switch / Intel PTT: Enabled"],
+            Self::Generic => vec!["Enable TPM 2.0 (AMD fTPM / Intel PTT)"],
         }
     }
 
-    fn iommu_hint(self) -> &'static str {
+    fn iommu_steps(self) -> Vec<&'static str> {
         match self {
-            Self::Asus => "ASUS BIOS: Advanced -> AMD CBS / NBIO (or Intel VT-d) -> IOMMU: Enabled",
-            Self::Msi => "MSI BIOS: OC / Settings -> CPU Features -> SVM Mode & IOMMU (or VT-d): Enabled",
-            Self::Gigabyte => "Gigabyte BIOS: Settings -> IO Ports -> IOMMU (or Intel VT-d): Enabled",
-            Self::Asrock => "ASRock BIOS: Advanced -> AMD CBS -> IOMMU (or Intel VT-d): Enabled",
-            Self::Generic => "BIOS: Enable IOMMU (AMD-Vi / Intel VT-d)",
+            Self::Asus => vec!["Advanced -> AMD CBS / NBIO (or Intel VT-d) -> IOMMU: Enabled"],
+            Self::Msi => vec!["Settings -> CPU Features -> SVM Mode & IOMMU (or VT-d): Enabled"],
+            Self::Gigabyte => vec!["Settings -> IO Ports -> IOMMU (or Intel VT-d): Enabled"],
+            Self::Asrock => vec!["Advanced -> AMD CBS -> IOMMU (or Intel VT-d): Enabled"],
+            Self::Generic => vec!["Enable IOMMU (AMD-Vi / Intel VT-d)"],
         }
     }
 }
@@ -271,7 +272,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
                 category: CheckCategory::KernelFlag,
                 status: CheckStatus::StagedRebootRequired,
                 detail: token.to_owned(),
-                bios_hint: None,
+                bios_steps: Vec::new(),
             });
         } else {
             if !in_cmdline {
@@ -283,7 +284,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
                 category: CheckCategory::KernelFlag,
                 status: CheckStatus::Missing,
                 detail: detail_missing.to_owned(),
-                bios_hint: None,
+                bios_steps: Vec::new(),
             });
         }
     };
@@ -333,7 +334,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
             category: CheckCategory::Bios,
             status: CheckStatus::Missing,
             detail: detail.into(),
-            bios_hint: Some(vendor.secure_boot_hint().into()),
+            bios_steps: vendor.secure_boot_steps(),
         });
     }
     if !snapshot.tpm_present || !snapshot.tpm_sha256 {
@@ -349,7 +350,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
             category: CheckCategory::Bios,
             status: CheckStatus::Missing,
             detail: detail.into(),
-            bios_hint: Some(vendor.tpm_hint().into()),
+            bios_steps: vendor.tpm_steps(),
         });
     }
     if snapshot.iommu_groups == 0 {
@@ -359,8 +360,8 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
             title: "Hardware IOMMU (AMD-Vi / Intel VT-d)",
             category: CheckCategory::Bios,
             status: CheckStatus::Missing,
-            detail: "No active IOMMU groups found in /sys/kernel/iommu_groups.".into(),
-            bios_hint: Some(vendor.iommu_hint().into()),
+            detail: "No active IOMMU groups found.".into(),
+            bios_steps: vendor.iommu_steps(),
         });
     }
 
@@ -371,7 +372,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
             category: CheckCategory::KernelFeature,
             status: CheckStatus::Missing,
             detail: "Kernel does not expose bpf in /sys/kernel/security/lsm.".into(),
-            bios_hint: None,
+            bios_steps: Vec::new(),
         });
     }
     if !snapshot.btf_present {
@@ -381,7 +382,7 @@ pub fn evaluate(snapshot: &HostSnapshot) -> EacReport {
             category: CheckCategory::KernelFeature,
             status: CheckStatus::Missing,
             detail: "/sys/kernel/btf/vmlinux is missing in this kernel build.".into(),
-            bios_hint: None,
+            bios_steps: Vec::new(),
         });
     }
 
@@ -748,8 +749,8 @@ mod tests {
             )
         );
         let sb = report.checks.iter().find(|c| c.id == "secure-boot").unwrap();
-        assert!(sb.bios_hint.as_deref().unwrap().contains("Windows UEFI mode"));
-        assert!(sb.bios_hint.as_deref().unwrap().contains("Standard"));
+        assert!(sb.bios_steps.iter().any(|s| s.contains("Windows UEFI mode")));
+        assert!(sb.bios_steps.iter().any(|s| s.contains("Standard")));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::{
     views::{modal, text_button},
 };
 use gpui::{prelude::*, *};
-use raesir_backend::eac_setup::{CheckCategory, CheckStatus, EacReport};
+use raesir_backend::eac_setup::{CheckCategory, EacReport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EacAction {
@@ -181,21 +181,9 @@ impl Launcher {
         let report = state.report.as_ref();
         let confirm_reboot = state.confirm_reboot;
 
-        let copy_commands: Option<String> = report.and_then(|report| {
-            let mut cmds = Vec::new();
-            if let Some(apply) = &report.apply_command_display {
-                cmds.push(apply.clone());
-            }
-            if !report.ready && (report.reboot_to_bios || !report.missing_kargs.is_empty() || !report.staged_kargs.is_empty()) {
-                cmds.push(report.reboot_command_display.to_owned());
-            }
-            (!cmds.is_empty()).then(|| cmds.join("\n"))
-        });
-
-        modal(46., |panel| {
+        modal(42., |panel| {
             panel
-                .bg(rgba(0x16161cf2))
-                .max_h(relative(0.88))
+                .max_h(relative(0.85))
                 .child(
                     div()
                         .flex()
@@ -206,7 +194,7 @@ impl Launcher {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(rems(0.25))
+                                .gap(rems(0.2))
                                 .min_w_0()
                                 .child(
                                     div()
@@ -232,7 +220,7 @@ impl Launcher {
                 .when(busy == Some(EacAction::Probing) && report.is_none(), |d| {
                     d.child(
                         div()
-                            .py(rems(1.2))
+                            .py(rems(1.))
                             .text_color(rgb(0xb4c0ba))
                             .child("Checking host security settings…"),
                     )
@@ -240,10 +228,9 @@ impl Launcher {
                 .when_some(state.error.clone(), |d, error| {
                     d.child(
                         div()
-                            .px(rems(0.85))
-                            .py(rems(0.6))
-                            .rounded(rems(0.75))
-                            .bg(rgba(0xff6b6b28))
+                            .p(rems(0.75))
+                            .rounded(rems(0.8))
+                            .bg(rgba(0xff6b6b33))
                             .text_color(rgb(0xffb4b4))
                             .text_size(rems(0.95))
                             .whitespace_normal()
@@ -253,10 +240,9 @@ impl Launcher {
                 .when_some(state.status_note.clone(), |d, note| {
                     d.child(
                         div()
-                            .px(rems(0.85))
-                            .py(rems(0.6))
-                            .rounded(rems(0.75))
-                            .bg(rgba(0x9ff4bc20))
+                            .p(rems(0.75))
+                            .rounded(rems(0.8))
+                            .bg(rgba(0x9ff4bc22))
                             .text_color(rgb(0x9ff4bc))
                             .text_size(rems(0.95))
                             .whitespace_normal()
@@ -264,36 +250,40 @@ impl Launcher {
                     )
                 })
                 .when_some(report, |d, report| {
+                    let has_kernel_step =
+                        !report.missing_kargs.is_empty() || !report.staged_kargs.is_empty();
+                    let kernel_applied =
+                        report.missing_kargs.is_empty() && !report.staged_kargs.is_empty();
+                    let bios_checks: Vec<_> = report
+                        .checks
+                        .iter()
+                        .filter(|c| c.category == CheckCategory::Bios)
+                        .collect();
+                    let feature_checks: Vec<_> = report
+                        .checks
+                        .iter()
+                        .filter(|c| c.category == CheckCategory::KernelFeature)
+                        .collect();
+                    let has_reboot_step = !report.ready
+                        && (report.reboot_to_bios || report.needs_reboot() || has_kernel_step);
+                    let reboot_step_num = if has_kernel_step { 2 } else { 1 };
+
                     d.when(report.ready, |d| {
                         d.child(
                             div()
-                                .p(rems(0.9))
+                                .p(rems(0.85))
                                 .rounded(rems(0.9))
-                                .bg(rgba(0x9ff4bc1c))
+                                .bg(rgba(0x9ff4bc22))
                                 .text_color(rgb(0x9ff4bc))
-                                .child("All Easy Anti-Cheat security checks passed on this host."),
+                                .child("All security checks passed."),
                         )
                     })
-                    .when(!report.checks.is_empty(), |d| {
-                        let flag_checks: Vec<_> = report
-                            .checks
-                            .iter()
-                            .filter(|c| c.category == CheckCategory::KernelFlag)
-                            .collect();
-                        let other_checks: Vec<_> = report
-                            .checks
-                            .iter()
-                            .filter(|c| c.category != CheckCategory::KernelFlag)
-                            .collect();
-                        let all_flags_staged = !flag_checks.is_empty()
-                            && flag_checks
-                                .iter()
-                                .all(|c| c.status == CheckStatus::StagedRebootRequired);
+                    .when(!report.ready, |d| {
                         d.child(
                             div()
-                                .id("eac-checks-list")
+                                .id("eac-steps-list")
                                 .w_full()
-                                .max_h(rems(22.))
+                                .max_h(rems(32.))
                                 .min_h_0()
                                 .overflow_y_scroll()
                                 .track_scroll(&state.scroll)
@@ -301,226 +291,263 @@ impl Launcher {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(rems(0.5))
-                                        .when(!flag_checks.is_empty(), |d| {
+                                        .gap(rems(0.65))
+                                        .when(has_kernel_step, |d| {
+                                            let apply_cmd = report.apply_command_display.clone();
+                                            let copy_cmd = apply_cmd.clone();
+                                            let can_apply = !report.missing_kargs.is_empty()
+                                                && report.bootloader.supports_auto_apply();
                                             d.child(
                                                 div()
                                                     .flex_none()
                                                     .flex()
                                                     .flex_col()
-                                                    .gap(rems(0.45))
-                                                    .p(rems(0.75))
-                                                    .rounded(rems(0.8))
+                                                    .gap(rems(0.5))
+                                                    .p(rems(0.85))
+                                                    .rounded(rems(0.9))
                                                     .bg(rgba(0xffffff0f))
                                                     .child(
                                                         div()
                                                             .flex()
                                                             .items_center()
                                                             .justify_between()
-                                                            .gap(rems(0.5))
+                                                            .gap(rems(0.6))
+                                                            .child(
+                                                                div()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .child("1. Apply kernel settings"),
+                                                            )
+                                                            .when(kernel_applied, |d| {
+                                                                d.child(
+                                                                    div()
+                                                                        .px(rems(0.5))
+                                                                        .py(rems(0.15))
+                                                                        .rounded_full()
+                                                                        .text_size(rems(0.9))
+                                                                        .bg(rgba(0x9ff4bc22))
+                                                                        .text_color(rgb(0x9ff4bc))
+                                                                        .child("Applied"),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .when_some(apply_cmd, |d, cmd| {
+                                                        d.child(
+                                                            div()
+                                                                .p(rems(0.6))
+                                                                .rounded(rems(0.6))
+                                                                .bg(rgba(0x00000033))
+                                                                .font_family("monospace")
+                                                                .text_size(rems(0.88))
+                                                                .text_color(rgb(0xd7e4dd))
+                                                                .whitespace_normal()
+                                                                .child(cmd),
+                                                        )
+                                                    })
+                                                    .when(kernel_applied, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .text_size(rems(0.95))
+                                                                .text_color(rgb(0xb4c0ba))
+                                                                .whitespace_normal()
+                                                                .child(format!(
+                                                                    "Staged for next boot: {}",
+                                                                    report.staged_kargs.join(", ")
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(copy_cmd.is_some() || can_apply, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_end()
+                                                                .gap(rems(0.35))
+                                                                .when_some(copy_cmd, |d, cmd| {
+                                                                    d.child(
+                                                                        text_button(
+                                                                            "eac-copy-kargs",
+                                                                            "Copy",
+                                                                        )
+                                                                        .bg(rgba(0xffffff12))
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                cx.write_to_clipboard(
+                                                                                    ClipboardItem::new_string(
+                                                                                        cmd.clone(),
+                                                                                    ),
+                                                                                );
+                                                                                this.notice(
+                                                                                    "Copied command to clipboard."
+                                                                                        .into(),
+                                                                                    cx,
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                    )
+                                                                })
+                                                                .when(can_apply, |d| {
+                                                                    d.child(
+                                                                        text_button(
+                                                                            "eac-apply-kargs",
+                                                                            if busy
+                                                                                == Some(
+                                                                                    EacAction::Applying,
+                                                                                )
+                                                                            {
+                                                                                "Applying…"
+                                                                            } else {
+                                                                                "Apply"
+                                                                            },
+                                                                        )
+                                                                        .bg(rgba(0x9ff4bc22))
+                                                                        .when(busy.is_none(), |d| {
+                                                                            d.on_click(cx.listener(
+                                                                                |this, _, _, cx| {
+                                                                                    this.apply_eac_kernel_args(
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            ))
+                                                                        }),
+                                                                    )
+                                                                }),
+                                                        )
+                                                    }),
+                                            )
+                                        })
+                                        .when(has_reboot_step, |d| {
+                                            let to_bios = report.reboot_to_bios;
+                                            let title = if to_bios {
+                                                format!("{reboot_step_num}. Enable in UEFI and reboot")
+                                            } else {
+                                                format!("{reboot_step_num}. Reboot to apply")
+                                            };
+                                            let reboot_label = if busy == Some(EacAction::Rebooting) {
+                                                "Rebooting…"
+                                            } else if confirm_reboot {
+                                                if to_bios {
+                                                    "Confirm reboot to UEFI"
+                                                } else {
+                                                    "Confirm reboot"
+                                                }
+                                            } else if to_bios {
+                                                "Reboot to UEFI"
+                                            } else {
+                                                "Reboot"
+                                            };
+                                            d.child(
+                                                div()
+                                                    .flex_none()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(rems(0.5))
+                                                    .p(rems(0.85))
+                                                    .rounded(rems(0.9))
+                                                    .bg(rgba(0xffffff0f))
+                                                    .child(
+                                                        div()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .child(title),
+                                                    )
+                                                    .when(!to_bios, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .text_size(rems(0.95))
+                                                                .text_color(rgb(0xb4c0ba))
+                                                                .whitespace_normal()
+                                                                .child("Restart to activate the kernel boot settings."),
+                                                        )
+                                                    })
+                                                    .children(bios_checks.iter().map(|check| {
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(rems(0.2))
                                                             .child(
                                                                 div()
                                                                     .font_weight(FontWeight::MEDIUM)
-                                                                    .child("Kernel boot flags"),
+                                                                    .text_size(rems(0.98))
+                                                                    .child(check.title),
                                                             )
-                                                            .child(
-                                                                div()
-                                                                    .flex_none()
-                                                                    .px(rems(0.45))
-                                                                    .py(rems(0.1))
-                                                                    .rounded_full()
-                                                                    .text_size(rems(0.8))
-                                                                    .bg(if all_flags_staged {
-                                                                        rgba(0x9ff4bc22)
-                                                                    } else {
-                                                                        rgba(0xffcf7026)
-                                                                    })
-                                                                    .text_color(if all_flags_staged {
-                                                                        rgb(0x9ff4bc)
-                                                                    } else {
-                                                                        rgb(0xffcf70)
-                                                                    })
-                                                                    .child(if all_flags_staged {
-                                                                        "Staged · Reboot"
-                                                                    } else {
-                                                                        "Auto-apply"
-                                                                    }),
-                                                            ),
-                                                    )
+                                                            .children(check.bios_steps.iter().map(
+                                                                |step| {
+                                                                    div()
+                                                                        .pl(rems(0.65))
+                                                                        .text_size(rems(0.92))
+                                                                        .text_color(rgb(0xb4c0ba))
+                                                                        .whitespace_normal()
+                                                                        .child(format!("• {step}"))
+                                                                },
+                                                            ))
+                                                    }))
                                                     .child(
                                                         div()
                                                             .flex()
-                                                            .flex_wrap()
+                                                            .items_center()
+                                                            .justify_end()
                                                             .gap(rems(0.35))
-                                                            .children(flag_checks.iter().map(|check| {
-                                                                let staged = check.status
-                                                                    == CheckStatus::StagedRebootRequired;
-                                                                div()
-                                                                    .px(rems(0.45))
-                                                                    .py(rems(0.15))
-                                                                    .rounded(rems(0.4))
-                                                                    .font_family("monospace")
-                                                                    .text_size(rems(0.84))
-                                                                    .bg(if staged {
-                                                                        rgba(0x9ff4bc1c)
-                                                                    } else {
-                                                                        rgba(0xffffff12)
-                                                                    })
-                                                                    .text_color(if staged {
-                                                                        rgb(0x9ff4bc)
-                                                                    } else {
-                                                                        rgb(0xe8f2ec)
-                                                                    })
-                                                                    .child(check.detail.clone())
-                                                            })),
+                                                            .child(
+                                                                text_button(
+                                                                    "eac-reboot",
+                                                                    reboot_label,
+                                                                )
+                                                                .bg(if confirm_reboot {
+                                                                    rgba(0xff6b6b33)
+                                                                } else if report
+                                                                    .missing_kargs
+                                                                    .is_empty()
+                                                                {
+                                                                    rgba(0x9ff4bc22)
+                                                                } else {
+                                                                    rgba(0xffffff12)
+                                                                })
+                                                                .when(confirm_reboot, |d| {
+                                                                    d.text_color(rgb(0xffb4b4))
+                                                                })
+                                                                .when(busy.is_none(), |d| {
+                                                                    d.on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.trigger_eac_reboot(
+                                                                                to_bios, cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                }),
+                                                            ),
                                                     ),
                                             )
                                         })
-                                        .children(other_checks.into_iter().map(|check| {
-                                            let badge_text = match check.category {
-                                                CheckCategory::Bios => "BIOS",
-                                                CheckCategory::KernelFeature => "Kernel",
-                                                CheckCategory::KernelFlag => "Boot flag",
-                                            };
+                                        .children(feature_checks.iter().map(|check| {
                                             div()
                                                 .flex_none()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(rems(0.3))
-                                                .p(rems(0.75))
-                                                .rounded(rems(0.8))
+                                                .gap(rems(0.25))
+                                                .p(rems(0.85))
+                                                .rounded(rems(0.9))
                                                 .bg(rgba(0xffffff0f))
                                                 .child(
                                                     div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_between()
-                                                        .gap(rems(0.5))
-                                                        .child(
-                                                            div()
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .child(check.title),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .flex_none()
-                                                                .px(rems(0.45))
-                                                                .py(rems(0.1))
-                                                                .rounded_full()
-                                                                .text_size(rems(0.8))
-                                                                .bg(rgba(0xffcf7026))
-                                                                .text_color(rgb(0xffcf70))
-                                                                .child(badge_text),
-                                                        ),
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(check.title),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(rems(0.92))
+                                                        .text_size(rems(0.95))
                                                         .text_color(rgb(0xb4c0ba))
                                                         .whitespace_normal()
                                                         .child(check.detail.clone()),
                                                 )
-                                                .when_some(check.bios_hint.clone(), |d, hint| {
-                                                    d.child(
-                                                        div()
-                                                            .px(rems(0.55))
-                                                            .py(rems(0.3))
-                                                            .rounded(rems(0.5))
-                                                            .bg(rgba(0xffffff0c))
-                                                            .text_size(rems(0.86))
-                                                            .text_color(rgb(0xe2eee7))
-                                                            .whitespace_normal()
-                                                            .child(hint),
-                                                    )
-                                                })
                                         })),
-                                ),
-                        )
-                    })
-                    .when_some(copy_commands.clone(), |d, commands_text| {
-                        let copy_text = commands_text.clone();
-                        let apply_cmd = report.apply_command_display.clone();
-                        let reboot_cmd = report.reboot_command_display;
-                        let reboot_label = if report.reboot_to_bios {
-                            "Reboot into BIOS / UEFI"
-                        } else {
-                            "Reboot to activate kernel flags"
-                        };
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.45))
-                                .p(rems(0.8))
-                                .rounded(rems(0.85))
-                                .bg(rgba(0x0000004d))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(rems(0.85))
-                                                .text_color(rgb(0xaabbb2))
-                                                .child("Host commands"),
-                                        )
-                                        .child(
-                                            text_button("eac-copy-commands", "Copy")
-                                                .py(rems(0.25))
-                                                .px(rems(0.6))
-                                                .text_size(rems(0.85))
-                                                .bg(rgba(0xffffff12))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(copy_text.clone()),
-                                                    );
-                                                    this.notice(
-                                                        "Copied commands to clipboard.".into(),
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                                .when_some(apply_cmd, |d, cmd| {
-                                    d.child(
-                                        div()
-                                            .font_family("monospace")
-                                            .text_size(rems(0.88))
-                                            .text_color(rgb(0xd7f7e3))
-                                            .whitespace_normal()
-                                            .child(cmd),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(rems(0.1))
-                                        .child(
-                                            div()
-                                                .font_family("monospace")
-                                                .text_size(rems(0.88))
-                                                .text_color(rgb(0xc6d8cf))
-                                                .whitespace_normal()
-                                                .child(reboot_cmd),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(rems(0.8))
-                                                .text_color(rgb(0x8fa399))
-                                                .child(reboot_label),
-                                        ),
                                 ),
                         )
                     })
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
                             .justify_end()
-                            .gap(rems(0.5))
+                            .gap(rems(0.35))
                             .child(
                                 text_button(
                                     "eac-recheck",
@@ -537,73 +564,10 @@ impl Launcher {
                                     }))
                                 }),
                             )
-                            .when(
-                                !report.missing_kargs.is_empty()
-                                    && report.bootloader.supports_auto_apply(),
-                                |d| {
-                                    d.child(
-                                        text_button(
-                                            "eac-apply-kargs",
-                                            if busy == Some(EacAction::Applying) {
-                                                "Applying…"
-                                            } else {
-                                                "Apply kernel settings"
-                                            },
-                                        )
-                                        .bg(rgba(0x9ff4bc28))
-                                        .text_color(rgb(0xdffbe8))
-                                        .when(busy.is_none(), |d| {
-                                            d.on_click(cx.listener(|this, _, _, cx| {
-                                                this.apply_eac_kernel_args(cx);
-                                            }))
-                                        }),
-                                    )
-                                },
-                            )
-                            .when(
-                                !report.ready
-                                    && (report.reboot_to_bios
-                                        || report.needs_reboot()
-                                        || !report.missing_kargs.is_empty()),
-                                |d| {
-                                    let to_bios = report.reboot_to_bios;
-                                    let label = if busy == Some(EacAction::Rebooting) {
-                                        "Rebooting…"
-                                    } else if confirm_reboot {
-                                        if to_bios {
-                                            "Confirm reboot to BIOS"
-                                        } else {
-                                            "Confirm reboot"
-                                        }
-                                    } else if to_bios {
-                                        "Reboot to BIOS"
-                                    } else {
-                                        "Reboot"
-                                    };
-                                    d.child(
-                                        text_button("eac-reboot", label)
-                                            .bg(if confirm_reboot {
-                                                rgba(0xff6b6b38)
-                                            } else if report.missing_kargs.is_empty() {
-                                                rgba(0x9ff4bc28)
-                                            } else {
-                                                rgba(0xffffff16)
-                                            })
-                                            .when(confirm_reboot, |d| {
-                                                d.text_color(rgb(0xffb4b4))
-                                            })
-                                            .when(busy.is_none(), |d| {
-                                                d.on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.trigger_eac_reboot(to_bios, cx);
-                                                }))
-                                            }),
-                                    )
-                                },
-                            )
                             .when(report.ready, |d| {
                                 d.child(
                                     text_button("eac-done", "Done")
-                                        .bg(rgba(0x9ff4bc28))
+                                        .bg(rgba(0x9ff4bc22))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.close_eac_setup(cx);
                                         })),
