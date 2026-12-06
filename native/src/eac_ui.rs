@@ -49,35 +49,29 @@ fn step_row(
     body: impl IntoElement,
 ) -> Div {
     let badge = div()
-        .w(rems(1.85))
-        .h(rems(1.85))
+        .w(rems(1.75))
+        .h(rems(1.75))
         .flex_none()
         .rounded_full()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(rems(0.9))
-        .font_weight(FontWeight::SEMIBOLD)
+        .text_size(rems(0.88))
+        .font_weight(FontWeight::BOLD)
         .bg(match state {
-            StepState::Done => rgba(0x9ff4bc2a),
-            StepState::Active => rgba(0xf0f8f322),
-            StepState::Upcoming => rgba(0xffffff12),
-        })
-        .border_1()
-        .border_color(match state {
-            StepState::Done => rgba(0x9ff4bc66),
-            StepState::Active => rgba(0xf0f8f355),
-            StepState::Upcoming => rgba(0xffffff1f),
+            StepState::Done => rgb(0x9ff4bc).into(),
+            StepState::Active => rgba(0xdcece4f2),
+            StepState::Upcoming => rgba(0xffffff16),
         })
         .text_color(match state {
-            StepState::Done => rgb(0x9ff4bc),
-            StepState::Active => rgb(0xf0f8f3),
-            StepState::Upcoming => rgb(0x9fb0a7),
+            StepState::Done => rgb(0x20342a),
+            StepState::Active => rgb(0x101010),
+            StepState::Upcoming => rgb(0xaabdb4),
         })
         .child(if state == StepState::Done {
             icon("check")
-                .size(rems(0.95))
-                .text_color(rgb(0x9ff4bc))
+                .size(rems(0.9))
+                .text_color(rgb(0x20342a))
                 .into_any_element()
         } else {
             number.to_string().into_any_element()
@@ -86,11 +80,11 @@ fn step_row(
     div()
         .flex()
         .items_stretch()
-        .gap(rems(1.))
+        .gap(rems(0.95))
         .child(
             div()
                 .flex_none()
-                .w(rems(1.85))
+                .w(rems(1.75))
                 .flex()
                 .flex_col()
                 .items_center()
@@ -99,13 +93,13 @@ fn step_row(
                     d.child(
                         div()
                             .flex_1()
-                            .w(px(1.5))
-                            .my(rems(0.35))
+                            .w(px(2.))
+                            .my(rems(0.4))
                             .rounded_full()
                             .bg(if state == StepState::Done {
-                                rgba(0x9ff4bc55)
+                                rgba(0x9ff4bc66)
                             } else {
-                                rgba(0xffffff1c)
+                                rgba(0xffffff16)
                             }),
                     )
                 }),
@@ -114,10 +108,10 @@ fn step_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .pb(if has_next { rems(1.25) } else { rems(0.15) })
+                .pb(if has_next { rems(1.35) } else { rems(0.1) })
                 .flex()
                 .flex_col()
-                .gap(rems(0.55))
+                .gap(rems(0.65))
                 .child(body),
         )
 }
@@ -137,10 +131,10 @@ fn step_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statef
 
 fn primary_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     step_pill(id, label)
-        .bg(rgb(0xe8f3ec))
-        .text_color(rgb(0x141816))
+        .bg(rgba(0xdcece4f2))
+        .text_color(rgb(0x101010))
         .font_weight(FontWeight::MEDIUM)
-        .hover(|s| s.bg(rgb(0xffffff)))
+        .hover(|s| s.bg(rgba(0xf0f8f3ff)))
 }
 
 fn secondary_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -158,36 +152,52 @@ fn danger_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stat
 }
 
 fn bios_trail(step: &BiosInstruction) -> Div {
-    let mut row = div()
+    let last = step.path.len().saturating_sub(1);
+    let mut path = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(rems(0.35))
-        .text_size(rems(0.92));
+        .gap(rems(0.3))
+        .text_size(rems(0.9));
 
     for (idx, segment) in step.path.iter().enumerate() {
         if idx > 0 {
-            row = row.child(
+            path = path.child(
                 icon("next")
-                    .size(rems(0.75))
-                    .text_color(rgb(0x7c8f85)),
+                    .size(rems(0.72))
+                    .text_color(rgb(0x6e8077)),
             );
         }
-        row = row.child(div().text_color(rgb(0xc6d3cc)).child(*segment));
+        let is_leaf = idx == last;
+        path = path.child(
+            div()
+                .text_color(if is_leaf { rgb(0xe4efe9) } else { rgb(0x99aba2) })
+                .when(is_leaf, |d| d.font_weight(FontWeight::MEDIUM))
+                .child(*segment),
+        );
     }
 
-    row.child(
-        div()
-            .ml(rems(0.15))
-            .px(rems(0.55))
-            .py(rems(0.1))
-            .rounded_full()
-            .bg(rgba(0x9ff4bc22))
-            .text_color(rgb(0xb8f8ce))
-            .text_size(rems(0.86))
-            .font_weight(FontWeight::MEDIUM)
-            .child(step.value),
-    )
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(rems(0.6))
+        .child(path)
+        .child(
+            div()
+                .flex_none()
+                .px(rems(0.6))
+                .py(rems(0.14))
+                .rounded_full()
+                .bg(rgba(0x9ff4bc22))
+                .text_color(rgb(0x9ff4bc))
+                .text_size(rems(0.84))
+                .font_weight(FontWeight::MEDIUM)
+                .child(step.value),
+        )
 }
 
 impl Launcher {
@@ -340,7 +350,7 @@ impl Launcher {
         modal(43., |panel| {
             panel
                 .max_h(relative(0.86))
-                .gap(rems(1.25))
+                .gap(rems(1.35))
                 .child(
                     div()
                         .flex()
@@ -350,48 +360,25 @@ impl Launcher {
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap(rems(0.8))
+                                .flex_col()
+                                .gap(rems(0.2))
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .w(rems(2.5))
-                                        .h(rems(2.5))
-                                        .flex_none()
-                                        .rounded_full()
-                                        .bg(rgba(0x9ff4bc1c))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            icon("age")
-                                                .size(rems(1.25))
-                                                .text_color(rgb(0x9ff4bc)),
-                                        ),
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(rems(1.3))
+                                        .child("EAC requires security checks"),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(rems(0.15))
-                                        .min_w_0()
-                                        .child(
+                                .when_some(
+                                    report.map(|r| r.system_summary.clone()),
+                                    |d, summary| {
+                                        d.child(
                                             div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(rems(1.3))
-                                                .child("EAC requires security checks"),
+                                                .text_size(rems(0.92))
+                                                .text_color(rgb(0xaabdb4))
+                                                .child(summary),
                                         )
-                                        .when_some(
-                                            report.map(|r| r.system_summary.clone()),
-                                            |d, summary| {
-                                                d.child(
-                                                    div()
-                                                        .text_size(rems(0.92))
-                                                        .text_color(rgb(0x9fb0a7))
-                                                        .child(summary),
-                                                )
-                                            },
-                                        ),
+                                    },
                                 ),
                         )
                         .child(
@@ -512,13 +499,13 @@ impl Launcher {
                                             let step_body = div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(rems(0.55))
+                                                .gap(rems(0.65))
                                                 .child(
                                                     div()
+                                                        .h(rems(1.75))
                                                         .flex()
                                                         .items_center()
                                                         .gap(rems(0.55))
-                                                        .pt(rems(0.15))
                                                         .child(
                                                             div()
                                                                 .font_weight(FontWeight::SEMIBOLD)
@@ -528,7 +515,11 @@ impl Launcher {
                                                         .when(kernel_applied, |d| {
                                                             d.child(
                                                                 div()
-                                                                    .text_size(rems(0.88))
+                                                                    .px(rems(0.55))
+                                                                    .py(rems(0.1))
+                                                                    .rounded_full()
+                                                                    .bg(rgba(0x9ff4bc22))
+                                                                    .text_size(rems(0.84))
                                                                     .text_color(rgb(0x9ff4bc))
                                                                     .child("Staged"),
                                                             )
@@ -537,13 +528,14 @@ impl Launcher {
                                                 .when_some(apply_cmd, |d, cmd| {
                                                     d.child(
                                                         div()
-                                                            .pl(rems(0.75))
-                                                            .border_l_2()
-                                                            .border_color(rgba(0xffffff24))
+                                                            .px(rems(0.9))
+                                                            .py(rems(0.7))
+                                                            .rounded(rems(0.85))
+                                                            .bg(rgba(0x00000042))
                                                             .font_family("monospace")
                                                             .text_size(rems(0.86))
-                                                            .line_height(rems(1.35))
-                                                            .text_color(rgb(0xd7e4dd))
+                                                            .line_height(rems(1.4))
+                                                            .text_color(rgb(0xdce8e1))
                                                             .whitespace_normal()
                                                             .child(cmd),
                                                     )
@@ -552,7 +544,7 @@ impl Launcher {
                                                     d.child(
                                                         div()
                                                             .text_size(rems(0.92))
-                                                            .text_color(rgb(0x9fb0a7))
+                                                            .text_color(rgb(0xaabdb4))
                                                             .whitespace_normal()
                                                             .child(format!(
                                                                 "Ready for next boot: {}",
@@ -566,7 +558,6 @@ impl Launcher {
                                                             .flex()
                                                             .items_center()
                                                             .gap(rems(0.45))
-                                                            .pt(rems(0.1))
                                                             .when(can_apply, |d| {
                                                                 let label = if busy
                                                                     == Some(EacAction::Applying)
@@ -653,10 +644,12 @@ impl Launcher {
                                             let step_body = div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(rems(0.6))
+                                                .gap(rems(0.65))
                                                 .child(
                                                     div()
-                                                        .pt(rems(0.15))
+                                                        .h(rems(1.75))
+                                                        .flex()
+                                                        .items_center()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_size(rems(1.08))
                                                         .child(title),
@@ -665,33 +658,55 @@ impl Launcher {
                                                     d.child(
                                                         div()
                                                             .text_size(rems(0.95))
-                                                            .text_color(rgb(0x9fb0a7))
+                                                            .text_color(rgb(0xaabdb4))
                                                             .whitespace_normal()
                                                             .child("Restart your PC so the new kernel boot settings take effect."),
                                                     )
                                                 })
-                                                .children(bios_checks.iter().map(|check| {
-                                                    div()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .gap(rems(0.35))
-                                                        .child(
-                                                            div()
-                                                                .text_size(rems(0.92))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(rgb(0x9fb0a7))
-                                                                .child(check.title),
-                                                        )
-                                                        .children(
-                                                            check.bios_steps.iter().map(bios_trail),
-                                                        )
-                                                }))
+                                                .when(!bios_checks.is_empty(), |d| {
+                                                    d.child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(rems(0.55))
+                                                            .children(bios_checks.iter().map(
+                                                                |check| {
+                                                                    div()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap(rems(0.45))
+                                                                        .px(rems(0.9))
+                                                                        .py(rems(0.75))
+                                                                        .rounded(rems(0.9))
+                                                                        .bg(rgba(0xffffff0d))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(rems(
+                                                                                    0.95,
+                                                                                ))
+                                                                                .font_weight(
+                                                                                    FontWeight::SEMIBOLD,
+                                                                                )
+                                                                                .text_color(rgb(
+                                                                                    0xf0f8f3,
+                                                                                ))
+                                                                                .child(check.title),
+                                                                        )
+                                                                        .children(
+                                                                            check
+                                                                                .bios_steps
+                                                                                .iter()
+                                                                                .map(bios_trail),
+                                                                        )
+                                                                },
+                                                            )),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .items_center()
                                                         .gap(rems(0.45))
-                                                        .pt(rems(0.15))
                                                         .child(reboot_btn.when(
                                                             busy.is_none(),
                                                             |d| {
@@ -716,18 +731,24 @@ impl Launcher {
                                             let step_body = div()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(rems(0.4))
+                                                .gap(rems(0.55))
                                                 .child(
                                                     div()
-                                                        .pt(rems(0.15))
+                                                        .h(rems(1.75))
+                                                        .flex()
+                                                        .items_center()
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_size(rems(1.08))
                                                         .child("Kernel requirements"),
                                                 )
                                                 .children(feature_checks.iter().map(|check| {
                                                     div()
+                                                        .px(rems(0.9))
+                                                        .py(rems(0.7))
+                                                        .rounded(rems(0.9))
+                                                        .bg(rgba(0xffffff0d))
                                                         .text_size(rems(0.92))
-                                                        .text_color(rgb(0x9fb0a7))
+                                                        .text_color(rgb(0xaabdb4))
                                                         .whitespace_normal()
                                                         .child(format!(
                                                             "{} — {}",
