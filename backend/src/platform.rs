@@ -262,7 +262,7 @@ fn lsblk_command(flatpak: bool) -> Command {
         "--json",
         "--bytes",
         "--output",
-        "PATH,FSTYPE,LABEL,UUID,PARTTYPE,SIZE,MOUNTPOINTS",
+        "PATH,TYPE,FSTYPE,LABEL,UUID,PARTTYPE,SIZE,MOUNTPOINTS",
     ]);
     command
 }
@@ -270,7 +270,13 @@ fn lsblk_command(flatpak: bool) -> Command {
 pub fn parse_lsblk(data: &Value) -> Vec<Volume> {
     fn visit(value: &Value, output: &mut Vec<Volume>) {
         let filesystem = value["fstype"].as_str().unwrap_or("");
+        let device_type = value["type"].as_str().unwrap_or("");
+        let device_path = value["path"].as_str().unwrap_or("");
         let partition_type = value["parttype"].as_str().unwrap_or("");
+        let virtual_device = matches!(device_type, "loop" | "rom")
+            || device_path.starts_with("/dev/loop")
+            || device_path.starts_with("/dev/zram")
+            || device_path.starts_with("/dev/sr");
         // Windows RE uses a designated GPT type or MBR type 0x27; Linux XBOOTLDR
         // (/boot) uses bc13c2ff-59e6-4262-a352-b275fd6f7172.
         let system_partition = partition_type
@@ -281,6 +287,7 @@ pub fn parse_lsblk(data: &Value) -> Vec<Volume> {
             .iter()
             .any(|s| s.eq_ignore_ascii_case(filesystem))
             && !system_partition
+            && !virtual_device
         {
             let raw_mountpoints: Vec<&str> = value["mountpoints"]
                 .as_array()
@@ -609,5 +616,20 @@ mod tests {
         assert!(unreadable_note(Os::Windows, "btrfs", false).contains("WinBtrfs was not detected"));
         assert!(unreadable_note(Os::Windows, "btrfs", true).contains("installed"));
         assert!(unreadable_note(Os::Windows, "ext4", false).contains("reader/driver"));
+    }
+
+    #[test]
+    fn loop_and_optical_devices_are_ignored() {
+        let data = serde_json::json!({
+            "blockdevices": [
+                {"path": "/dev/loop0", "type": "loop", "fstype": "ext4", "size": 16777216, "mountpoints": [null]},
+                {"path": "/dev/loop1", "fstype": "ext4", "size": 16777216, "mountpoints": [null]},
+                {"path": "/dev/sr0", "type": "rom", "fstype": "ext4", "size": 16777216, "mountpoints": [null]},
+                {"path": "/dev/nvme0n1p3", "type": "part", "fstype": "ext4", "uuid": "real-uuid", "size": 100000000000_u64, "mountpoints": [null]}
+            ]
+        });
+        let volumes = parse_lsblk(&data);
+        assert_eq!(volumes.len(), 1);
+        assert_eq!(volumes[0].device, "/dev/nvme0n1p3");
     }
 }

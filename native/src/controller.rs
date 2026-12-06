@@ -616,10 +616,22 @@ impl Launcher {
                     this.set_download_progress(this.backend.current_download_progress(), cx);
                     this.watch_downloads(cx);
                     if let Err(error) = result {
-                        this.notice(error, cx);
+                        if error == "EAC_SETUP_REQUIRED"
+                            || raesir_backend::eac_setup::is_eac_error(&error)
+                        {
+                            this.open_eac_setup(cx);
+                        } else {
+                            this.notice(error, cx);
+                        }
                     }
                 } else {
                     match result {
+                        Err(error)
+                            if error == "EAC_SETUP_REQUIRED"
+                                || raesir_backend::eac_setup::is_eac_error(&error) =>
+                        {
+                            this.open_eac_setup(cx);
+                        }
                         Err(error) => this.notice(error, cx),
                         Ok(_) if opened_client => {
                             let client = this

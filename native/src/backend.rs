@@ -487,6 +487,12 @@ impl Backend {
                 }
             }
             if cfg!(target_os = "linux") && game.store == "epic_v2" {
+                if raesir_backend::eac_setup::needs_prelaunch_check(&game.store, &game.id)
+                    && let Ok(report) = raesir_backend::eac_setup::probe()
+                    && !report.ready
+                {
+                    return Err("EAC_SETUP_REQUIRED".into());
+                }
                 let custom = self.epic_v2_custom_path();
                 self.epic_v2_downloads
                     .launch_game(game, custom.as_deref())?;
@@ -2041,6 +2047,21 @@ impl Backend {
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
+    }
+
+    pub fn probe_eac_setup(&self) -> Result<raesir_backend::eac_setup::EacReport, String> {
+        raesir_backend::eac_setup::probe()
+    }
+
+    pub fn apply_eac_kernel_args(
+        &self,
+        report: &raesir_backend::eac_setup::EacReport,
+    ) -> Result<String, String> {
+        raesir_backend::eac_setup::apply_kernel_args(report)
+    }
+
+    pub fn reboot_host(&self, to_bios: bool) -> Result<(), String> {
+        raesir_backend::eac_setup::reboot_host(to_bios)
     }
 
     pub fn install_epic_v2(&self) -> Result<Arc<Report>, String> {

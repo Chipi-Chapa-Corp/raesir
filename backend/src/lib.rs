@@ -8,6 +8,7 @@ pub mod details;
 pub mod discovery;
 pub mod downloads;
 pub mod ea;
+pub mod eac_setup;
 pub mod epic;
 pub mod epic_online;
 pub mod epic_v2;

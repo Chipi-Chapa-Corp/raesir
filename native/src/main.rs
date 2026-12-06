@@ -23,6 +23,7 @@ mod compatibility;
 mod controller;
 mod details;
 mod downloads;
+mod eac_ui;
 mod game_activity;
 mod header;
 mod icons;
@@ -88,6 +89,8 @@ struct Launcher {
         crate::providers_ui::ProviderAction,
         Task<()>,
     )>,
+    eac_modal: Option<eac_ui::EacModalState>,
+    eac_task: Option<Task<()>>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -244,6 +247,8 @@ impl Launcher {
             providers_open: false,
             providers_scroll: ScrollHandle::new(),
             provider_task: None,
+            eac_modal: None,
+            eac_task: None,
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -613,6 +618,7 @@ impl Launcher {
             || self.mods.is_some()
             || self.menu
             || self.providers_open
+            || self.eac_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1553,6 +1559,11 @@ impl Render for Launcher {
                     cx.notify();
                     return;
                 }
+                if this.eac_modal.is_some() {
+                    this.close_eac_setup(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.providers_open {
                     this.providers_open = false;
                     cx.stop_propagation();
@@ -1765,6 +1776,9 @@ impl Render for Launcher {
             })
             .when(self.menu, |d| d.child(self.settings(cx)))
             .when(self.providers_open, |d| d.child(self.providers_modal(cx)))
+            .when(self.eac_modal.is_some(), |d| {
+                d.child(self.eac_modal_view(cx))
+            })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))
             .when(self.confirm.is_some(), |d| {
