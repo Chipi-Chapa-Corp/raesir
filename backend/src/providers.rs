@@ -1,10 +1,13 @@
 use crate::{
-    catalog, discovery, epic_online, epic_v2, ferestre,
+    catalog, discovery, epic_online, epic_v2, ferestre, gog,
     model::{Os, Report},
     platform,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +15,7 @@ pub enum ProviderId {
     Steam,
     Epic,
     EpicV2,
+    Gog,
     Ea,
     Ubisoft,
     Xbox,
@@ -19,10 +23,11 @@ pub enum ProviderId {
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Steam,
         Self::Epic,
         Self::EpicV2,
+        Self::Gog,
         Self::Ea,
         Self::Ubisoft,
         Self::Xbox,
@@ -34,6 +39,7 @@ impl ProviderId {
             Self::Steam => "steam",
             Self::Epic => "epic",
             Self::EpicV2 => "epic_v2",
+            Self::Gog => "gog",
             Self::Ea => "ea",
             Self::Ubisoft => "ubisoft",
             Self::Xbox => "xbox",
@@ -46,6 +52,7 @@ impl ProviderId {
             Self::Steam => "Steam",
             Self::Epic => "Epic Games",
             Self::EpicV2 => "Epic Games v2",
+            Self::Gog => "GOG",
             Self::Ea => "EA",
             Self::Ubisoft => "Ubisoft Connect",
             Self::Xbox => "Xbox",
@@ -68,6 +75,7 @@ impl ProviderId {
                 }
             }
             Self::EpicV2 => "https://launcher.epicgames.com/",
+            Self::Gog => "https://www.gog.com/galaxy",
             Self::Ea => "https://www.ea.com/ea-app",
             Self::Ubisoft => "https://www.ubisoft.com/ubisoft-connect/download",
             Self::Xbox => "https://www.xbox.com/apps/xbox-app-on-pc",
@@ -120,6 +128,14 @@ fn first_local_install_path(report: &Report, store: &str) -> Option<String> {
 pub fn inspect(
     report: Option<&Report>,
     prefs: &HashMap<ProviderId, ProviderPreference>,
+) -> Vec<ProviderStatus> {
+    inspect_with_data(report, prefs, None)
+}
+
+pub fn inspect_with_data(
+    report: Option<&Report>,
+    prefs: &HashMap<ProviderId, ProviderPreference>,
+    data_dir: Option<&Path>,
 ) -> Vec<ProviderStatus> {
     let home = platform::home();
     ProviderId::ALL
@@ -186,6 +202,22 @@ pub fn inspect(
                         .or(valid_custom_str);
                     (path, managed, epic_v2::managed_install_supported())
                 }
+                ProviderId::Gog => {
+                    let managed = data_dir.is_some_and(gog::managed_installed);
+                    let path = valid_custom_str
+                        .or_else(|| {
+                            data_dir
+                                .and_then(|d| gog::find_gogdl(d, valid_custom.as_deref()))
+                                .map(|p| p.to_string_lossy().into_owned())
+                        })
+                        .or_else(|| report.and_then(|r| first_local_install_path(r, "gog")))
+                        .or_else(|| {
+                            report
+                                .filter(|r| r.catalog.iter().any(|g| g.store == "gog"))
+                                .map(|_| "GOG".into())
+                        });
+                    (path, managed, gog::managed_install_supported())
+                }
                 ProviderId::Ea => {
                     let path = valid_custom_str
                         .or_else(|| report.and_then(|r| first_local_install_path(r, "ea")))
@@ -238,6 +270,7 @@ pub fn inspect(
 
             let signed_in = match id {
                 ProviderId::EpicV2 => Some(epic_v2::has_account(valid_custom.as_deref())),
+                ProviderId::Gog => Some(data_dir.is_some_and(gog::is_logged_in)),
                 ProviderId::Xbox => report.map(|r| {
                     r.linux_systems
                         .iter()

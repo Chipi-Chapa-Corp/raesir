@@ -39,6 +39,15 @@ pub struct Request {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Completion {
     Legendary { profile: PathBuf, app: String },
+    Gog {
+        data: PathBuf,
+        app_name: String,
+        install_dir: PathBuf,
+        platform: String,
+        language: String,
+        version_etag: String,
+        build_id: String,
+    },
     Ferestre { record: PathBuf },
     FerestreRuntime { state: PathBuf, cache: PathBuf },
 }
@@ -54,6 +63,9 @@ impl Completion {
                 .get(app)?["version"]
                 .as_str()
                 .map(str::to_owned),
+            Self::Gog { data, app_name, .. } => crate::gog::get_installed(data, app_name)
+                .map(|i| i.version)
+                .filter(|v| !v.is_empty()),
             Self::Ferestre { record } => read_json(record)?["package_version"]
                 .as_str()
                 .map(str::to_owned),
@@ -106,6 +118,14 @@ impl Completion {
             Self::Legendary { profile, app } => read_json(&profile.join("installed.json"))
                 .and_then(|v| v.get(app).cloned())
                 .and_then(|v| v["install_path"].as_str().map(PathBuf::from)),
+            Self::Gog {
+                data,
+                app_name,
+                install_dir,
+                ..
+            } => crate::gog::get_installed(data, app_name)
+                .map(|i| PathBuf::from(i.install_path))
+                .or_else(|| Some(install_dir.clone())),
             Self::Ferestre { record } => {
                 read_json(record).and_then(|v| v["dir"].as_str().map(PathBuf::from))
             }
@@ -119,6 +139,7 @@ impl Completion {
                 .filter(|v| version.is_empty() || v["version"].as_str() == Some(version))
                 .and_then(|v| v["install_path"].as_str().map(PathBuf::from))
                 .is_some_and(|p| p.is_dir()),
+            Self::Gog { install_dir, .. } => install_dir.is_dir(),
             Self::Ferestre { record } => read_json(record)
                 .filter(|v| version.is_empty() || v["package_version"].as_str() == Some(version))
                 .and_then(|v| v["dir"].as_str().map(PathBuf::from))
@@ -530,6 +551,26 @@ impl Manager {
                 Err(e) => errors.push(format!("Xbox update check: {e}")),
             }
         }
+        if let Some(data_dir) = self.root.parent()
+            && crate::gog::is_logged_in(data_dir)
+        {
+            match crate::gog::check_updates(data_dir, None) {
+                Ok(ids) => {
+                    for id in ids {
+                        if let Some(game) = report
+                            .catalog
+                            .iter()
+                            .find(|g| g.store == "gog" && g.id == id)
+                            && let Some(request) =
+                                gog_request(data_dir, game, Operation::Update, None)
+                        {
+                            let _ = self.available(request);
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("GOG update check: {e}")),
+            }
+        }
         errors
     }
 }
@@ -581,6 +622,7 @@ fn write_control(dir: &Path, resume: bool) -> Result<(), String> {
 fn queue_group(request: &Request) -> String {
     match &request.completion {
         Completion::Legendary { profile, .. } => format!("legendary:{}", profile.display()),
+        Completion::Gog { .. } => "gog".into(),
         Completion::Ferestre { .. } => "ferestre".into(),
         Completion::FerestreRuntime { .. } => "ferestre-runtime".into(),
     }
@@ -593,7 +635,9 @@ fn client_busy(request: &Request) -> bool {
             .write(true)
             .open(profile.join("installed.json.lock"))
             .is_ok_and(|file| file.try_lock().is_err()),
-        Completion::Ferestre { .. } | Completion::FerestreRuntime { .. } => false,
+        Completion::Gog { .. }
+        | Completion::Ferestre { .. }
+        | Completion::FerestreRuntime { .. } => false,
     }
 }
 
@@ -757,6 +801,121 @@ fn ferestre_request(game: &LibraryGame, operation: Operation) -> Option<Request>
                 .join(format!("{}.json", game.id.to_ascii_uppercase())),
         },
         version: String::new(),
+        previous_version: None,
+        game_dir: None,
+        game_lock: None,
+    })
+}
+
+pub fn gog_request(
+    data_dir: &Path,
+    game: &LibraryGame,
+    operation: Operation,
+    custom_gogdl: Option<&Path>,
+) -> Option<Request> {
+    if game.store != "gog" || !crate::gog::is_logged_in(data_dir) {
+        return None;
+    }
+    let gogdl = crate::gog::tools::Gogdl::locate(data_dir, custom_gogdl).ok()?;
+    let support = gogdl.support_dir(&game.id);
+    let (verb, platform, base_dir, install_dir, language, dlcs, version, version_etag, build_id) =
+        match operation {
+            Operation::Install => {
+                let library = crate::gog::load_library(data_dir);
+                let lib_entry = library.iter().find(|g| g.app_name == game.id);
+                let platform = if cfg!(target_os = "linux")
+                    && lib_entry.is_some_and(|e| e.is_linux_native)
+                {
+                    "linux"
+                } else {
+                    "windows"
+                };
+                let info = crate::gog::fetch_install_info(&gogdl, &game.id, platform).ok();
+                let base = crate::gog::default_install_dir(data_dir);
+                let folder = info
+                    .as_ref()
+                    .map(|i| i.folder_name.as_str())
+                    .filter(|f| !f.is_empty())
+                    .unwrap_or(&game.id);
+                let dir = base.join(folder);
+                let _ = fs::remove_file(gogdl.manifest_file(&game.id));
+                (
+                    "download",
+                    platform.to_owned(),
+                    base,
+                    dir,
+                    "en-US".to_owned(),
+                    Vec::new(),
+                    info.as_ref()
+                        .map(|i| i.version_name.clone())
+                        .unwrap_or_default(),
+                    info.as_ref()
+                        .map(|i| i.version_etag.clone())
+                        .unwrap_or_default(),
+                    info.as_ref()
+                        .map(|i| i.build_id.clone())
+                        .unwrap_or_default(),
+                )
+            }
+            Operation::Update => {
+                let installed = crate::gog::get_installed(data_dir, &game.id)?;
+                if installed.from_galaxy {
+                    return None;
+                }
+                let platform = if installed.platform.is_empty() {
+                    "windows".to_owned()
+                } else {
+                    installed.platform.clone()
+                };
+                let info = crate::gog::fetch_install_info(&gogdl, &game.id, &platform).ok();
+                let dir = PathBuf::from(&installed.install_path);
+                (
+                    "update",
+                    platform,
+                    dir.clone(),
+                    dir,
+                    if installed.language.is_empty() {
+                        "en-US".to_owned()
+                    } else {
+                        installed.language.clone()
+                    },
+                    installed.installed_dlcs,
+                    info.as_ref()
+                        .map(|i| i.version_name.clone())
+                        .unwrap_or(installed.version),
+                    info.as_ref()
+                        .map(|i| i.version_etag.clone())
+                        .unwrap_or(installed.version_etag),
+                    info.as_ref()
+                        .map(|i| i.build_id.clone())
+                        .unwrap_or(installed.build_id),
+                )
+            }
+            Operation::Uninstall => return None,
+        };
+    let mut args = vec![
+        "--auth-config-path".into(),
+        gogdl.auth_file.to_string_lossy().into_owned(),
+    ];
+    args.extend(crate::gog::download_args(
+        verb, &game.id, &platform, &base_dir, &support, &language, &dlcs,
+    ));
+    Some(Request {
+        key: game.key.clone(),
+        operation,
+        program: gogdl.bin.to_string_lossy().into_owned(),
+        args,
+        env: crate::gog::prepare_install_env(data_dir),
+        completion: Completion::Gog {
+            data: data_dir.to_path_buf(),
+            app_name: game.id.clone(),
+            install_dir,
+            platform,
+            language,
+            version_etag,
+            build_id,
+        },
+        version,
         previous_version: None,
         game_dir: None,
         game_lock: None,

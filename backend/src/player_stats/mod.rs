@@ -10,10 +10,76 @@ use std::{
 };
 
 mod epic;
+mod gog;
 mod local;
+mod retro;
 mod steam;
+pub mod trophies;
 mod ubisoft;
 mod xbox;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TrophyGrade {
+    Platinum,
+    Gold,
+    Silver,
+    Bronze,
+}
+
+impl TrophyGrade {
+    pub fn from_ttype(ttype: &str) -> Option<Self> {
+        match ttype.trim().chars().next()?.to_ascii_uppercase() {
+            'P' => Some(Self::Platinum),
+            'G' => Some(Self::Gold),
+            'S' => Some(Self::Silver),
+            'B' => Some(Self::Bronze),
+            _ => None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Platinum => "Platinum",
+            Self::Gold => "Gold",
+            Self::Silver => "Silver",
+            Self::Bronze => "Bronze",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AchievementGroup {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dlc_app_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
+}
+
+impl AchievementGroup {
+    pub fn is_dlc(&self) -> bool {
+        self.dlc_app_id.is_some_and(|id| id != 0)
+    }
+
+    pub fn display_title(&self) -> &str {
+        if self.name.trim().is_empty() {
+            "Base Game"
+        } else {
+            self.name.trim()
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AchievementSection<'a> {
+    pub group: Option<&'a AchievementGroup>,
+    pub indices: Vec<usize>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerStats {
@@ -25,6 +91,8 @@ pub struct PlayerStats {
     pub unlocked_count: Option<usize>,
     pub partial: bool,
     pub updated: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<AchievementGroup>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -41,6 +109,14 @@ pub struct Achievement {
     pub progress: Option<f64>,
     /// Percentage of players who unlocked this achievement.
     pub rarity: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grade: Option<TrophyGrade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub points: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hardcore: bool,
 }
 
 impl Achievement {
@@ -114,6 +190,54 @@ impl PlayerStats {
         indices.retain(|&i| !self.achievements[i].concealed());
         indices
     }
+
+    pub fn sections<'a>(&'a self, ordered: &[usize]) -> Vec<AchievementSection<'a>> {
+        let active_groups: Vec<&AchievementGroup> =
+            self.groups.iter().filter(|g| !g.archived).collect();
+        if active_groups.len() <= 1 {
+            return Vec::new();
+        }
+        let mut sections: Vec<AchievementSection<'a>> = active_groups
+            .into_iter()
+            .map(|group| {
+                let indices: Vec<usize> = ordered
+                    .iter()
+                    .copied()
+                    .filter(|&i| {
+                        self.achievements
+                            .get(i)
+                            .and_then(|a| a.group.as_deref())
+                            == Some(group.id.as_str())
+                    })
+                    .collect();
+                AchievementSection {
+                    group: Some(group),
+                    indices,
+                }
+            })
+            .filter(|s| !s.indices.is_empty())
+            .collect();
+        let assigned: std::collections::HashSet<usize> = sections
+            .iter()
+            .flat_map(|s| s.indices.iter().copied())
+            .collect();
+        let remaining: Vec<usize> = ordered
+            .iter()
+            .copied()
+            .filter(|i| !assigned.contains(i))
+            .collect();
+        if !remaining.is_empty() {
+            sections.push(AchievementSection {
+                group: None,
+                indices: remaining,
+            });
+        }
+        if sections.len() <= 1 {
+            Vec::new()
+        } else {
+            sections
+        }
+    }
 }
 fn rarity_order(a: &Achievement, b: &Achievement) -> Ordering {
     a.rarity
@@ -126,7 +250,7 @@ fn cache_path(game: &LibraryGame, account: &str, root: &Path) -> PathBuf {
         game,
         account,
         root,
-        if game.store == "steam" { 2 } else { 1 },
+        if game.store == "steam" { 3 } else { 1 },
     )
 }
 fn cache_path_version(game: &LibraryGame, account: &str, root: &Path, version: i32) -> PathBuf {
@@ -163,14 +287,39 @@ fn number(value: &serde_json::Value) -> Option<f64> {
 }
 
 pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
+    cached_with_data(game, report, root, None)
+}
+
+pub fn cached_with_data(
+    game: &LibraryGame,
+    report: &Report,
+    root: &Path,
+    data_dir: Option<&Path>,
+) -> PlayerStats {
     let mut stats = match game.store.as_str() {
         "steam" => steam::cached(game, report),
         "epic" | "epic_v2" => epic::cached(game, report),
+        "gog" => data_dir
+            .map(|d| gog::cached(game, d))
+            .unwrap_or_default(),
         "ubisoft" => ubisoft::cached(game, report, root),
         "ea" => local::ea(game, report),
         "xbox" => xbox::cached(game),
-        _ => PlayerStats::default(),
+        _ => trophies::load_for_game(game, root).unwrap_or_default(),
     };
+    if stats.achievements.is_empty()
+        && let Some(trophy_stats) = trophies::load_for_game(game, root)
+    {
+        stats = trophy_stats;
+    }
+    if stats.account.is_empty()
+        && let Some(data_dir) = data_dir
+        && retro::is_candidate(game)
+        && let Some(ra) = crate::retroachievements::load_account(data_dir)
+    {
+        stats.account = ra.username;
+        stats.source = "RetroAchievements".into();
+    }
     if stats.playtime_seconds.is_none() {
         stats.playtime_seconds = local::playtime(game, report);
     }
@@ -184,9 +333,15 @@ pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
                 return None;
             }
             read(
-                &cache_path_version(game, &stats.account, root, 1),
+                &cache_path_version(game, &stats.account, root, 2),
                 8 * 1024 * 1024,
             )
+            .or_else(|| {
+                read(
+                    &cache_path_version(game, &stats.account, root, 1),
+                    8 * 1024 * 1024,
+                )
+            })
             .map(|b| (b, true))
         });
     if !stats.account.is_empty()
@@ -203,6 +358,7 @@ pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
                 }
             }) {
                 local.rarity = local.rarity.or(a.rarity);
+                local.group = local.group.clone().or_else(|| a.group.clone());
                 a.hidden |= local.hidden;
                 local.hidden |= a.hidden;
                 if local.unlocked {
@@ -224,18 +380,32 @@ pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
                     .max(stats.achievements.iter().filter(|a| a.unlocked).count()),
             );
             stats.partial = saved.partial;
+            if stats.groups.is_empty() {
+                stats.groups = saved.groups;
+            }
+        } else if stats.groups.is_empty() && !saved.groups.is_empty() {
+            stats.groups = saved.groups;
         }
         stats.playtime_seconds = stats.playtime_seconds.or(saved.playtime_seconds);
         stats.updated = if legacy { 0 } else { saved.updated };
     }
     if game.store == "steam" {
-        steam::apply_hidden(game, report, &mut stats);
+        steam::apply_local_schema(game, report, &mut stats);
     }
     stats
 }
 
 pub fn refresh(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
-    let mut stats = cached(game, report, root);
+    refresh_with_data(game, report, root, None)
+}
+
+pub fn refresh_with_data(
+    game: &LibraryGame,
+    report: &Report,
+    root: &Path,
+    data_dir: Option<&Path>,
+) -> PlayerStats {
+    let mut stats = cached_with_data(game, report, root, data_dir);
     if crate::http::network_disabled()
         || (stats.updated > 0 && crate::util::unix_now().saturating_sub(stats.updated) < 900)
     {
@@ -244,8 +414,9 @@ pub fn refresh(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats 
     let refreshed = match game.store.as_str() {
         "steam" => steam::refresh(game, &mut stats),
         "epic" | "epic_v2" => epic::refresh(game, report, &mut stats),
+        "gog" => data_dir.is_some_and(|d| gog::refresh(game, d, &mut stats)),
         "xbox" => xbox::refresh(game, &mut stats),
-        _ => false,
+        _ => data_dir.is_some_and(|d| retro::refresh(game, d, root, &mut stats)),
     };
     if refreshed && !stats.account.is_empty() {
         stats.updated = crate::util::unix_now();

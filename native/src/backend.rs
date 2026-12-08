@@ -43,6 +43,7 @@ pub struct Backend {
     steam_jobs: Mutex<HashMap<String, SteamJob>>,
     steam_bridge: Mutex<Option<(String, std::time::SystemTime, bool)>>,
     epic: epic_online::Manager,
+    comet: raesir_backend::gog::comet::CometManager,
     downloads: raesir_backend::downloads::Manager,
     client_downloads: raesir_backend::client_downloads::Manager,
     epic_v2_downloads: raesir_backend::epic_v2::downloads::Manager,
@@ -146,6 +147,7 @@ impl Backend {
             steam_jobs: Default::default(),
             steam_bridge: Default::default(),
             epic: Default::default(),
+            comet: Default::default(),
             downloads,
             client_downloads,
             epic_v2_downloads,
@@ -498,6 +500,9 @@ impl Backend {
                     .launch_game(game, custom.as_deref())?;
                 return Ok("Sent to Epic v2".into());
             }
+            if game.store == "gog" {
+                self.prepare_gog_comet(game);
+            }
         }
         if kind == "update" {
             self.current_download_progress()
@@ -528,6 +533,18 @@ impl Backend {
                 self.epic_v2_downloads
                     .start_install(game, Operation::Install, custom.as_deref())?;
                 return Ok("Download started".into());
+            }
+            if game.store == "gog" {
+                let custom = self.gog_custom_path();
+                if let Some(request) = raesir_backend::downloads::gog_request(
+                    &self.data,
+                    game,
+                    Operation::Install,
+                    custom.as_deref(),
+                ) {
+                    self.downloads.start(request)?;
+                    return Ok("Download started".into());
+                }
             }
             if let Some(request) = raesir_backend::downloads::install_request(&report, game) {
                 self.downloads.start(request)?;
@@ -575,6 +592,19 @@ impl Backend {
         }
         if kind == "install" {
             return Err("Background installation is unavailable for this game".into());
+        }
+        if kind == "uninstall"
+            && let Some(game) = report.catalog.iter().find(|game| game.key == key)
+            && game.store == "gog"
+            && matches!(
+                &action.target,
+                ActionTarget::Command { program, .. } if program == "raesir-gog-uninstall"
+            )
+        {
+            let title = game.title.as_str();
+            raesir_backend::gog::uninstall_game(&self.data, &game.id)
+                .map_err(|error| format!("Couldn't uninstall {title}: {error}"))?;
+            return Ok(format!("Uninstalled {title}"));
         }
         if kind == "uninstall" && matches!(action.target, ActionTarget::Command { .. }) {
             let title = report
@@ -1657,9 +1687,19 @@ impl Backend {
             return Default::default();
         };
         if refresh {
-            raesir_backend::player_stats::refresh(game, &report, &self.cache.join("player-stats"))
+            raesir_backend::player_stats::refresh_with_data(
+                game,
+                &report,
+                &self.cache.join("player-stats"),
+                Some(&self.data),
+            )
         } else {
-            raesir_backend::player_stats::cached(game, &report, &self.cache.join("player-stats"))
+            raesir_backend::player_stats::cached_with_data(
+                game,
+                &report,
+                &self.cache.join("player-stats"),
+                Some(&self.data),
+            )
         }
     }
 
@@ -2032,7 +2072,8 @@ impl Backend {
         }
         let report = self.report.read().unwrap_or_else(|e| e.into_inner()).clone();
         let prefs = self.provider_preferences();
-        let statuses = raesir_backend::providers::inspect(report.as_deref(), &prefs);
+        let statuses =
+            raesir_backend::providers::inspect_with_data(report.as_deref(), &prefs, Some(&self.data));
         *self
             .provider_statuses_cache
             .lock()
@@ -2047,6 +2088,209 @@ impl Backend {
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .map(PathBuf::from)
+    }
+
+    pub fn gog_custom_path(&self) -> Option<PathBuf> {
+        self.provider_preferences()
+            .get(&raesir_backend::providers::ProviderId::Gog)
+            .and_then(|pref| pref.path.as_deref())
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+    }
+
+    pub fn gog_account(&self) -> Option<raesir_backend::gog::Account> {
+        raesir_backend::gog::account(&self.data)
+    }
+
+    pub fn install_gog(&self) -> Result<Arc<Report>, String> {
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Client installation is disabled in the fixture profile".into());
+        }
+        let custom = self.gog_custom_path();
+        raesir_backend::gog::tools::GOGDL.ensure(&self.data, custom.as_deref())?;
+        if let Err(err) = raesir_backend::gog::tools::COMET.ensure(&self.data, None) {
+            eprintln!("Comet download skipped during GOG setup: {err}");
+        }
+        Ok(self.scan_inventory(Vec::new()))
+    }
+
+    pub fn uninstall_gog(&self) -> Result<Arc<Report>, String> {
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Client removal is disabled in the fixture profile".into());
+        }
+        self.comet.stop_all();
+        raesir_backend::gog::tools::GOGDL.uninstall_managed(&self.data)?;
+        let _ = raesir_backend::gog::tools::COMET.uninstall_managed(&self.data);
+        Ok(self.scan_inventory(Vec::new()))
+    }
+
+    pub fn sign_in_gog(
+        &self,
+        code: &str,
+    ) -> Result<(raesir_backend::gog::Account, Arc<Report>), String> {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("GOG sign-in is disabled in the fixture profile".into());
+        }
+        let custom = self.gog_custom_path();
+        let account = raesir_backend::gog::login_with_code(&self.data, custom.as_deref(), code)?;
+        if let Err(err) = raesir_backend::gog::refresh_library(&self.data, custom.as_deref()) {
+            eprintln!("GOG library refresh warning: {err}");
+        }
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let report = self.scan_inventory(Vec::new());
+        Ok((account, report))
+    }
+
+    pub fn sign_out_gog(&self) -> Result<Arc<Report>, String> {
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("GOG sign-out is disabled in the fixture profile".into());
+        }
+        self.comet.stop_all();
+        raesir_backend::gog::logout(&self.data)?;
+        Ok(self.scan_inventory(Vec::new()))
+    }
+
+    pub fn sync_comet_sessions(&self, running_keys: &std::collections::HashSet<String>) {
+        self.comet.sync_active_games(running_keys);
+    }
+
+    fn prepare_gog_comet(&self, game: &LibraryGame) {
+        if !raesir_backend::gog::is_logged_in(&self.data) {
+            return;
+        }
+        let Some(install) = game
+            .installations
+            .iter()
+            .find(|i| i.os == Os::host() && !i.path.is_empty())
+        else {
+            return;
+        };
+        if !raesir_backend::gog::is_windows_build(Path::new(&install.path), &game.id, None) {
+            return;
+        }
+        let custom = self.gog_custom_path();
+        let Some(login) = (match raesir_backend::gog::galaxy_login(&self.data, custom.as_deref()) {
+            Ok(login) => login,
+            Err(err) => {
+                eprintln!("Comet login skipped for {}: {err}", game.title);
+                return;
+            }
+        }) else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        if let Some(ActionTarget::Command {
+            program, args, env, ..
+        }) = game.launch.as_ref().map(|a| &a.target)
+        {
+            let prefix = env
+                .get("WINEPREFIX")
+                .map(PathBuf::from)
+                .or_else(|| env.get("STEAM_COMPAT_DATA_PATH").map(|d| PathBuf::from(d).join("pfx")));
+            if let Some(prefix) = prefix {
+                match raesir_backend::gog::comet::ensure_dummy_service(&self.data) {
+                    Ok(dummy_dir) => {
+                        let prefix_args: Vec<String> = if args.first().map(String::as_str) == Some("run") {
+                            vec!["run".into()]
+                        } else {
+                            Vec::new()
+                        };
+                        if let Err(err) = raesir_backend::gog::comet::setup_wine_prefix_service(
+                            &prefix,
+                            program,
+                            &prefix_args,
+                            env,
+                            &dummy_dir,
+                        ) {
+                            eprintln!("Wine GalaxyCommunication setup skipped for {}: {err}", game.title);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("Comet dummy service setup skipped: {err}");
+                    }
+                }
+            }
+        }
+        if let Err(err) = self.comet.ensure_for_game(&self.data, &game.key, &login, None) {
+            eprintln!("Comet sidecar failed to start for {}: {err}", game.title);
+        }
+    }
+
+    pub fn retro_account(&self) -> Option<raesir_backend::retroachievements::RetroAccount> {
+        raesir_backend::retroachievements::load_account(&self.data)
+    }
+
+    pub fn sign_in_retro(
+        &self,
+        username: &str,
+        password: &str,
+        api_key: &str,
+        hardcore: bool,
+        sync_emulators: bool,
+    ) -> Result<
+        (
+            raesir_backend::retroachievements::RetroAccount,
+            Vec<raesir_backend::retroachievements::emulators::EmulatorSyncStatus>,
+        ),
+        String,
+    > {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("RetroAchievements sign-in is disabled in the fixture profile".into());
+        }
+        raesir_backend::retroachievements::sign_in(
+            &self.data,
+            username,
+            password,
+            api_key,
+            hardcore,
+            sync_emulators,
+        )
+    }
+
+    pub fn sign_out_retro(
+        &self,
+    ) -> Result<Vec<raesir_backend::retroachievements::emulators::EmulatorSyncStatus>, String> {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("RetroAchievements sign-out is disabled in the fixture profile".into());
+        }
+        raesir_backend::retroachievements::sign_out(&self.data)
+    }
+
+    pub fn set_retro_hardcore(
+        &self,
+        hardcore: bool,
+    ) -> Result<
+        (
+            raesir_backend::retroachievements::RetroAccount,
+            Vec<raesir_backend::retroachievements::emulators::EmulatorSyncStatus>,
+        ),
+        String,
+    > {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("RetroAchievements settings are disabled in the fixture profile".into());
+        }
+        raesir_backend::retroachievements::set_hardcore(&self.data, hardcore)
+    }
+
+    pub fn sync_retro_emulators(
+        &self,
+    ) -> Result<Vec<raesir_backend::retroachievements::emulators::EmulatorSyncStatus>, String> {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Err("Emulator sync is disabled in the fixture profile".into());
+        }
+        raesir_backend::retroachievements::sync_configured_emulators(&self.data)
     }
 
     pub fn probe_eac_setup(&self) -> Result<raesir_backend::eac_setup::EacReport, String> {
@@ -2249,6 +2493,7 @@ impl Backend {
         }
         self.begin_closing();
         self.save_ui();
+        self.comet.stop_all();
         self.epic.shutdown();
         let steam = self.steam.stop();
         let mounts = self.mounts.shutdown();

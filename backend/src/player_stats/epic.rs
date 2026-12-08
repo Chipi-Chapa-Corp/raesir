@@ -163,6 +163,10 @@ fn parse(schema: &Value, progress: &Value) -> Vec<Achievement> {
                     .and_then(|p| p["progress"].as_f64())
                     .map(|p| (p / 100.).clamp(0., 1.)),
                 rarity: number(&a["rarity"]["percent"]).filter(|n| (0. ..=100.).contains(n)),
+                group: None,
+                grade: None,
+                points: None,
+                hardcore: false,
             })
         })
         .collect()

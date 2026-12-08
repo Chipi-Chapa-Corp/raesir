@@ -122,7 +122,7 @@ pub struct DetailsPage {
     achievements_open: bool,
     hidden_achievements_expanded: bool,
     achievement_rows: ListState,
-    achievement_order: Vec<usize>,
+    achievement_order: Vec<player_stats::AchievementRow>,
     achievement_focus: FocusHandle,
     achievement_wheel: SmoothWheel,
     achievement_frame_pending: bool,
@@ -479,12 +479,14 @@ fn client_icon(client: &str, store: &str) -> &'static str {
         "Ubisoft Connect" => return "ubisoft",
         "Epic" => return "epic",
         "Epic v2" | "Epic Preview" => return "epic_v2",
+        "GOG" => return "gog",
         _ => {}
     }
     match store {
         "steam" => "steam",
         "epic" => "epic",
         "epic_v2" => "epic_v2",
+        "gog" => "gog",
         "ea" => "ea",
         "ubisoft" => "ubisoft",
         "wargaming" => "wargaming",

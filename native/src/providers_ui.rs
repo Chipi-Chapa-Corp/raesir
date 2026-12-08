@@ -1,12 +1,16 @@
 use crate::{
     Launcher, UninstallTarget,
-    header::button_tooltip,
+    header::{button_tooltip, pill},
     icons::icon,
     library::FerestreSetup,
     views::{modal, switch_pill, text_button},
 };
 use gpui::{prelude::*, *};
-use raesir_backend::providers::ProviderId;
+use gpui_ce_elements::editable_text::{EditableTextState, text_input};
+use raesir_backend::{
+    providers::ProviderId,
+    retroachievements::emulators::{EmulatorSyncStatus, SyncState},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProviderAction {
@@ -31,6 +35,15 @@ impl Launcher {
     pub(crate) fn open_providers(&mut self, cx: &mut Context<Self>) {
         self.menu = false;
         self.providers_open = true;
+        cx.notify();
+    }
+
+    pub(crate) fn close_providers(&mut self, cx: &mut Context<Self>) {
+        self.providers_open = false;
+        self.gog_sign_in_open = false;
+        self.retro_sign_in_open = false;
+        self.gog_code_input.update(cx, |s, cx| s.emplace("", cx));
+        self.retro_pass_input.update(cx, |s, cx| s.emplace("", cx));
         cx.notify();
     }
 
@@ -129,6 +142,30 @@ impl Launcher {
                                 this.apply_report(report, cx);
                                 this.refresh_store_search_if_active(cx);
                                 this.notice("Epic Games Launcher v2 installed.".into(), cx);
+                            }
+                            Err(error) => this.notice(error, cx),
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.provider_task = Some((id, ProviderAction::Install, task));
+                cx.notify();
+            }
+            ProviderId::Gog => {
+                let backend = self.backend.clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { backend.install_gog() })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.provider_task = None;
+                        match result {
+                            Ok(report) => {
+                                this.apply_report(report, cx);
+                                this.refresh_store_search_if_active(cx);
+                                this.notice("GOG tools (gogdl & Comet) installed.".into(), cx);
                             }
                             Err(error) => this.notice(error, cx),
                         }
@@ -258,8 +295,268 @@ impl Launcher {
                 self.provider_task = Some((id, ProviderAction::Uninstall, task));
                 cx.notify();
             }
+            ProviderId::Gog => {
+                let backend = self.backend.clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { backend.uninstall_gog() })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        this.provider_task = None;
+                        match result {
+                            Ok(report) => {
+                                this.apply_report(report, cx);
+                                this.refresh_store_search_if_active(cx);
+                                this.notice("GOG tools uninstalled.".into(), cx);
+                            }
+                            Err(error) => this.notice(error, cx),
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.provider_task = Some((id, ProviderAction::Uninstall, task));
+                cx.notify();
+            }
             _ => {}
         }
+    }
+
+    pub(crate) fn open_gog_login(&mut self, cx: &mut Context<Self>) {
+        self.gog_sign_in_open = true;
+        let url = raesir_backend::gog::LOGIN_URL.to_owned();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    raesir_backend::actions::dispatch(&raesir_backend::model::ActionTarget::Url {
+                        url,
+                    })
+                })
+                .await;
+            if let Err(error) = result {
+                this.update(cx, |this, cx| this.notice(error, cx)).ok();
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn submit_gog_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.provider_task.is_some() {
+            return;
+        }
+        let code = self.gog_code_input.read(cx).as_str().trim().to_owned();
+        if code.is_empty() {
+            self.notice("Paste the GOG auth code or redirect URL first.".into(), cx);
+            return;
+        }
+        self.gog_code_input.update(cx, |s, cx| s.emplace("", cx));
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sign_in_gog(&code) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.provider_task = None;
+                match result {
+                    Ok((account, report)) => {
+                        this.gog_sign_in_open = false;
+                        this.apply_report(report, cx);
+                        this.refresh_store_search_if_active(cx);
+                        let name = if account.username.is_empty() {
+                            "GOG".into()
+                        } else {
+                            format!("GOG as {}", account.username)
+                        };
+                        this.notice(format!("Signed in to {name}."), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.provider_task = Some((ProviderId::Gog, ProviderAction::SignIn, task));
+        cx.notify();
+    }
+
+    pub(crate) fn sign_out_gog(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.provider_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sign_out_gog() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.provider_task = None;
+                match result {
+                    Ok(report) => {
+                        this.gog_sign_in_open = false;
+                        this.apply_report(report, cx);
+                        this.refresh_store_search_if_active(cx);
+                        this.notice("Signed out of GOG.".into(), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.provider_task = Some((ProviderId::Gog, ProviderAction::SignOut, task));
+        cx.notify();
+    }
+
+    pub(crate) fn submit_retro_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.retro_task.is_some() {
+            return;
+        }
+        let username = self.retro_user_input.read(cx).as_str().trim().to_owned();
+        let password = self.retro_pass_input.read(cx).as_str().to_owned();
+        let api_key = self.retro_key_input.read(cx).as_str().trim().to_owned();
+        let hardcore = self.retro_hardcore_draft;
+        let sync_emulators = self.retro_sync_draft;
+        self.retro_pass_input.update(cx, |s, cx| s.emplace("", cx));
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    backend.sign_in_retro(&username, &password, &api_key, hardcore, sync_emulators)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.retro_task = None;
+                match result {
+                    Ok((account, sync)) => {
+                        this.retro_sign_in_open = false;
+                        this.retro_user_input.update(cx, |s, cx| s.emplace("", cx));
+                        this.retro_key_input.update(cx, |s, cx| s.emplace("", cx));
+                        let summary = format_emulator_sync(&sync);
+                        let msg = if summary.is_empty() {
+                            format!("Signed in to RetroAchievements as {}.", account.username)
+                        } else {
+                            format!(
+                                "Signed in to RetroAchievements as {}. {summary}",
+                                account.username
+                            )
+                        };
+                        this.notice(msg, cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.retro_task = Some(task);
+        cx.notify();
+    }
+
+    pub(crate) fn sign_out_retro(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.retro_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sign_out_retro() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.retro_task = None;
+                match result {
+                    Ok(sync) => {
+                        let summary = format_emulator_sync(&sync);
+                        let msg = if summary.is_empty() {
+                            "Signed out of RetroAchievements.".into()
+                        } else {
+                            format!("Signed out of RetroAchievements. {summary}")
+                        };
+                        this.notice(msg, cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.retro_task = Some(task);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_retro_hardcore(&mut self, hardcore: bool, cx: &mut Context<Self>) {
+        if self.closing || self.retro_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.set_retro_hardcore(hardcore) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.retro_task = None;
+                match result {
+                    Ok((account, sync)) => {
+                        let mode = if account.hardcore {
+                            "Hardcore"
+                        } else {
+                            "Softcore"
+                        };
+                        let summary = format_emulator_sync(&sync);
+                        let msg = if summary.is_empty() {
+                            format!("RetroAchievements set to {mode} mode.")
+                        } else {
+                            format!("RetroAchievements set to {mode} mode. {summary}")
+                        };
+                        this.notice(msg, cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.retro_task = Some(task);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_retro_emulators(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.retro_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sync_retro_emulators() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.retro_task = None;
+                match result {
+                    Ok(sync) => {
+                        let summary = format_emulator_sync(&sync);
+                        let msg = if summary.is_empty() {
+                            "No supported emulators were found to sync.".into()
+                        } else {
+                            summary
+                        };
+                        this.notice(msg, cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.retro_task = Some(task);
+        cx.notify();
     }
 
     pub(crate) fn providers_modal(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -291,8 +588,7 @@ impl Launcher {
                         .child(
                             crate::header::button("close-providers", "close", false).on_click(
                                 cx.listener(|this, _, _, cx| {
-                                    this.providers_open = false;
-                                    cx.notify();
+                                    this.close_providers(cx);
                                 }),
                             ),
                         ),
@@ -325,14 +621,23 @@ impl Launcher {
                                 })
                             };
                             let busy = row_action.is_some()
-                                || (id == ProviderId::EpicV2 && active_task.is_some());
+                                || (matches!(id, ProviderId::EpicV2 | ProviderId::Gog)
+                                    && active_task.is_some());
                             let state_label = match (status.detected, status.managed_installed) {
                                 (true, true) => "Installed via Raesir",
                                 (true, false) => "Detected",
                                 (false, _) => "Not detected",
                             };
                             let can_sign_in = status.detected
-                                && matches!(id, ProviderId::EpicV2 | ProviderId::Xbox);
+                                && matches!(
+                                    id,
+                                    ProviderId::EpicV2 | ProviderId::Gog | ProviderId::Xbox
+                                );
+                            let gog_user = (id == ProviderId::Gog && status.signed_in == Some(true))
+                                .then(|| self.backend.gog_account())
+                                .flatten()
+                                .map(|a| a.username)
+                                .filter(|u| !u.is_empty());
                             let path_detected =
                                 status.detected_path.is_some() || status.custom_path.is_some();
                             let path_text = status
@@ -384,7 +689,19 @@ impl Launcher {
                                                             rgb(0xc8d2cd)
                                                         })
                                                         .child(state_label),
-                                                ),
+                                                )
+                                                .when_some(gog_user, |d, user| {
+                                                    d.child(
+                                                        div()
+                                                            .px(rems(0.5))
+                                                            .py(rems(0.15))
+                                                            .rounded_full()
+                                                            .text_size(rems(0.9))
+                                                            .bg(rgba(0xffffff16))
+                                                            .text_color(rgb(0xd7e3dd))
+                                                            .child(user),
+                                                    )
+                                                }),
                                         )
                                         .child(
                                             button_tooltip(
@@ -502,6 +819,15 @@ impl Launcher {
                                                                                 None, cx,
                                                                             );
                                                                         }
+                                                                        (ProviderId::Gog, true) => {
+                                                                            this.sign_out_gog(cx);
+                                                                        }
+                                                                        (
+                                                                            ProviderId::Gog,
+                                                                            false,
+                                                                        ) => {
+                                                                            this.open_gog_login(cx);
+                                                                        }
                                                                         (
                                                                             ProviderId::Xbox,
                                                                             true,
@@ -581,6 +907,81 @@ impl Launcher {
                                         ),
                                     )
                                     .when(
+                                        id == ProviderId::Gog
+                                            && self.gog_sign_in_open
+                                            && status.signed_in != Some(true),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(rems(0.45))
+                                                    .pt(rems(0.2))
+                                                    .child(inline_input(
+                                                        "gog-auth-code",
+                                                        &self.gog_code_input,
+                                                        "Paste GOG auth code or redirect URL",
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_end()
+                                                            .gap(rems(0.35))
+                                                            .child(
+                                                                text_button(
+                                                                    "gog-open-login",
+                                                                    "Open login page",
+                                                                )
+                                                                .bg(rgba(0xffffff12))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.open_gog_login(cx);
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                text_button(
+                                                                    "gog-cancel-sign-in",
+                                                                    "Cancel",
+                                                                )
+                                                                .bg(rgba(0xffffff12))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.gog_sign_in_open = false;
+                                                                        this.gog_code_input.update(
+                                                                            cx,
+                                                                            |s, cx| s.emplace("", cx),
+                                                                        );
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                text_button(
+                                                                    "gog-submit-sign-in",
+                                                                    if busy {
+                                                                        "Signing in…"
+                                                                    } else {
+                                                                        "Connect"
+                                                                    },
+                                                                )
+                                                                .bg(rgba(0x9ff4bc22))
+                                                                .when(!busy, |d| {
+                                                                    d.on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.submit_gog_sign_in(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
+                                        },
+                                    )
+                                    .when(
                                         id == ProviderId::Xbox && status.managed_installed,
                                         |d| {
                                             let cli_available =
@@ -641,10 +1042,390 @@ impl Launcher {
                                             )
                                         },
                                     )
-                            })),
+                            }))
+                            .child(self.retro_provider_row(cx)),
                         ),
                 )
         })
         .into_any_element()
+    }
+
+    fn retro_provider_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let account = self.backend.retro_account();
+        let busy = self.retro_task.is_some();
+        let signed_in = account.is_some();
+        let badge_label = match &account {
+            Some(a) => format!("Signed in as {}", a.username),
+            None => "Not signed in".into(),
+        };
+        let subtitle = match &account {
+            Some(a) => {
+                let mode = if a.hardcore {
+                    "Hardcore mode"
+                } else {
+                    "Softcore mode"
+                };
+                let api = if a.api_key.is_empty() {
+                    "Token auth"
+                } else {
+                    "Web API key set"
+                };
+                format!("{mode} · {api}")
+            }
+            None => "ROM achievements & emulator config sync".into(),
+        };
+        let points_badge = account
+            .as_ref()
+            .filter(|a| a.points > 0)
+            .map(|a| format!("{} pts", a.points));
+        let has_token = account.as_ref().is_some_and(|a| !a.token.is_empty());
+        let hardcore_enabled = account.as_ref().is_some_and(|a| a.hardcore);
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(rems(0.45))
+            .p(rems(0.85))
+            .rounded(rems(0.9))
+            .bg(rgba(0xffffff0f))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.75))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.6))
+                            .min_w_0()
+                            .child(icon("star").size(rems(1.45)).text_color(rgb(0xf3ce68)))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("RetroAchievements"),
+                            )
+                            .child(
+                                div()
+                                    .px(rems(0.5))
+                                    .py(rems(0.15))
+                                    .rounded_full()
+                                    .text_size(rems(0.9))
+                                    .bg(if signed_in {
+                                        rgba(0x9ff4bc22)
+                                    } else {
+                                        rgba(0xffffff16)
+                                    })
+                                    .text_color(if signed_in {
+                                        rgb(0x9ff4bc)
+                                    } else {
+                                        rgb(0xc8d2cd)
+                                    })
+                                    .child(badge_label),
+                            )
+                            .when_some(points_badge, |d, pts| {
+                                d.child(
+                                    div()
+                                        .px(rems(0.5))
+                                        .py(rems(0.15))
+                                        .rounded_full()
+                                        .text_size(rems(0.9))
+                                        .bg(rgba(0xf3ce6822))
+                                        .text_color(rgb(0xf3ce68))
+                                        .child(pts),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.75))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(rems(0.95))
+                            .text_color(rgb(0xb4c0ba))
+                            .child(subtitle),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(rems(0.35))
+                            .when(signed_in, |d| {
+                                d.child(
+                                    div()
+                                        .id("retro-hardcore-toggle")
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(0.35))
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .text_size(rems(0.9))
+                                                .text_color(rgb(0xc8d2cd))
+                                                .child("Hardcore"),
+                                        )
+                                        .child(switch_pill(hardcore_enabled))
+                                        .when(!busy, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_retro_hardcore(!hardcore_enabled, cx);
+                                            }))
+                                        }),
+                                )
+                                .when(has_token, |d| {
+                                    d.child(
+                                        text_button(
+                                            "retro-sync-emulators",
+                                            if busy { "Working…" } else { "Sync emulators" },
+                                        )
+                                        .bg(rgba(0xffffff12))
+                                        .when(!busy, |d| {
+                                            d.on_click(cx.listener(|this, _, _, cx| {
+                                                this.sync_retro_emulators(cx);
+                                            }))
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    text_button(
+                                        "retro-sign-out",
+                                        if busy { "Working…" } else { "Sign out" },
+                                    )
+                                    .bg(rgba(0xff8f8f22))
+                                    .when(!busy, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.sign_out_retro(cx);
+                                        }))
+                                    }),
+                                )
+                            })
+                            .when(!signed_in, |d| {
+                                d.child(
+                                    text_button(
+                                        "retro-sign-in-open",
+                                        if self.retro_sign_in_open {
+                                            "Hide"
+                                        } else {
+                                            "Sign in"
+                                        },
+                                    )
+                                    .bg(rgba(0x9ff4bc22))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.retro_sign_in_open = !this.retro_sign_in_open;
+                                        if !this.retro_sign_in_open {
+                                            this.retro_pass_input
+                                                .update(cx, |s, cx| s.emplace("", cx));
+                                        }
+                                        cx.notify();
+                                    })),
+                                )
+                            }),
+                    ),
+            )
+            .when(!signed_in && self.retro_sign_in_open, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.45))
+                        .pt(rems(0.2))
+                        .child(inline_input(
+                            "retro-username",
+                            &self.retro_user_input,
+                            "RetroAchievements username",
+                        ))
+                        .child(inline_input(
+                            "retro-password",
+                            &self.retro_pass_input,
+                            "Password (exchanged for token, never stored)",
+                        ))
+                        .child(inline_input(
+                            "retro-api-key",
+                            &self.retro_key_input,
+                            "Optional Web API key (for unlock timestamps)",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(rems(0.5))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(0.75))
+                                        .child(
+                                            div()
+                                                .id("retro-draft-hardcore")
+                                                .flex()
+                                                .items_center()
+                                                .gap(rems(0.35))
+                                                .cursor_pointer()
+                                                .child(
+                                                    div()
+                                                        .text_size(rems(0.9))
+                                                        .text_color(rgb(0xc8d2cd))
+                                                        .child("Hardcore"),
+                                                )
+                                                .child(switch_pill(self.retro_hardcore_draft))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.retro_hardcore_draft =
+                                                        !this.retro_hardcore_draft;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("retro-draft-sync")
+                                                .flex()
+                                                .items_center()
+                                                .gap(rems(0.35))
+                                                .cursor_pointer()
+                                                .child(
+                                                    div()
+                                                        .text_size(rems(0.9))
+                                                        .text_color(rgb(0xc8d2cd))
+                                                        .child("Sync emulators"),
+                                                )
+                                                .child(switch_pill(self.retro_sync_draft))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.retro_sync_draft = !this.retro_sync_draft;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(0.35))
+                                        .child(
+                                            text_button("retro-cancel", "Cancel")
+                                                .bg(rgba(0xffffff12))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.retro_sign_in_open = false;
+                                                    this.retro_pass_input
+                                                        .update(cx, |s, cx| s.emplace("", cx));
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            text_button(
+                                                "retro-connect",
+                                                if busy { "Signing in…" } else { "Connect" },
+                                            )
+                                            .bg(rgba(0x9ff4bc22))
+                                            .when(!busy, |d| {
+                                                d.on_click(cx.listener(|this, _, _, cx| {
+                                                    this.submit_retro_sign_in(cx);
+                                                }))
+                                            }),
+                                        ),
+                                ),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+fn inline_input(
+    id: &'static str,
+    state: &Entity<EditableTextState>,
+    placeholder: &'static str,
+) -> Div {
+    pill()
+        .w_full()
+        .rounded(rems(0.75))
+        .px(rems(0.75))
+        .py(rems(0.2))
+        .bg(rgba(0x121212b3))
+        .child(
+            text_input(id)
+                .state(state.downgrade())
+                .placeholder(placeholder)
+                .placeholder_color(rgb(0x8e9d96))
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_x_scroll()
+                .text_size(rems(1.0))
+                .line_height(rems(1.5))
+                .py(rems(0.25))
+                .caret_color(rgb_to_hsla(rgb(0xf0f8f3)))
+                .selection_color(rgb_to_hsla(rgba(0xffffff40)))
+                .caret_blink_interval_500ms(),
+        )
+}
+
+fn format_emulator_sync(results: &[EmulatorSyncStatus]) -> String {
+    let mut synced = Vec::new();
+    let mut cleared = Vec::new();
+    let mut skipped_running = Vec::new();
+    let mut failed = Vec::new();
+    for entry in results {
+        match &entry.state {
+            SyncState::SignedIn => synced.push(entry.emulator.name()),
+            SyncState::SignedOut => cleared.push(entry.emulator.name()),
+            SyncState::Running => skipped_running.push(entry.emulator.name()),
+            SyncState::Failed(err) => {
+                failed.push(format!("{} ({err})", entry.emulator.name()));
+            }
+            SyncState::NotSetUp => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if !synced.is_empty() {
+        parts.push(format!("Synced {}", synced.join(", ")));
+    }
+    if !cleared.is_empty() {
+        parts.push(format!("Cleared {}", cleared.join(", ")));
+    }
+    if !skipped_running.is_empty() {
+        parts.push(format!("Skipped running: {}", skipped_running.join(", ")));
+    }
+    if !failed.is_empty() {
+        parts.push(format!("Failed: {}", failed.join(", ")));
+    }
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_emulator_sync;
+    use raesir_backend::retroachievements::emulators::{
+        Emulator, EmulatorSyncStatus, SyncState,
+    };
+
+    #[test]
+    fn formats_emulator_sync_summary_concisely() {
+        let summary = format_emulator_sync(&[
+            EmulatorSyncStatus {
+                emulator: Emulator::RetroArch,
+                config: None,
+                state: SyncState::SignedIn,
+            },
+            EmulatorSyncStatus {
+                emulator: Emulator::Dolphin,
+                config: None,
+                state: SyncState::Running,
+            },
+            EmulatorSyncStatus {
+                emulator: Emulator::Pcsx2,
+                config: None,
+                state: SyncState::NotSetUp,
+            },
+        ]);
+        assert_eq!(summary, "Synced RetroArch · Skipped running: Dolphin");
     }
 }

@@ -147,6 +147,10 @@ fn parse(row: &Value) -> Option<Achievement> {
             .pointer("/rarity/currentPercentage")
             .and_then(number)
             .filter(|n| (0. ..=100.).contains(n)),
+        group: None,
+        grade: None,
+        points: None,
+        hardcore: false,
     })
 }
 

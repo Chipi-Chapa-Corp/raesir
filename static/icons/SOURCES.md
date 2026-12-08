@@ -36,5 +36,6 @@ Additional filter icons:
 - `game-pass.svg`: Game Pass lettering adapted into a compact two-line mark from
   [Microsoft's Xbox assets](https://assets.xboxservices.com/assets/c7/e1/c7e120ee-2a75-4617-a7b1-3326fa38453a.svg).
   The Xbox symbol was omitted. The Xbox Game Pass trademark belongs to Microsoft.
+- `gog.svg`: geometric GOG wordmark badge drawn for Raesir; the GOG trademark belongs to GOG sp. z o.o.
 
 The mod source filters use the [GameBanana favicon](https://images.gamebanana.com/static/img/favicon/32x32.png), [Thunderstore favicon](https://thunderstore.io/favicon-32x32.png), [Hexium logo](https://hexium.gg/assets/Logo.png), [ModWorkshop favicon](https://modworkshop.net/favicon.ico), and [Nexus Mods icon from Vortex](https://github.com/Nexus-Mods/Vortex/blob/master/icons/custom/nexus.svg). The marks identify their respective services. The views icon is [Lucide Eye](https://lucide.dev/icons/eye), ISC.

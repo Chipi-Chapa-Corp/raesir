@@ -1,4 +1,5 @@
 mod epic_beta;
+mod gog;
 mod third_party;
 mod ubisoft;
 mod wargaming;
@@ -43,7 +44,13 @@ pub fn scan(
         .provider_paths
         .get("epic_v2")
         .map(Path::new);
+    let gog_path = options
+        .provider_paths
+        .get("gog")
+        .map(Path::new);
+    let data_dir = options.data_dir.as_deref().map(Path::new);
     epic_beta::scan(&mut scan, epic_v2_path);
+    gog::scan(&mut scan, data_dir, gog_path);
     ubisoft::scan(&mut scan);
     xbox::scan(&mut scan);
     wargaming::scan(&mut scan);

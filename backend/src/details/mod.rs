@@ -246,6 +246,7 @@ impl Details {
     fn normalize(&mut self) {
         let base = match self.key.split(':').next().unwrap_or_default() {
             "epic" | "epic_v2" => "https://store.epicgames.com/",
+            "gog" => "https://www.gog.com/",
             "ea" => "https://store.ea.com/",
             "ubisoft" => "https://store.ubisoft.com/",
             "xbox" => "https://www.microsoft.com/",
@@ -390,6 +391,7 @@ fn store_details(
 ) -> Result<(), String> {
     match game.store.as_str() {
         "epic" | "epic_v2" => providers::epic(client, game, details),
+        "gog" => providers::gog(client, game, details),
         "ea" => providers::ea(client, game, details),
         "ubisoft" => providers::ubisoft(client, game, details),
         "xbox" => providers::xbox(client, game, details),
