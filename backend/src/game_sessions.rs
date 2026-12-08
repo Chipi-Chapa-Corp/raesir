@@ -1,6 +1,6 @@
 //! Identifies local game processes by their executable and installation, not by
 //! their display name or by the lifetime of a launcher handoff.
-use crate::model::{LibraryGame, Os};
+use crate::model::{ActionTarget, LibraryGame, Os};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path};
 
@@ -14,23 +14,95 @@ pub struct ProcessId {
 struct Target<'a> {
     key: &'a str,
     roots: Vec<&'a Path>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exact_paths: Vec<&'a Path>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    match_args: Vec<&'a str>,
+}
+
+fn is_broad_sideload_dir(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    if let Some(home) = crate::platform::home()
+        && (path == home
+            || path == home.join("Downloads")
+            || path == home.join("Desktop")
+            || path == home.join("Applications")
+            || path == home.join(".local/bin"))
+    {
+        return true;
+    }
+    matches!(
+        path.to_str(),
+        Some("/bin" | "/usr/bin" | "/usr/local/bin" | "/opt")
+    )
 }
 
 impl<'a> Target<'a> {
     fn new(game: &'a LibraryGame) -> Self {
-        Self {
-            key: &game.key,
-            roots: game
+        if game.store == "emulated" {
+            let match_args = game
                 .installations
                 .iter()
                 .filter(|install| {
                     install.os == Os::host()
                         && matches!(install.state.as_str(), "installed" | "external")
                 })
-                .map(|install| Path::new(&install.path))
-                .filter(|path| path.is_absolute() && path.parent().is_some())
-                .collect(),
+                .map(|install| install.path.as_str())
+                .filter(|path| !path.is_empty())
+                .collect();
+            return Self {
+                key: &game.key,
+                roots: Vec::new(),
+                exact_paths: Vec::new(),
+                match_args,
+            };
         }
+        let mut exact_paths = Vec::new();
+        if game.store == "sideload"
+            && let Some(action) = &game.launch
+            && let ActionTarget::Command { program, args, .. } = &action.target
+        {
+            let program_name = Path::new(program)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(program);
+            let candidate = if matches!(program_name, "sh" | "bash" | "wine" | "umu-run")
+                && let Some(first) = args.first()
+            {
+                Path::new(first.as_str())
+            } else {
+                Path::new(program.as_str())
+            };
+            if candidate.is_absolute() {
+                exact_paths.push(candidate);
+            }
+        }
+        let roots = game
+            .installations
+            .iter()
+            .filter(|install| {
+                install.os == Os::host()
+                    && matches!(install.state.as_str(), "installed" | "external")
+            })
+            .map(|install| Path::new(&install.path))
+            .filter(|path| {
+                path.is_absolute()
+                    && path.parent().is_some()
+                    && (game.store != "sideload" || !is_broad_sideload_dir(path))
+            })
+            .collect();
+        Self {
+            key: &game.key,
+            roots,
+            exact_paths,
+            match_args: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.roots.is_empty() && self.exact_paths.is_empty() && self.match_args.is_empty()
     }
 }
 
@@ -39,7 +111,7 @@ pub fn running<'a>(
 ) -> Result<HashMap<String, Vec<ProcessId>>, String> {
     let targets: Vec<_> = games
         .map(Target::new)
-        .filter(|target| !target.roots.is_empty())
+        .filter(|target| !target.is_empty())
         .collect();
     if targets.is_empty() {
         return Ok(HashMap::new());
@@ -52,7 +124,7 @@ pub fn quit(game: &LibraryGame, processes: &[ProcessId]) -> Result<(), String> {
         return Err("Game actions are disabled in this diagnostic profile".into());
     }
     let target = Target::new(game);
-    if target.roots.is_empty() || processes.is_empty() {
+    if target.is_empty() || processes.is_empty() {
         return Err("There is no confirmed local game process to quit".into());
     }
     platform::quit(&target, processes)
@@ -263,6 +335,123 @@ fn auxiliary_orphans_do_not_hold_a_game_open_and_relative_wine_maps_are_tracked_
     assert!(main_proc.0.try_wait().unwrap().is_some());
     assert!(browser.0.try_wait().unwrap().is_some());
     assert!(sub.0.try_wait().unwrap().is_some());
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn emulated_roms_track_and_quit_by_rom_path_and_sideloaded_scripts_track_by_exact_path() {
+    use crate::model::Installation;
+    use std::{
+        fs,
+        process::{Child, Command},
+        time::{Duration, Instant},
+    };
+
+    struct Fixture(Child);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let rom_a = dir.path().join("Zelda.nsp");
+    let rom_b = dir.path().join("Mario.nsp");
+    fs::write(&rom_a, b"rom-a").unwrap();
+    fs::write(&rom_b, b"rom-b").unwrap();
+
+    let mut proc_a = Fixture(
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "sleep 30; true",
+                "fake-emu",
+                &format!("--exec={}", rom_a.display()),
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let mut proc_b = Fixture(
+        Command::new("/bin/sh")
+            .args(["-c", "sleep 30; true", "fake-emu", &rom_b.to_string_lossy()])
+            .spawn()
+            .unwrap(),
+    );
+
+    let mut game_a = crate::catalog::entry(
+        "emulated",
+        "aaa",
+        "Zelda",
+        vec![Installation {
+            library: "emulated:folder".into(),
+            path: rom_a.to_string_lossy().into_owned(),
+            os: Os::Linux,
+            state: "installed".into(),
+            last_seen: 0,
+        }],
+        "emulated:folder",
+    );
+    game_a.launch = Some(crate::catalog::command(
+        "Eden",
+        "/bin/sh".into(),
+        vec!["-c".into(), "sleep 30".into(), rom_a.to_string_lossy().into_owned()],
+    ));
+    let game_b = crate::catalog::entry(
+        "emulated",
+        "bbb",
+        "Mario",
+        vec![Installation {
+            library: "emulated:folder".into(),
+            path: rom_b.to_string_lossy().into_owned(),
+            os: Os::Linux,
+            state: "installed".into(),
+            last_seen: 0,
+        }],
+        "emulated:folder",
+    );
+
+    let found = running([&game_a, &game_b].into_iter()).unwrap();
+    assert_eq!(found[&game_a.key][0].pid, proc_a.0.id());
+    assert_eq!(found[&game_b.key][0].pid, proc_b.0.id());
+
+    quit(&game_a, &found[&game_a.key]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while proc_a.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(proc_a.0.try_wait().unwrap().is_some());
+    assert!(proc_b.0.try_wait().unwrap().is_none());
+
+    let script = dir.path().join("play.sh");
+    fs::write(&script, "sleep 30\ntrue\n").unwrap();
+    let mut script_proc = Fixture(Command::new("/bin/sh").arg(&script).spawn().unwrap());
+    let mut sideload = crate::catalog::entry(
+        "sideload",
+        "custom-1",
+        "Custom Script",
+        vec![Installation {
+            library: "sideload".into(),
+            path: dir.path().to_string_lossy().into_owned(),
+            os: Os::Linux,
+            state: "installed".into(),
+            last_seen: 0,
+        }],
+        "sideload",
+    );
+    sideload.launch = Some(crate::catalog::command(
+        "Sideloaded",
+        "/bin/sh".into(),
+        vec![script.to_string_lossy().into_owned()],
+    ));
+    let tracked = running(std::iter::once(&sideload)).unwrap();
+    assert_eq!(tracked[&sideload.key][0].pid, script_proc.0.id());
+    quit(&sideload, &tracked[&sideload.key]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while script_proc.0.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(script_proc.0.try_wait().unwrap().is_some());
 }
 
 #[cfg(target_os = "linux")]

@@ -108,6 +108,8 @@ pub fn assets() -> AssetRegistry {
         asset!("ubisoft", "ubisoft.svg"),
         asset!("xbox", "xbox.svg"),
         asset!("wargaming", "wargaming.svg"),
+        asset!("sideload", "adwaita/games-symbolic.svg"),
+        asset!("emulated", "lucide/joystick.svg"),
         asset!("windows", "windows.svg"),
         asset!("linux", "linux.svg"),
     ]
@@ -122,6 +124,8 @@ pub fn icon(name: &'static str) -> Svg {
         "epic_v2" => (0x68d4ff, 1.55),
         "ea" => (0xff585d, 1.55),
         "xbox" => (0x107c10, 1.55),
+        "sideload" => (0x9ff4bc, 1.45),
+        "emulated" => (0xff6e6e, 1.45),
         "game-pass" => (0xf5f5f5, 1.55),
         "windows" => (0x00a4ef, 1.55),
         "linux" => (0xf6c94c, 1.55),

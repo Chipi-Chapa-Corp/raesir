@@ -19,6 +19,71 @@ pub(super) fn portrait(
     Ok(None)
 }
 
+pub(super) fn portrait_for_title(
+    title: &str,
+    platform_hint: Option<&str>,
+    page: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<Option<String>, String> {
+    let cleaned = crate::emulation::clean_rom_title(title);
+    let query = if cleaned.is_empty() { title } else { &cleaned };
+    let search = page(&format!(
+        "https://gamesdb.launchbox-app.com/games/results/{}%7C1",
+        catalog::encode(query)
+    ))?;
+    for path in title_candidates(&search, query, platform_hint) {
+        let html = page(&format!("https://gamesdb.launchbox-app.com{path}"))?;
+        if let Some(portrait) = select_box_front(&Html::parse_document(&html)) {
+            return Ok(Some(portrait));
+        }
+    }
+    Ok(None)
+}
+
+fn title_candidates(html: &str, title: &str, platform_hint: Option<&str>) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let links = Selector::parse("#cardsContainer a[href^='/games/details/']").unwrap();
+    let heading = Selector::parse("h3").unwrap();
+    let target = super::super::normalize(title);
+    if target.is_empty() {
+        return Vec::new();
+    }
+    let platform = platform_hint.map(super::super::normalize);
+    let mut matches = Vec::new();
+    for link in doc.select(&links) {
+        let Some(href) = link.value().attr("href") else {
+            continue;
+        };
+        let Some(card_title) = link
+            .select(&heading)
+            .next()
+            .map(|h| super::super::normalize(&h.text().collect::<String>()))
+        else {
+            continue;
+        };
+        let exact_title = card_title == target;
+        let close_title = !exact_title
+            && target.len() >= 4
+            && (card_title.contains(&target) || target.contains(&card_title));
+        if !exact_title && !close_title {
+            continue;
+        }
+        let card_text = super::super::normalize(&link.text().collect::<String>());
+        let platform_match = platform
+            .as_deref()
+            .is_some_and(|hint| !hint.is_empty() && card_text.contains(hint));
+        let rank = match (exact_title, platform_match) {
+            (true, true) => 0u8,
+            (true, false) => 1u8,
+            (false, true) => 2u8,
+            (false, false) => continue,
+        };
+        matches.push((rank, href.to_owned()));
+    }
+    matches.sort();
+    matches.dedup();
+    matches.into_iter().take(3).map(|(_, path)| path).collect()
+}
+
 fn steam_link(value: &str, appid: u32) -> bool {
     reqwest::Url::parse(value).ok().is_some_and(|url| {
         url.host_str() == Some("store.steampowered.com")
@@ -62,6 +127,10 @@ fn select(html: &str, appid: u32) -> Option<String> {
     }) {
         return None;
     }
+    select_box_front(&doc)
+}
+
+fn select_box_front(doc: &Html) -> Option<String> {
     let selector = Selector::parse("img[alt][src]").ok()?;
     doc.select(&selector)
         .filter_map(|img| {
@@ -84,7 +153,6 @@ fn select(html: &str, appid: u32) -> Option<String> {
             {
                 return None;
             }
-            // Prefer a designed 2:3 front cover, using the page's thumbnail URL.
             let ratio_error = (width * 3).abs_diff(height * 2) * 1000 / height;
             Some((ratio_error, url.to_owned()))
         })
@@ -131,5 +199,28 @@ mod tests {
             select(&migrated, 407530).as_deref(),
             Some("https://gamesdb-images.launchbox.gg/portrait.png")
         );
+    }
+
+    #[test]
+    fn title_portrait_prefers_matching_nintendo_platform() {
+        let search_html = r#"<div id="cardsContainer">
+            <a href="/games/details/1-wii"><h3>Super Mario Galaxy</h3><p>Nintendo Wii</p></a>
+            <a href="/games/details/2-switch"><h3>Super Mario Odyssey</h3><p>Nintendo Switch</p></a>
+            <a href="/games/details/3-pc"><h3>Super Mario Odyssey</h3><p>Windows</p></a>
+        </div>"#;
+        let detail_html = r#"<img alt="Super Mario Odyssey - Box - Front (North America) - 600x900" src="https://images.launchbox-app.com/odyssey.jpg">"#;
+        let mut requested = Vec::new();
+        let url = portrait_for_title("Super Mario Odyssey (USA) [BASE]", Some("Nintendo Switch"), &mut |url| {
+            requested.push(url.to_owned());
+            if url.contains("/games/results/") {
+                Ok(search_html.into())
+            } else {
+                Ok(detail_html.into())
+            }
+        })
+        .unwrap();
+        assert_eq!(url.as_deref(), Some("https://images.launchbox-app.com/odyssey.jpg"));
+        assert!(requested[0].contains("Super%20Mario%20Odyssey"));
+        assert_eq!(requested[1], "https://gamesdb.launchbox-app.com/games/details/2-switch");
     }
 }

@@ -92,10 +92,42 @@ fn normalized(path: &Path) -> PathBuf {
     }
 }
 
+fn normalized_arg(arg: &str) -> String {
+    let path = Path::new(arg);
+    if path.exists() {
+        normalized(path).to_string_lossy().into_owned()
+    } else {
+        arg.to_lowercase()
+    }
+}
+
+fn cmd_matches(cmd: &[std::ffi::OsString], needles: &[String]) -> bool {
+    if needles.is_empty() || cmd.len() <= 1 {
+        return false;
+    }
+    cmd[1..].iter().any(|part| {
+        let raw = part.to_string_lossy();
+        let candidates = match raw.split_once('=') {
+            Some((_, value)) => [raw.as_ref(), value],
+            None => [raw.as_ref(), ""],
+        };
+        candidates.into_iter().filter(|c| !c.is_empty()).any(|c| {
+            let low = c.to_lowercase();
+            needles.iter().any(|n| *n == low) || {
+                let norm = normalized_arg(c);
+                needles.iter().any(|n| *n == norm)
+            }
+        })
+    })
+}
+
 pub(super) fn running(targets: &[Target<'_>]) -> Result<HashMap<String, Vec<ProcessId>>, String> {
     let session =
         session_id(unsafe { GetCurrentProcessId() }).ok_or("Could not read desktop session")?;
-    let roots: Vec<_> = targets
+    let need_cmd = targets
+        .iter()
+        .any(|t| !t.match_args.is_empty() || !t.exact_paths.is_empty());
+    let compiled: Vec<_> = targets
         .iter()
         .map(|target| {
             (
@@ -105,16 +137,35 @@ pub(super) fn running(targets: &[Target<'_>]) -> Result<HashMap<String, Vec<Proc
                     .iter()
                     .map(|root| normalized(root))
                     .collect::<Vec<_>>(),
+                target
+                    .exact_paths
+                    .iter()
+                    .map(|p| normalized(p))
+                    .collect::<Vec<_>>(),
+                target
+                    .match_args
+                    .iter()
+                    .map(|a| normalized_arg(a))
+                    .collect::<Vec<_>>(),
             )
         })
         .collect();
     let mut system = System::new();
-    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let refresh = if need_cmd {
+        ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet)
+    } else {
+        ProcessRefreshKind::nothing()
+    };
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh);
     let mut running: HashMap<String, Vec<ProcessId>> = HashMap::new();
-    for pid in system.processes().keys() {
+    for (pid, proc_info) in system.processes() {
         if let Some((_, id, executable)) = Process::inspect(pid.as_u32(), session) {
-            for (key, roots) in &roots {
-                if roots.iter().any(|root| executable.starts_with(root)) {
+            let cmd = proc_info.cmd();
+            for (key, roots, exact_paths, match_args) in &compiled {
+                let matched = roots.iter().any(|root| executable.starts_with(root))
+                    || exact_paths.iter().any(|exact| *exact == executable)
+                    || cmd_matches(cmd, match_args);
+                if matched {
                     running.entry((*key).into()).or_default().push(id);
                 }
             }
@@ -130,14 +181,28 @@ pub(super) fn quit(target: &Target<'_>, processes: &[ProcessId]) -> Result<(), S
     let session =
         session_id(unsafe { GetCurrentProcessId() }).ok_or("Could not read desktop session")?;
     let roots: Vec<_> = target.roots.iter().map(|root| normalized(root)).collect();
+    let exact_paths: Vec<_> = target.exact_paths.iter().map(|p| normalized(p)).collect();
+    let match_args: Vec<_> = target.match_args.iter().map(|a| normalized_arg(a)).collect();
+    let mut system = System::new();
+    if !match_args.is_empty() {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().with_cmd(sysinfo::UpdateKind::OnlyIfNotSet),
+        );
+    }
     // Hold a handle to each verified process until the window messages have
     // been posted, so Windows cannot recycle a process ID during enumeration.
     let targets: Vec<_> = processes
         .iter()
         .filter_map(|id| {
             let (process, observed, executable) = Process::inspect(id.pid, session)?;
-            (observed == *id && roots.iter().any(|root| executable.starts_with(root)))
-                .then_some((process, id.pid))
+            let matched = roots.iter().any(|root| executable.starts_with(root))
+                || exact_paths.iter().any(|exact| *exact == executable)
+                || system
+                    .process(sysinfo::Pid::from_u32(id.pid))
+                    .is_some_and(|p| cmd_matches(p.cmd(), &match_args));
+            (observed == *id && matched).then_some((process, id.pid))
         })
         .collect();
     if targets.is_empty() {

@@ -86,7 +86,10 @@ impl Launcher {
         {
             self.mods = None;
         }
-        if matches!(&self.confirm, Some(UninstallTarget::Game(key)) if missing(key)) {
+        if matches!(
+            &self.confirm,
+            Some(UninstallTarget::Game(key) | UninstallTarget::RemoveSideload(key)) if missing(key)
+        ) {
             self.confirm = None;
         }
         self.steam_claim_available = self.backend.steam_claim_available();
@@ -503,6 +506,11 @@ impl Launcher {
             return;
         }
         self.game_menu = None;
+        if kind == "remove" {
+            self.confirm = Some(UninstallTarget::RemoveSideload(key));
+            cx.notify();
+            return;
+        }
         if kind == "uninstall" {
             self.confirm = Some(UninstallTarget::Game(key));
             cx.notify();

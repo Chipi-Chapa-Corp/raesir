@@ -38,6 +38,10 @@ fn stem(game: &LibraryGame) -> String {
     if game.store == "ea" {
         "ea-portrait-v1".hash(&mut hash);
     }
+    if matches!(game.store.as_str(), "emulated" | "sideload") {
+        game.title.hash(&mut hash);
+        "custom-launchbox-v1".hash(&mut hash);
+    }
     format!("{:016x}", hash.finish())
 }
 pub fn cached(game: &LibraryGame, root: &Path) -> Option<Artwork> {
@@ -199,6 +203,20 @@ pub fn fetch_cancelable(
         return save(root, &key, &bytes, None);
     }
 
+    if game.store == "emulated" {
+        let platform = crate::sideload::emulated_platform_hint(game);
+        if let Some(url) = portraits::launchbox_title_url(&game.title, platform, cancel)
+            && let Ok(bytes) = image(&url, cancel)
+        {
+            return save(root, &key, &bytes, None);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Artwork request superseded".into());
+        }
+        let _ = fs::write(missing, []);
+        return Err("No matching cover artwork found".into());
+    }
+
     let parent = if game.store == "steam" {
         crate::details::steam_parent(&game.id, product.as_ref())
     } else if game.store != "media" {
@@ -237,6 +255,12 @@ pub fn fetch_cancelable(
         steam_screenshot(&data)
     });
     if let Some(url) = screenshot
+        && let Ok(bytes) = image(&url, cancel)
+    {
+        return save(root, &key, &bytes, None);
+    }
+    if game.store == "sideload"
+        && let Some(url) = portraits::launchbox_title_url(&game.title, None, cancel)
         && let Ok(bytes) = image(&url, cancel)
     {
         return save(root, &key, &bytes, None);

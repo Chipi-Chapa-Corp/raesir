@@ -488,6 +488,8 @@ fn client_icon(client: &str, store: &str) -> &'static str {
         "ea" => "ea",
         "ubisoft" => "ubisoft",
         "wargaming" => "wargaming",
+        "sideload" => "sideload",
+        "emulated" => "emulated",
         _ => "xbox",
     }
 }
@@ -1457,6 +1459,35 @@ impl DetailsPage {
                 },
             );
         let mut actions = div().flex().flex_wrap().items_center().gap(rems(0.65));
+        if matches!(self.game.store.as_str(), "sideload" | "emulated") {
+            let edit_owner = self.owner.clone();
+            let edit_key = self.game.key.clone();
+            let remove_owner = self.owner.clone();
+            let remove_key = self.game.key.clone();
+            actions = actions
+                .child(
+                    action_button("details-edit-custom", "edit", "Edit")
+                        .size(rems(3.3))
+                        .on_click(move |_, window, cx| {
+                            edit_owner
+                                .update(cx, |this, cx| {
+                                    this.open_edit_modal(edit_key.clone(), window, cx)
+                                })
+                                .ok();
+                        }),
+                )
+                .child(
+                    action_button("details-remove-custom", "trash", "Remove from library")
+                        .size(rems(3.3))
+                        .on_click(move |_, _, cx| {
+                            remove_owner
+                                .update(cx, |this, cx| {
+                                    this.action(remove_key.clone(), "remove", cx)
+                                })
+                                .ok();
+                        }),
+                );
+        }
         let show_mods = raesir_backend::mods::can_browse_mods(&self.game);
         if show_mods {
             let owner = self.owner.clone();

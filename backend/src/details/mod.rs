@@ -394,6 +394,23 @@ fn store_details(
         "ubisoft" => providers::ubisoft(client, game, details),
         "xbox" => providers::xbox(client, game, details),
         "wargaming" => providers::wargaming(client, game, details, with_reviews),
+        "emulated" => {
+            if let Some(platform) = crate::sideload::emulated_platform_hint(game) {
+                details.genres.push(platform.to_owned());
+            }
+            if let Some(rom) = game.installations.first().map(|i| i.path.as_str()) {
+                details.description = format!("ROM: {rom}");
+            }
+            details.sources.push(game.client.clone());
+            Ok(())
+        }
+        "sideload" => {
+            if let Some(path) = game.installations.first().map(|i| i.path.as_str()) {
+                details.description = format!("Installed at {path}");
+            }
+            details.sources.push("Sideloaded".into());
+            Ok(())
+        }
         _ => Err("This store does not supply game details yet.".into()),
     }
 }
@@ -527,6 +544,29 @@ fn finalize_media_and_reviews(details: &mut Details) {
 /// secondary fallback searches, so the details header, description, and media
 /// render immediately.
 pub fn fetch_core(game: &LibraryGame, root: &Path) -> Result<(Details, Option<String>), String> {
+    if matches!(game.store.as_str(), "emulated" | "sideload") {
+        let mut details = Details {
+            key: game.key.clone(),
+            title: game.title.clone(),
+            ..Default::default()
+        };
+        if game.store == "emulated" {
+            if let Some(platform) = crate::sideload::emulated_platform_hint(game) {
+                details.genres.push(platform.to_owned());
+            }
+            if let Some(rom) = game.installations.first().map(|i| i.path.as_str()) {
+                details.description = format!("ROM: {rom}");
+            }
+            details.sources.push(game.client.clone());
+        } else {
+            if let Some(path) = game.installations.first().map(|i| i.path.as_str()) {
+                details.description = format!("Installed at {path}");
+            }
+            details.sources.push("Sideloaded".into());
+        }
+        details.normalize();
+        return Ok((details, None));
+    }
     if crate::http::network_disabled() {
         return Err("Game details are offline. Cached information is still available.".into());
     }
@@ -580,7 +620,17 @@ pub fn enrich(
     mut parent: Option<String>,
     root: &Path,
 ) -> Result<Details, String> {
+    if game.store == "emulated" {
+        details.normalize();
+        details.updated = crate::util::unix_now();
+        fs::create_dir_all(root).map_err(|e| e.to_string())?;
+        crate::storage::write_json(&path(game, root), &details)?;
+        return Ok(details);
+    }
     if crate::http::network_disabled() {
+        if game.store == "sideload" && has_any_content(&details) {
+            return Ok(details);
+        }
         return Err("Game details are offline. Cached information is still available.".into());
     }
     let client = http()?;
@@ -591,7 +641,7 @@ pub fn enrich(
     {
         providers::steam_reviews(client, id, &mut details);
     }
-    if game.store != "steam" && details.has_metadata_gaps() {
+    if game.store != "steam" && game.store != "emulated" && details.has_metadata_gaps() {
         parent = matching_steam_app(client, &game.title);
     }
     if let Some(id) = parent.filter(|_| details.has_metadata_gaps()) {
@@ -600,7 +650,7 @@ pub fn enrich(
             details.inherit_missing(original, game.store == "steam");
         }
     }
-    if details.reviews.is_empty() && game.store != "xbox" && game.store != "steam" {
+    if details.reviews.is_empty() && !matches!(game.store.as_str(), "xbox" | "steam" | "emulated") {
         providers::xbox_reviews_by_title(client, &game.title, &mut details);
     }
     if !has_any_content(&details) {

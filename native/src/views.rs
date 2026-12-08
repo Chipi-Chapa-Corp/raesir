@@ -590,6 +590,7 @@ impl Launcher {
             .is_some_and(|p| p.active());
         let play = self.play_button(key);
         let local = play.is_none() && game.installed(self.library_scope(), self.host) == 1;
+        let is_custom = matches!(game.source.store.as_str(), "sideload" | "emulated");
         let items = [
             (
                 "launch",
@@ -610,6 +611,12 @@ impl Launcher {
                     && raesir_backend::actions::can_install(&game.source),
             ),
             ("store", "View in store", game.source.store_page.is_some()),
+            ("edit", "Edit", is_custom),
+            (
+                "remove",
+                "Remove from library",
+                is_custom && play.is_none(),
+            ),
             (
                 "uninstall",
                 "Uninstall",
@@ -646,8 +653,12 @@ impl Launcher {
                         |(kind, label, _)| {
                             let key = key.clone();
                             text_button(kind, label).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.action(key.clone(), kind, cx)
+                                cx.listener(move |this, _, window, cx| {
+                                    if kind == "edit" {
+                                        this.open_edit_modal(key.clone(), window, cx);
+                                    } else {
+                                        this.action(key.clone(), kind, cx);
+                                    }
                                 }),
                             )
                         },
@@ -675,6 +686,15 @@ impl Launcher {
                     "Removes the client installed by Raesir.".into(),
                 ),
             },
+            UninstallTarget::RemoveSideload(key) => {
+                let Some(game) = self.games.iter().find(|g| &g.source.key == key) else {
+                    return div().into_any_element();
+                };
+                (
+                    format!("Remove {}?", game.title),
+                    "Removes this entry from Raesir. Your files on disk are not deleted.".into(),
+                )
+            }
             UninstallTarget::Game(key) => {
                 let Some(game) = self.games.iter().find(|g| &g.source.key == key) else {
                     return div().into_any_element();
@@ -698,6 +718,11 @@ impl Launcher {
                 (format!("Uninstall {}?", game.title), note)
             }
         };
+        let confirm_label = if matches!(target, UninstallTarget::RemoveSideload(_)) {
+            "Remove"
+        } else {
+            "Uninstall"
+        };
         modal(30., |panel| {
             panel
                 .child(
@@ -717,13 +742,20 @@ impl Launcher {
                             )),
                         )
                         .child(
-                            text_button("confirm-uninstall", "Uninstall")
+                            text_button("confirm-uninstall", confirm_label)
                                 .bg(rgba(0xff8f8f22))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm = None;
                                     match &target {
-                                        UninstallTarget::Game(key) => this.dispatch(key.clone(), "uninstall", cx),
-                                        UninstallTarget::Provider(id) => this.uninstall_provider(*id, cx),
+                                        UninstallTarget::Game(key) => {
+                                            this.dispatch(key.clone(), "uninstall", cx)
+                                        }
+                                        UninstallTarget::RemoveSideload(key) => {
+                                            this.remove_sideload_or_emulated_entry(key.clone(), cx)
+                                        }
+                                        UninstallTarget::Provider(id) => {
+                                            this.uninstall_provider(*id, cx)
+                                        }
                                     }
                                 })),
                         ),
