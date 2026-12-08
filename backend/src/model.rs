@@ -42,6 +42,8 @@ pub struct ScanOptions {
     pub mappings: Vec<PathMapping>,
     #[serde(default)]
     pub provider_paths: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub data_dir: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

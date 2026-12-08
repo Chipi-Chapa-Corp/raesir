@@ -55,10 +55,11 @@ use smooth_scroll::SmoothWheel;
 #[cfg(feature = "benchmark")]
 mod benchmark;
 
-const STORES: [&str; 9] = [
+const STORES: [&str; 10] = [
     "steam",
     "epic",
     "epic_v2",
+    "gog",
     "ea",
     "ubisoft",
     "xbox",
@@ -66,10 +67,11 @@ const STORES: [&str; 9] = [
     "sideload",
     "emulated",
 ];
-const STORE_NAMES: [&str; 9] = [
+const STORE_NAMES: [&str; 10] = [
     "Steam",
     "Epic Games",
     "Epic Games v2",
+    "GOG",
     "EA",
     "Ubisoft Connect",
     "Xbox",
@@ -111,6 +113,15 @@ struct Launcher {
         crate::providers_ui::ProviderAction,
         Task<()>,
     )>,
+    gog_sign_in_open: bool,
+    gog_code_input: Entity<EditableTextState>,
+    retro_sign_in_open: bool,
+    retro_user_input: Entity<EditableTextState>,
+    retro_pass_input: Entity<EditableTextState>,
+    retro_key_input: Entity<EditableTextState>,
+    retro_hardcore_draft: bool,
+    retro_sync_draft: bool,
+    retro_task: Option<Task<()>>,
     eac_modal: Option<eac_ui::EacModalState>,
     eac_task: Option<Task<()>>,
     stats_modal: Option<stats_ui::StatsModalState>,
@@ -240,6 +251,10 @@ impl Launcher {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let gog_code_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let retro_user_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let retro_pass_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let retro_key_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search_subscription = cx.subscribe(&search, |this, search, _: &TextChanged, cx| {
             this.query = search.read(cx).as_str().to_owned();
             if this.in_store_mode() {
@@ -309,6 +324,15 @@ impl Launcher {
             providers_open: false,
             providers_scroll: ScrollHandle::new(),
             provider_task: None,
+            gog_sign_in_open: false,
+            gog_code_input,
+            retro_sign_in_open: false,
+            retro_user_input,
+            retro_pass_input,
+            retro_key_input,
+            retro_hardcore_draft: true,
+            retro_sync_draft: true,
+            retro_task: None,
             eac_modal: None,
             eac_task: None,
             stats_modal: None,
@@ -1835,9 +1859,8 @@ impl Render for Launcher {
                     return;
                 }
                 if this.providers_open {
-                    this.providers_open = false;
+                    this.close_providers(cx);
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 if this.mods.is_some() && (this.menu || this.downloads_open) {

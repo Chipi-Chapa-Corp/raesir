@@ -504,6 +504,10 @@ pub fn hydrate_install_actions(report: &mut Report) {
             if !crate::actions::can_install(game) {
                 game.install = None;
             }
+        } else if game.store == "gog" {
+            if !crate::actions::can_install(game) {
+                game.install = None;
+            }
         } else if game.store != "xbox" || !crate::actions::can_install(game) {
             game.install = None;
         }

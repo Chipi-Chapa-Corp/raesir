@@ -246,6 +246,64 @@ fn requirement_text(s: &str) -> String {
         .join("\n")
 }
 
+pub(super) fn gog(client: &Client, game: &LibraryGame, out: &mut Details) -> Result<(), String> {
+    if !game.id.bytes().all(|b| b.is_ascii_digit()) || game.id.is_empty() {
+        return Err("Invalid GOG product ID".into());
+    }
+    let url = format!(
+        "https://api.gog.com/products/{}?expand=description,screenshots",
+        game.id
+    );
+    let data = get_json(client, &url)?;
+    out.sources.push("GOG".into());
+    let full = text(&data["description"], "full");
+    let lead = text(&data["description"], "lead");
+    if !full.is_empty() {
+        out.description_html = Some(full.clone());
+        out.description = clean(&full);
+    } else if !lead.is_empty() {
+        out.description_html = Some(lead.clone());
+        out.description = clean(&lead);
+    }
+    let released = text(&data, "release_date");
+    if !released.is_empty() {
+        out.released = released;
+    }
+    if let Some(bg) = data["images"]["background"].as_str().filter(|s| !s.is_empty()) {
+        let url = if let Some(rest) = bg.strip_prefix("//") {
+            format!("https://{rest}")
+        } else {
+            bg.to_owned()
+        };
+        out.media.push(Media {
+            url: url.clone(),
+            preview: url,
+            title: "Background".into(),
+            video: false,
+        });
+    }
+    for shot in array(&data, "screenshots").iter().take(16) {
+        let best = shot["formatted_images"]
+            .as_array()
+            .and_then(|imgs| {
+                imgs.iter()
+                    .find(|i| i["formatter_name"].as_str() == Some("ggvgm_2x"))
+                    .or_else(|| imgs.first())
+            })
+            .and_then(|i| i["image_url"].as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(url) = best {
+            out.media.push(Media {
+                url: url.to_owned(),
+                preview: url.to_owned(),
+                title: "Screenshot".into(),
+                video: false,
+            });
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn xbox(client: &Client, game: &LibraryGame, out: &mut Details) -> Result<(), String> {
     if game.id.len() != 12 {
         return Err("This Xbox entry has no Microsoft Store product ID".into());

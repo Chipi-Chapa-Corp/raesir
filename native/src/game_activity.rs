@@ -205,6 +205,8 @@ impl Launcher {
     }
 
     pub(crate) fn refresh_game_activity(&mut self, cx: &mut Context<Self>) {
+        let active: std::collections::HashSet<String> = self.game_activity.keys().cloned().collect();
+        self.backend.sync_comet_sessions(&active);
         if let Some(details) = &self.details {
             details.update(cx, |page, cx| page.update_play_button(self, cx));
         }

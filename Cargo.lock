@@ -5760,8 +5760,11 @@ dependencies = [
 name = "raesir-backend"
 version = "0.2.0"
 dependencies = [
+ "aes 0.8.4",
  "base64 0.22.1",
  "bbscope",
+ "cbc",
+ "cc",
  "chrono",
  "fomod-oxide",
  "keyring",

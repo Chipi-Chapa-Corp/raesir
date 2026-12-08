@@ -142,12 +142,16 @@ pub fn write_json(path: &Path, data: &impl Serialize) -> Result<(), String> {
 }
 
 pub fn scan_and_save(dir: &Path, options: &ScanOptions) -> Report {
+    let mut options = options.clone();
+    if options.data_dir.is_none() {
+        options.data_dir = Some(dir.to_string_lossy().into_owned());
+    }
     let mut warnings = Vec::new();
     let owned = load::<OwnedLibrary>(&dir.join("owned.json"), &mut warnings).unwrap_or_default();
     let previous = load::<Report>(&dir.join("inventory.json"), &mut warnings);
     let online = load::<Vec<EpicOnlineLibrary>>(&dir.join("epic-owned.json"), &mut warnings)
         .unwrap_or_default();
-    let mut report = inventory::scan(options, &owned, &online, previous.as_ref());
+    let mut report = inventory::scan(&options, &owned, &online, previous.as_ref());
     crate::xbox_store::refresh(dir, &mut report);
     crate::game_pass::load(dir, &mut report);
     crate::sideload::hydrate_catalog(dir, &mut report.catalog);

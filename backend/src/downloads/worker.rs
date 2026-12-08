@@ -24,6 +24,9 @@ pub(super) fn recover_transfer_counters(
     match completion {
         Completion::Ferestre { .. } => update_ferestre_progress(&log, &mut latest),
         Completion::FerestreRuntime { cache, .. } => runtime_progress(cache, &log, &mut latest),
+        Completion::Gog { .. } => {
+            update_gog_progress(&log, &mut latest);
+        }
         Completion::Legendary { .. } => {
             update_simple_progress(&log, &mut latest);
         }
@@ -208,12 +211,41 @@ fn run_inner(dir: &Path) -> Result<(), String> {
             } else if ferestre_game {
                 update_ferestre_progress(&text, &mut progress);
                 ferestre_error = ferestre_failure(&text).or(ferestre_error);
+            } else if matches!(request.completion, Completion::Gog { .. }) {
+                update_gog_progress(&text, &mut progress);
             } else {
                 update_simple_progress(&text, &mut progress);
             }
         }
         if let Some(status) = status {
             let extracting = progress.phase == Phase::Installing;
+            if status.success()
+                && let Completion::Gog {
+                    data,
+                    app_name,
+                    install_dir,
+                    platform,
+                    language,
+                    version_etag,
+                    build_id,
+                } = &request.completion
+                && install_dir.is_dir()
+            {
+                let mut entry = crate::gog::get_installed(data, app_name).unwrap_or_else(|| {
+                    crate::gog::GogInstalled {
+                        app_name: app_name.clone(),
+                        ..Default::default()
+                    }
+                });
+                entry.platform = platform.clone();
+                entry.install_path = install_dir.to_string_lossy().into_owned();
+                entry.version = request.version.clone();
+                entry.language = language.clone();
+                entry.version_etag = version_etag.clone();
+                entry.build_id = build_id.clone();
+                let _ = crate::gog::upsert_installed(data, entry);
+                crate::gog::forget_update(data, app_name);
+            }
             progress.phase = if status.success()
                 && request
                     .completion
@@ -271,6 +303,16 @@ fn run_inner(dir: &Path) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(400));
     }
     Ok(())
+}
+
+fn update_gog_progress(log: &str, progress: &mut Progress) -> bool {
+    if let Some((percent, bytes)) = crate::gog::parse_gogdl_progress(log) {
+        progress.percent = Some(percent.min(99));
+        progress.downloaded_bytes = bytes;
+        true
+    } else {
+        update_simple_progress(log, progress)
+    }
 }
 
 fn update_simple_progress(log: &str, progress: &mut Progress) -> bool {

@@ -6,6 +6,84 @@ use raesir_backend::{
     player_stats::{Achievement, PlayerStats},
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum AchievementRow {
+    SectionHeader {
+        title: String,
+        unlocked: usize,
+        total: usize,
+        is_dlc: bool,
+    },
+    Item(usize),
+    HiddenToggle(usize),
+}
+
+impl AchievementRow {
+    fn item_index(&self) -> Option<usize> {
+        match *self {
+            Self::Item(i) => Some(i),
+            Self::SectionHeader { .. } | Self::HiddenToggle(_) => None,
+        }
+    }
+}
+
+fn build_achievement_rows(stats: &PlayerStats, hidden_expanded: bool) -> Vec<AchievementRow> {
+    let ordered = stats.by_progress();
+    let mut visible = Vec::with_capacity(ordered.len());
+    let mut hidden = Vec::new();
+    for i in ordered {
+        if stats.achievements[i].concealed() {
+            hidden.push(i);
+        } else {
+            visible.push(i);
+        }
+    }
+    let sections = stats.sections(&visible);
+    let mut rows = Vec::with_capacity(visible.len() + sections.len() + hidden.len() + 1);
+    if sections.is_empty() {
+        rows.extend(visible.into_iter().map(AchievementRow::Item));
+    } else {
+        for section in sections {
+            let title = section
+                .group
+                .map(|g| {
+                    if g.name.trim().is_empty() {
+                        format!("Group {}", g.id)
+                    } else {
+                        g.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "Other".into());
+            let unlocked = section
+                .indices
+                .iter()
+                .filter(|&&i| stats.achievements.get(i).is_some_and(|a| a.unlocked))
+                .count();
+            let total = section.indices.len();
+            let is_dlc = section.group.is_some_and(|g| {
+                g.dlc_app_id.is_some()
+                    || (g.id.len() == 3
+                        && g.id.bytes().all(|b| b.is_ascii_digit())
+                        && g.id != "000")
+            });
+            rows.push(AchievementRow::SectionHeader {
+                title,
+                unlocked,
+                total,
+                is_dlc,
+            });
+            rows.extend(section.indices.into_iter().map(AchievementRow::Item));
+        }
+    }
+    if !hidden.is_empty() {
+        rows.push(AchievementRow::HiddenToggle(hidden.len()));
+        if hidden_expanded {
+            rows.extend(hidden.into_iter().map(AchievementRow::Item));
+        }
+    }
+    rows
+}
+
 fn hours(seconds: u64) -> String {
     if seconds < 3600 {
         return format!("Played {}", format_duration(seconds));
@@ -65,7 +143,16 @@ fn stats_panel() -> Div {
 }
 fn status(a: &Achievement) -> String {
     let mut parts = Vec::new();
+    if let Some(grade) = a.grade {
+        parts.push(grade.label().to_owned());
+    }
+    if let Some(points) = a.points.filter(|&p| p > 0) {
+        parts.push(format!("{points} pts"));
+    }
     if a.unlocked {
+        if a.hardcore {
+            parts.push("Hardcore".to_owned());
+        }
         if let Some(date) = a.unlocked_at {
             let date = raesir_backend::details::display_date(&date.to_string());
             if !date.is_empty() {
@@ -272,30 +359,19 @@ impl DetailsPage {
             .and_then(|s| {
                 self.achievement_order
                     .get(top.item_ix)
-                    .and_then(|&i| s.achievements.get(i))
+                    .and_then(AchievementRow::item_index)
+                    .and_then(|i| s.achievements.get(i))
             })
             .map(|a| a.id.clone());
-        self.achievement_order = stats.by_progress();
-        let hidden: Vec<_> = self
-            .achievement_order
-            .iter()
-            .copied()
-            .filter(|&i| stats.achievements[i].concealed())
-            .collect();
-        self.achievement_order
-            .retain(|&i| !stats.achievements[i].concealed());
-        if !hidden.is_empty() {
-            self.achievement_order.push(usize::MAX);
-            if self.hidden_achievements_expanded {
-                self.achievement_order.extend(hidden);
-            }
-        }
+        self.achievement_order = build_achievement_rows(&stats, self.hidden_achievements_expanded);
         self.achievement_rows
             .reset_with_uniform_height(self.achievement_order.len(), px(self.backend.zoom() * 9.));
         if let Some(index) = anchor.and_then(|id| {
-            self.achievement_order
-                .iter()
-                .position(|&i| stats.achievements.get(i).is_some_and(|a| a.id == id))
+            self.achievement_order.iter().position(|row| {
+                row.item_index()
+                    .and_then(|i| stats.achievements.get(i))
+                    .is_some_and(|a| a.id == id)
+            })
         }) {
             self.achievement_rows.scroll_to(ListOffset {
                 item_ix: index,
@@ -584,33 +660,78 @@ impl DetailsPage {
         let Some(stats) = self.stats.clone() else {
             return div().into_any_element();
         };
-        if self.achievement_order.get(index) == Some(&usize::MAX) {
-            let count = stats.achievements.iter().filter(|a| a.concealed()).count();
-            return div()
-                .px(rems(1.25))
-                .pb(rems(0.75))
-                .child(
-                    text_button(
-                        "hidden-achievements",
-                        format!("{count} hidden achievements"),
+        let Some(row) = self.achievement_order.get(index).cloned() else {
+            return div().into_any_element();
+        };
+        let item_index = match row {
+            AchievementRow::SectionHeader {
+                title,
+                unlocked,
+                total,
+                is_dlc,
+            } => {
+                return div()
+                    .px(rems(1.5))
+                    .pt(if index == 0 { rems(0.2) } else { rems(0.85) })
+                    .pb(rems(0.45))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.5))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.45))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(rems(0.95))
+                                    .text_color(rgb(0xd7e3dd))
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .when(is_dlc, |d| {
+                                d.child(
+                                    div()
+                                        .px(rems(0.4))
+                                        .py(rems(0.08))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffff16))
+                                        .text_size(rems(0.75))
+                                        .text_color(rgb(0xb4c0ba))
+                                        .child("DLC"),
+                                )
+                            }),
                     )
-                    .child(icon(if self.hidden_achievements_expanded {
-                        "collapse"
-                    } else {
-                        "next"
-                    }))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hidden_achievements_expanded = !this.hidden_achievements_expanded;
-                        this.set_stats(stats.clone(), cx);
-                    })),
-                )
-                .into_any_element();
-        }
-        let Some(a) = self
-            .achievement_order
-            .get(index)
-            .and_then(|&i| stats.achievements.get(i))
-        else {
+                    .child(muted(format!("{unlocked} / {total}")))
+                    .into_any_element();
+            }
+            AchievementRow::HiddenToggle(count) => {
+                return div()
+                    .px(rems(1.25))
+                    .pb(rems(0.75))
+                    .child(
+                        text_button(
+                            "hidden-achievements",
+                            format!("{count} hidden achievements"),
+                        )
+                        .child(icon(if self.hidden_achievements_expanded {
+                            "collapse"
+                        } else {
+                            "next"
+                        }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.hidden_achievements_expanded = !this.hidden_achievements_expanded;
+                            this.set_stats(stats.clone(), cx);
+                        })),
+                    )
+                    .into_any_element();
+            }
+            AchievementRow::Item(i) => i,
+        };
+        let Some(a) = stats.achievements.get(item_index) else {
             return div().into_any_element();
         };
         self.image(&a.icon, cx);
@@ -1263,4 +1384,94 @@ fn playtime_sparkline(history: &GameSessionHistory) -> Div {
                 .child(axis_mid)
                 .child(axis_end),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AchievementRow, build_achievement_rows, status};
+    use raesir_backend::player_stats::{Achievement, AchievementGroup, PlayerStats, TrophyGrade};
+
+    fn ach(id: &str, unlocked: bool, group: Option<&str>) -> Achievement {
+        Achievement {
+            id: id.into(),
+            name: id.into(),
+            unlocked,
+            group: group.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn flat_list_when_zero_or_single_group_and_sectioned_when_multiple_groups() {
+        let flat = PlayerStats {
+            achievements: vec![ach("a", true, None), ach("b", false, None)],
+            ..Default::default()
+        };
+        let rows = build_achievement_rows(&flat, false);
+        assert!(rows.iter().all(|r| matches!(r, AchievementRow::Item(_))));
+        assert_eq!(rows.len(), 2);
+
+        let grouped = PlayerStats {
+            groups: vec![
+                AchievementGroup {
+                    id: "000".into(),
+                    name: "Base Game".into(),
+                    order: Some(0),
+                    dlc_app_id: None,
+                    archived: false,
+                },
+                AchievementGroup {
+                    id: "001".into(),
+                    name: "Expansion".into(),
+                    order: Some(1),
+                    dlc_app_id: Some(999),
+                    archived: false,
+                },
+            ],
+            achievements: vec![
+                ach("base_1", true, Some("000")),
+                ach("dlc_1", false, Some("001")),
+                Achievement {
+                    hidden: true,
+                    ..ach("secret", false, Some("001"))
+                },
+            ],
+            ..Default::default()
+        };
+        let collapsed = build_achievement_rows(&grouped, false);
+        assert_eq!(
+            collapsed,
+            vec![
+                AchievementRow::SectionHeader {
+                    title: "Base Game".into(),
+                    unlocked: 1,
+                    total: 1,
+                    is_dlc: false,
+                },
+                AchievementRow::Item(0),
+                AchievementRow::SectionHeader {
+                    title: "Expansion".into(),
+                    unlocked: 0,
+                    total: 1,
+                    is_dlc: true,
+                },
+                AchievementRow::Item(1),
+                AchievementRow::HiddenToggle(1),
+            ]
+        );
+        let expanded = build_achievement_rows(&grouped, true);
+        assert_eq!(expanded.last(), Some(&AchievementRow::Item(2)));
+    }
+
+    #[test]
+    fn status_line_formats_grade_points_and_hardcore() {
+        let mut a = ach("t1", true, None);
+        a.grade = Some(TrophyGrade::Platinum);
+        a.points = Some(25);
+        a.hardcore = true;
+        let line = status(&a);
+        assert!(line.contains("Platinum"));
+        assert!(line.contains("25 pts"));
+        assert!(line.contains("Hardcore"));
+    }
 }

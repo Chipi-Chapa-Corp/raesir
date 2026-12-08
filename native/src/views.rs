@@ -833,6 +833,10 @@ impl Launcher {
                     "Uninstall Epic Games Launcher v2?".into(),
                     "Removes the Epic Games Launcher v2 AppImage installed by Raesir. Your Epic games and sign-in data are kept.".into(),
                 ),
+                raesir_backend::providers::ProviderId::Gog => (
+                    "Uninstall GOG tools?".into(),
+                    "Removes gogdl and Comet installed by Raesir. Your GOG games and sign-in data are kept.".into(),
+                ),
                 other => (
                     format!("Uninstall {}?", other.label()),
                     "Removes the client installed by Raesir.".into(),

@@ -39,6 +39,8 @@ thunderstore-engine = "=0.3.0"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 base64 = "0.22"
 sha2 = "0.10"
+aes = "0.8"
+cbc = "0.1"
 uuid = { version = "1", features = ["v4"] }
 lz4_flex = "0.14"
 minisign-verify = "0.3"
@@ -58,3 +60,6 @@ windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[build-dependencies]
+cc = "1"

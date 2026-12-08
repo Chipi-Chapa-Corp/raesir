@@ -207,7 +207,10 @@ pub fn can_install(game: &LibraryGame) -> bool {
                 ActionTarget::Steam { .. } => game.store == "steam",
                 ActionTarget::Command { .. } => matches!(
                     (game.store.as_str(), action.client.as_str()),
-                    ("epic", "Legendary") | ("epic_v2", "Epic v2") | ("xbox", "Ferestre")
+                    ("epic", "Legendary")
+                        | ("epic_v2", "Epic v2")
+                        | ("gog", "GOG" | "gogdl")
+                        | ("xbox", "Ferestre")
                 ),
                 ActionTarget::Url { .. } => false,
             })
@@ -220,7 +223,7 @@ pub(crate) fn background_uninstall(game: &LibraryGame) -> bool {
             ActionTarget::Steam { .. } => game.store == "steam",
             ActionTarget::Command { .. } => matches!(
                 (game.store.as_str(), action.client.as_str()),
-                ("epic", "Legendary") | ("xbox", "Ferestre" | "Xbox")
+                ("epic", "Legendary") | ("gog", "GOG" | "gogdl") | ("xbox", "Ferestre" | "Xbox")
             ),
             ActionTarget::Url { .. } => false,
         })
