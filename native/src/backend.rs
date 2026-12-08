@@ -26,6 +26,10 @@ pub struct Backend {
     pub cache: PathBuf,
     mod_manager: raesir_backend::mods::Manager,
     mod_launches: Mutex<Vec<raesir_backend::mods::LaunchTask>>,
+    proton: raesir_backend::proton::ProtonManager,
+    mangohud: raesir_backend::mangohud::MangoHudStore,
+    tuning: raesir_backend::launch_tuning::TuningStore,
+    last_diagnostic: Mutex<Option<raesir_backend::diagnostics::DiagnosticReport>>,
     fixture: Option<PathBuf>,
     report: RwLock<Option<Arc<Report>>>,
     achievement_icons: Mutex<HashMap<String, Arc<gpui::RenderImage>>>,
@@ -122,6 +126,9 @@ impl Backend {
                 storage::application_dir(&dirs::cache_dir().expect("user cache directory"))
             });
         let mod_manager = raesir_backend::mods::Manager::new(&data, &cache);
+        let proton = raesir_backend::proton::ProtonManager::new(&data);
+        let mangohud = raesir_backend::mangohud::MangoHudStore::new(&data);
+        let tuning = raesir_backend::launch_tuning::TuningStore::new(&data);
         let downloads = raesir_backend::downloads::Manager::new(&data);
         let client_downloads = raesir_backend::client_downloads::Manager::new(&data);
         let epic_v2_downloads = raesir_backend::epic_v2::downloads::Manager::new(&data);
@@ -130,6 +137,10 @@ impl Backend {
             cache,
             mod_manager,
             mod_launches: Mutex::new(Vec::new()),
+            proton,
+            mangohud,
+            tuning,
+            last_diagnostic: Mutex::new(None),
             fixture: std::env::var_os("RAESIR_LIBRARY_FIXTURE").map(PathBuf::from),
             report: RwLock::new(None),
             achievement_icons: Mutex::new(HashMap::new()),
@@ -481,7 +492,14 @@ impl Backend {
             // Keep plugin lists in step even when the game starts without a loader.
             self.mod_manager.activate_modde(game);
             if game.store == "steam" {
-                let args = self.mod_manager.vanilla_args(game)?;
+                let mut args = self.mod_manager.vanilla_args(game)?;
+                let tuning = self.tuning.get(key);
+                args.extend(raesir_backend::launch_tuning::parse_launch_args(
+                    &tuning.launch_args,
+                ));
+                if let Some(script) = tuning.pre_launch_script.as_deref() {
+                    raesir_backend::launch_tuning::run_script(script, &tuning.env_vars)?;
+                }
                 if !args.is_empty() {
                     return actions::launch_with_args(&report, key, &args);
                 }
@@ -586,7 +604,409 @@ impl Backend {
                 .map_err(|error| format!("Couldn't uninstall {title}: {error}"))?;
             return Ok(format!("Uninstalled {title}"));
         }
+        if kind == "launch" && matches!(action.target, ActionTarget::Command { .. }) {
+            let game = report
+                .catalog
+                .iter()
+                .find(|g| g.key == key)
+                .ok_or("Game is no longer in the library")?;
+            return self.launch_tuned_command(game, &action);
+        }
         actions::perform(&report, key, kind)
+    }
+
+    fn launch_tuned_command(
+        &self,
+        game: &LibraryGame,
+        action: &GameAction,
+    ) -> Result<String, String> {
+        let tuning = self.tuning.get(&game.key);
+        if let Some(script) = tuning.pre_launch_script.as_deref() {
+            raesir_backend::launch_tuning::run_script(script, &tuning.env_vars)?;
+        }
+        let tools = raesir_backend::launch_tuning::ToolAvailability::probe();
+        let prepared = raesir_backend::launch_tuning::apply_tuning(
+            &action.target,
+            game,
+            &tuning,
+            &self.data,
+            &self.cache,
+            &self.proton,
+            &self.mangohud,
+            &tools,
+        )?;
+        let outcome = actions::launch_monitored(
+            &prepared.target,
+            &prepared.log_path,
+            std::time::Duration::from_secs(raesir_backend::diagnostics::FAST_EXIT_SECS),
+            &tuning.companions,
+            tuning.post_launch_script.clone(),
+        )?;
+        if let actions::MonitoredLaunch::FastExit {
+            exit_code,
+            elapsed_ms,
+            log,
+        } = outcome
+        {
+            let report = raesir_backend::launch_tuning::build_diagnostic_report(
+                game,
+                &tuning,
+                prepared.run_kind,
+                prepared.prefix.as_deref(),
+                prepared.exe.as_deref(),
+                exit_code,
+                elapsed_ms,
+                log,
+                Some(prepared.log_path),
+                &self.cache,
+            );
+            let failed = exit_code.is_some_and(|code| code != 0) || !report.findings.is_empty();
+            if failed {
+                *lock(&self.last_diagnostic) = Some(report);
+                return Err("LAUNCH_DIAGNOSTIC".into());
+            }
+        }
+        Ok(action
+            .note
+            .clone()
+            .unwrap_or_else(|| format!("Sent to {}", raesir_backend::catalog::client_label(&action.client))))
+    }
+
+    pub fn take_last_diagnostic(&self) -> Option<raesir_backend::diagnostics::DiagnosticReport> {
+        lock(&self.last_diagnostic).take()
+    }
+
+    pub fn diagnose_quick_exit(
+        &self,
+        game: &LibraryGame,
+        elapsed_ms: u64,
+    ) -> Option<raesir_backend::diagnostics::DiagnosticReport> {
+        if elapsed_ms >= raesir_backend::diagnostics::FAST_EXIT_SECS * 1000 {
+            return None;
+        }
+        let tuning = self.tuning.get(&game.key);
+        let log_path = raesir_backend::launch_tuning::launch_log_path(&self.cache, &game.key);
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let exe = raesir_backend::launch_tuning::detect_game_executable(game);
+        let prefix = self.game_prefix(game, &tuning);
+        let run_kind = if Os::host() == Os::Linux && exe.is_some() {
+            raesir_backend::diagnostics::RunKind::Proton
+        } else {
+            raesir_backend::diagnostics::RunKind::Native
+        };
+        let report = raesir_backend::launch_tuning::build_diagnostic_report(
+            game,
+            &tuning,
+            run_kind,
+            prefix.exists().then_some(prefix.as_path()),
+            exe.as_deref(),
+            None,
+            elapsed_ms,
+            log,
+            log_path.is_file().then_some(log_path),
+            &self.cache,
+        );
+        (!report.findings.is_empty()).then_some(report)
+    }
+
+    pub fn apply_diagnostic_fix(
+        &self,
+        report: &raesir_backend::diagnostics::DiagnosticReport,
+        fix: &raesir_backend::diagnostics::DiagnosticFix,
+    ) -> Result<String, String> {
+        use raesir_backend::diagnostics::DiagnosticFix;
+        match fix {
+            DiagnosticFix::InstallWinetricks { verbs } => {
+                let latest = self.latest_report().ok_or("Library is not ready")?;
+                let game = latest
+                    .catalog
+                    .iter()
+                    .find(|g| g.key == report.game_key)
+                    .ok_or("Game is no longer in the library")?;
+                let tuning = self.tuning.get(&game.key);
+                let build = self
+                    .proton
+                    .resolve_build(tuning.runner.as_deref())
+                    .ok_or("No Proton or Wine build available to run winetricks")?;
+                let prefix = self.game_prefix(game, &tuning);
+                let cmd = raesir_backend::proton::prefixes::build_winetricks_command(
+                    &build, &prefix, verbs, true,
+                )?;
+                actions::run_to_completion(&cmd)?;
+                Ok(format!("Installed {}", verbs.join(", ")))
+            }
+            DiagnosticFix::UseProton => {
+                let default_proton = self
+                    .proton
+                    .installed_builds()
+                    .into_iter()
+                    .find(|b| b.kind == raesir_backend::proton::RunnerKind::Proton)
+                    .ok_or("No Proton build installed. Install one from Settings → Proton.")?;
+                self.tuning.update(&report.game_key, |t| {
+                    t.runner = Some(default_proton.name.clone());
+                })?;
+                Ok(format!("Switched runner to {}", default_proton.name))
+            }
+            DiagnosticFix::RaiseMaxMapCount => {
+                raesir_backend::diagnostics::apply_raise_max_map_count()
+            }
+            DiagnosticFix::DisableEsync => {
+                self.tuning.update(&report.game_key, |t| {
+                    t.env_vars.insert("PROTON_NO_ESYNC".into(), "1".into());
+                    t.env_vars.insert("WINEESYNC".into(), "0".into());
+                })?;
+                Ok("Disabled esync for this game".into())
+            }
+            DiagnosticFix::KillWineserver => {
+                let latest = self.latest_report().ok_or("Library is not ready")?;
+                let game = latest
+                    .catalog
+                    .iter()
+                    .find(|g| g.key == report.game_key)
+                    .ok_or("Game is no longer in the library")?;
+                let tuning = self.tuning.get(&game.key);
+                let prefix = self.game_prefix(game, &tuning);
+                let build = self.proton.resolve_build(tuning.runner.as_deref());
+                let server = build
+                    .as_ref()
+                    .and_then(raesir_backend::proton::prefixes::wineserver_for_build)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .or_else(|| raesir_backend::discovery::program("wineserver"))
+                    .ok_or("Could not find wineserver")?;
+                let target = ActionTarget::Command {
+                    program: server,
+                    args: vec!["-k".into()],
+                    env: std::collections::BTreeMap::from([(
+                        "WINEPREFIX".into(),
+                        prefix.to_string_lossy().into_owned(),
+                    )]),
+                    cwd: None,
+                };
+                let _ = actions::run_to_completion(&target);
+                Ok("Stopped stale wineserver".into())
+            }
+            DiagnosticFix::DisableSandbox => {
+                self.tuning.update(&report.game_key, |t| {
+                    t.sandbox.enabled = false;
+                })?;
+                Ok("Disabled bubblewrap sandbox for this game".into())
+            }
+            DiagnosticFix::DisableReShade => {
+                self.tuning.update(&report.game_key, |t| {
+                    t.reshade.enabled = false;
+                })?;
+                Ok("Disabled ReShade for this game".into())
+            }
+        }
+    }
+
+    pub fn proton_config(&self) -> raesir_backend::proton::ProtonConfig {
+        self.proton.config()
+    }
+
+    pub fn set_proton_auto_update_latest(&self, enabled: bool) -> Result<(), String> {
+        self.proton.set_auto_update_latest(enabled)
+    }
+
+    pub fn set_default_proton(&self, name: Option<String>) -> Result<(), String> {
+        self.proton.set_default_proton(name)
+    }
+
+    pub fn installed_proton_builds(&self) -> Vec<raesir_backend::proton::InstalledBuild> {
+        self.proton.installed_builds()
+    }
+
+    pub fn fetch_proton_releases(
+        &self,
+        source: raesir_backend::proton::ProtonSource,
+        force: bool,
+    ) -> Result<Vec<raesir_backend::proton::ProtonRelease>, String> {
+        self.proton.fetch_releases(source, force)
+    }
+
+    pub fn cached_proton_releases(
+        &self,
+        source: raesir_backend::proton::ProtonSource,
+    ) -> Option<Vec<raesir_backend::proton::ProtonRelease>> {
+        self.proton.cached_releases(source)
+    }
+
+    pub fn active_proton_installs(&self) -> Vec<raesir_backend::proton::ActiveInstall> {
+        self.proton.active_installs()
+    }
+
+    pub fn install_proton_release(
+        &self,
+        release: &raesir_backend::proton::ProtonRelease,
+    ) -> Result<PathBuf, String> {
+        self.proton.install_release(release)
+    }
+
+    pub fn cancel_proton_install(&self, version: &str) {
+        self.proton.cancel_install(version);
+    }
+
+    pub fn remove_proton_build(&self, version: &str) -> Result<(), String> {
+        self.proton.remove_build(version)
+    }
+
+    pub fn has_proton_update(&self, release: &raesir_backend::proton::ProtonRelease) -> bool {
+        self.proton.has_update(release)
+    }
+
+    pub fn auto_update_latest_proton(&self) -> Result<Vec<String>, String> {
+        if self.fixture.is_some() || std::env::var_os("RAESIR_DISABLE_NETWORK").is_some() {
+            return Ok(Vec::new());
+        }
+        self.proton.auto_update_latest()
+    }
+
+    pub fn mangohud_config(&self) -> raesir_backend::mangohud::MangoHudConfig {
+        self.mangohud.config()
+    }
+
+    pub fn set_mangohud_config(
+        &self,
+        cfg: raesir_backend::mangohud::MangoHudConfig,
+    ) -> Result<(), String> {
+        self.mangohud.set_config(cfg)
+    }
+
+    pub fn mangohud_available(&self) -> bool {
+        raesir_backend::mangohud::available()
+    }
+
+    pub fn game_tuning(&self, key: &str) -> raesir_backend::launch_tuning::GameTuning {
+        self.tuning.get(key)
+    }
+
+    pub fn set_game_tuning(
+        &self,
+        key: &str,
+        tuning: raesir_backend::launch_tuning::GameTuning,
+    ) -> Result<(), String> {
+        self.tuning.set(key, tuning)
+    }
+
+    pub fn detected_gpus(&self) -> Vec<raesir_backend::launch_tuning::gpu::DetectedGpu> {
+        raesir_backend::launch_tuning::gpu::detect_gpus()
+    }
+
+    pub fn resolved_umu_id(
+        &self,
+        game: &LibraryGame,
+        user_override: Option<&str>,
+    ) -> Option<raesir_backend::launch_tuning::umu::ResolvedUmu> {
+        let db = raesir_backend::launch_tuning::umu::load_cached(&self.cache);
+        raesir_backend::launch_tuning::umu::resolve(
+            &db,
+            &game.store,
+            &game.id,
+            &game.title,
+            user_override,
+        )
+    }
+
+    pub fn inspect_reshade(
+        &self,
+        game: &LibraryGame,
+        cfg: &raesir_backend::launch_tuning::reshade::ReShadeConfig,
+    ) -> raesir_backend::launch_tuning::reshade::ReShadeInspection {
+        let exe = raesir_backend::launch_tuning::detect_game_executable(game);
+        let dir = raesir_backend::launch_tuning::local_install_dir(game);
+        let db = raesir_backend::diagnostics::anticheat::load_cached(&self.cache);
+        raesir_backend::launch_tuning::reshade::inspect_game(
+            exe.as_deref(),
+            dir.as_deref(),
+            &game.store,
+            &game.id,
+            &game.title,
+            &db,
+            cfg,
+        )
+    }
+
+    pub fn refresh_compatibility_databases(&self) {
+        if self.fixture.is_some() || std::env::var_os("RAESIR_DISABLE_NETWORK").is_some() {
+            return;
+        }
+        let _ = raesir_backend::launch_tuning::umu::refresh_cache_if_needed(&self.cache);
+        let _ = raesir_backend::diagnostics::anticheat::refresh_cache_if_needed(&self.cache);
+    }
+
+    pub fn game_prefix(
+        &self,
+        game: &LibraryGame,
+        tuning: &raesir_backend::launch_tuning::GameTuning,
+    ) -> PathBuf {
+        if let Some(custom) = tuning
+            .wine_prefix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return PathBuf::from(custom);
+        }
+        if let Some(action) = &game.launch
+            && let ActionTarget::Command { env, .. } = &action.target
+            && let Some(existing) = env
+                .get("WINEPREFIX")
+                .or_else(|| env.get("STEAM_COMPAT_DATA_PATH"))
+        {
+            return PathBuf::from(existing);
+        }
+        raesir_backend::proton::prefixes::default_prefix_for_game(&self.data, &game.key)
+    }
+
+    pub fn run_winecfg(&self, game: &LibraryGame) -> Result<(), String> {
+        let tuning = self.tuning.get(&game.key);
+        let build = self
+            .proton
+            .resolve_build(tuning.runner.as_deref())
+            .ok_or("No Proton or Wine build available")?;
+        let prefix = self.game_prefix(game, &tuning);
+        let umu_id = self
+            .resolved_umu_id(game, tuning.umu_game_id.as_deref())
+            .map(|r| r.id);
+        let cmd = raesir_backend::proton::prefixes::build_winecfg_command(
+            &build,
+            &prefix,
+            umu_id.as_deref(),
+        );
+        actions::dispatch(&cmd)
+    }
+
+    pub fn run_winetricks(&self, game: &LibraryGame, verbs: &[String]) -> Result<(), String> {
+        let tuning = self.tuning.get(&game.key);
+        let build = self
+            .proton
+            .resolve_build(tuning.runner.as_deref())
+            .ok_or("No Proton or Wine build available")?;
+        let prefix = self.game_prefix(game, &tuning);
+        let cmd = raesir_backend::proton::prefixes::build_winetricks_command(
+            &build, &prefix, verbs, false,
+        )?;
+        actions::dispatch(&cmd)
+    }
+
+    pub fn run_prefix_exe(&self, game: &LibraryGame, exe: &Path) -> Result<(), String> {
+        let tuning = self.tuning.get(&game.key);
+        let build = self
+            .proton
+            .resolve_build(tuning.runner.as_deref())
+            .ok_or("No Proton or Wine build available")?;
+        let prefix = self.game_prefix(game, &tuning);
+        let umu_id = self
+            .resolved_umu_id(game, tuning.umu_game_id.as_deref())
+            .map(|r| r.id);
+        let cmd = raesir_backend::proton::prefixes::build_prefix_exe_command(
+            &build,
+            &prefix,
+            exe,
+            &[],
+            umu_id.as_deref(),
+        );
+        actions::dispatch(&cmd)
     }
 
     pub(crate) fn quit_game(
@@ -2324,6 +2744,9 @@ mod tests {
         backend.data = dir.join("data");
         backend.cache = dir.join("cache");
         backend.mod_manager = raesir_backend::mods::Manager::new(&backend.data, &backend.cache);
+        backend.proton = raesir_backend::proton::ProtonManager::with_system_scan(&backend.data, false);
+        backend.mangohud = raesir_backend::mangohud::MangoHudStore::new(&backend.data);
+        backend.tuning = raesir_backend::launch_tuning::TuningStore::new(&backend.data);
         backend.downloads = raesir_backend::downloads::Manager::new(&backend.data);
         backend.client_downloads = raesir_backend::client_downloads::Manager::new(&backend.data);
         backend.epic_v2_downloads =
@@ -2602,5 +3025,72 @@ mod tests {
         assert!(!image.as_bytes(0).unwrap().is_empty());
         let again = crate::artwork::load(&backend, &game).unwrap();
         assert_eq!(ready.card.as_bytes(0), again.card.as_bytes(0));
+    }
+
+    #[test]
+    fn proton_mangohud_tuning_and_diagnostic_fixes_integrate_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fixture(dir.path());
+
+        backend.set_proton_auto_update_latest(false).unwrap();
+        backend
+            .set_default_proton(Some("GE-Proton-latest".into()))
+            .unwrap();
+        let reopened = fixture(dir.path());
+        assert!(!reopened.proton_config().auto_update_latest);
+        assert_eq!(
+            reopened.proton_config().default_proton.as_deref(),
+            Some("GE-Proton-latest")
+        );
+
+        let mut mh = backend.mangohud_config();
+        mh.enabled = true;
+        mh.fps_limit = Some(120);
+        backend.set_mangohud_config(mh).unwrap();
+        let reopened = fixture(dir.path());
+        assert!(reopened.mangohud_config().enabled);
+        assert_eq!(reopened.mangohud_config().fps_limit, Some(120));
+        assert!(backend.data.join("mangohud/global.conf").is_file());
+
+        let mut tuning = backend.game_tuning("steam:42");
+        tuning.sandbox.enabled = true;
+        tuning.reshade.enabled = true;
+        backend.set_game_tuning("steam:42", tuning).unwrap();
+
+        let report = raesir_backend::diagnostics::DiagnosticReport {
+            game_key: "steam:42".into(),
+            game_title: "Test".into(),
+            exit_code: Some(1),
+            elapsed_ms: 800,
+            log_path: None,
+            log_excerpt: String::new(),
+            findings: vec![],
+        };
+        backend
+            .apply_diagnostic_fix(
+                &report,
+                &raesir_backend::diagnostics::DiagnosticFix::DisableSandbox,
+            )
+            .unwrap();
+        backend
+            .apply_diagnostic_fix(
+                &report,
+                &raesir_backend::diagnostics::DiagnosticFix::DisableReShade,
+            )
+            .unwrap();
+        backend
+            .apply_diagnostic_fix(
+                &report,
+                &raesir_backend::diagnostics::DiagnosticFix::DisableEsync,
+            )
+            .unwrap();
+
+        let updated = backend.game_tuning("steam:42");
+        assert!(!updated.sandbox.enabled);
+        assert!(!updated.reshade.enabled);
+        assert_eq!(
+            updated.env_vars.get("PROTON_NO_ESYNC").map(String::as_str),
+            Some("1")
+        );
     }
 }

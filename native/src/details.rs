@@ -1640,6 +1640,27 @@ impl DetailsPage {
         }
         let uninstall_owner = self.owner.clone();
         let uninstall_key = self.game.key.clone();
+        let show_settings = raesir_backend::catalog::local(&self.game.installations)
+            || self.game.launch.is_some();
+        if show_settings {
+            let settings_owner = self.owner.clone();
+            let settings_key = self.game.key.clone();
+            actions = actions.child(
+                action_button(
+                    "details-game-settings",
+                    "cogged-wheel-system-symbolic",
+                    "Launch settings",
+                )
+                .size(rems(3.3))
+                .on_click(move |_, _, cx| {
+                    settings_owner
+                        .update(cx, |this, cx| {
+                            this.open_game_settings(settings_key.clone(), cx)
+                        })
+                        .ok();
+                }),
+            );
+        }
         let show_uninstall = raesir_backend::catalog::local(&self.game.installations)
             && self.game.uninstall.is_some()
             && !self.download_progress.as_ref().is_some_and(|p| p.active())
@@ -1721,7 +1742,7 @@ impl DetailsPage {
         meta = meta
             .child(title)
             .when(
-                show_mods || show_folder || show_primary || show_modded || show_uninstall,
+                show_mods || show_folder || show_primary || show_modded || show_settings || show_uninstall,
                 |d| d.child(actions),
             )
             .when_some(action_error, |d, error| {

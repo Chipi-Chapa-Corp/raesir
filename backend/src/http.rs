@@ -56,3 +56,19 @@ pub fn credentials() -> Result<&'static Client, String> {
 pub fn network_disabled() -> bool {
     std::env::var_os("RAESIR_DISABLE_NETWORK").is_some()
 }
+
+pub fn get_text(url: &str, headers: &[(&str, &str)]) -> Result<String, String> {
+    if network_disabled() {
+        return Err("Network requests are disabled".into());
+    }
+    let mut req = https_only()?.get(url);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    req.send()
+        .map_err(|e| format!("Request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("HTTP error: {e}"))?
+        .text()
+        .map_err(|e| format!("Could not read response body: {e}"))
+}
