@@ -46,6 +46,8 @@ pub struct Backend {
     downloads: raesir_backend::downloads::Manager,
     client_downloads: raesir_backend::client_downloads::Manager,
     epic_v2_downloads: raesir_backend::epic_v2::downloads::Manager,
+    replay: raesir_backend::replay::Manager,
+    overlay_config: Mutex<raesir_backend::overlay::config::OverlayConfig>,
     handoffs: Mutex<HashMap<String, Progress>>,
     handoffs_loaded: OnceLock<()>,
     handoff_scan: Mutex<std::time::Instant>,
@@ -125,6 +127,8 @@ impl Backend {
         let downloads = raesir_backend::downloads::Manager::new(&data);
         let client_downloads = raesir_backend::client_downloads::Manager::new(&data);
         let epic_v2_downloads = raesir_backend::epic_v2::downloads::Manager::new(&data);
+        let replay = raesir_backend::replay::Manager::new(&data);
+        let overlay_config = Mutex::new(raesir_backend::overlay::config::OverlayConfig::load(&data));
         Arc::new(Self {
             data,
             cache,
@@ -149,6 +153,8 @@ impl Backend {
             downloads,
             client_downloads,
             epic_v2_downloads,
+            replay,
+            overlay_config,
             handoffs: Default::default(),
             handoffs_loaded: OnceLock::new(),
             handoff_scan: Mutex::new(std::time::Instant::now()),
@@ -1576,7 +1582,36 @@ impl Backend {
     }
 
     pub fn cached_details(&self, game: &LibraryGame) -> Option<raesir_backend::details::Details> {
-        raesir_backend::details::cached(game, &self.cache.join("details"))
+        let mut details = raesir_backend::details::cached(game, &self.cache.join("details"))?;
+        self.attach_local_captures(&game.key, &mut details);
+        Some(details)
+    }
+
+    pub fn attach_local_captures(
+        &self,
+        game_key: &str,
+        details: &mut raesir_backend::details::Details,
+    ) {
+        let captures = raesir_backend::replay::library::media_for_game(&self.data, game_key);
+        if captures.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(captures.len() + details.media.len());
+        for item in captures {
+            if !details.media.iter().any(|existing| existing.url == item.url) {
+                merged.push(item);
+            }
+        }
+        merged.append(&mut details.media);
+        details.media = merged;
+    }
+
+    pub fn invalidate_details_memory(&self, game: &LibraryGame) {
+        if let Some(cached) = self.remembered_details(game) {
+            let mut updated = (*cached).clone();
+            self.attach_local_captures(&game.key, &mut updated);
+            self.remember_details(game, updated);
+        }
     }
 
     pub fn remembered_details(
@@ -1670,7 +1705,9 @@ impl Backend {
                 .cached_details(game)
                 .ok_or("No details in this diagnostic profile".into());
         }
-        raesir_backend::details::fetch(game, &self.cache.join("details"))
+        let mut details = raesir_backend::details::fetch(game, &self.cache.join("details"))?;
+        self.attach_local_captures(&game.key, &mut details);
+        Ok(details)
     }
 
     pub fn details_core(
@@ -1684,7 +1721,10 @@ impl Backend {
                 .map(|details| (details, None))
                 .ok_or("No details in this diagnostic profile".into());
         }
-        raesir_backend::details::fetch_core(game, &self.cache.join("details"))
+        let (mut details, parent) =
+            raesir_backend::details::fetch_core(game, &self.cache.join("details"))?;
+        self.attach_local_captures(&game.key, &mut details);
+        Ok((details, parent))
     }
 
     pub fn details_enrich(
@@ -1697,7 +1737,10 @@ impl Backend {
         if self.fixture.is_some() {
             return Ok(details);
         }
-        raesir_backend::details::enrich(game, details, parent, &self.cache.join("details"))
+        let mut enriched =
+            raesir_backend::details::enrich(game, details, parent, &self.cache.join("details"))?;
+        self.attach_local_captures(&game.key, &mut enriched);
+        Ok(enriched)
     }
 
     pub fn review_page(
@@ -1722,6 +1765,9 @@ impl Backend {
 
     pub fn detail_media(&self, url: &str) -> Result<String, String> {
         self.ready()?;
+        if Path::new(url).is_file() {
+            return Ok(url.to_owned());
+        }
         let mut game = raesir_backend::catalog::entry("media", url, "", vec![], "media");
         game.cover = Some(url.into());
         if self.fixture.is_some() && std::env::var_os("RAESIR_ARTWORK_NETWORK_FIXTURE").is_none() {
@@ -2236,6 +2282,108 @@ impl Backend {
         let _ = storage::write_json(&self.data.join("native-ui.json"), &snapshot);
     }
 
+    pub fn replay_config(&self) -> raesir_backend::replay::config::ReplayConfig {
+        self.replay.config()
+    }
+
+    pub fn set_replay_config(
+        &self,
+        config: raesir_backend::replay::config::ReplayConfig,
+    ) -> Result<(), String> {
+        self.replay.update_config(config)
+    }
+
+    pub fn detect_replay_capability(&self) -> raesir_backend::replay::backend::BackendCapability {
+        self.replay.detect()
+    }
+
+    pub fn cached_replay_capability(
+        &self,
+    ) -> Option<raesir_backend::replay::backend::BackendCapability> {
+        self.replay.cached_capability()
+    }
+
+    pub fn replay_status(&self) -> raesir_backend::replay::backend::ReplayStatus {
+        self.replay.status()
+    }
+
+    pub fn set_replay_overlay_open(&self, open: bool) {
+        self.replay.set_overlay_open(open);
+    }
+
+    pub fn set_replay_disabled_for_session(&self, disabled: bool) {
+        self.replay.set_disabled_for_session(disabled);
+    }
+
+    pub fn sync_replay_for_game(
+        &self,
+        active: Option<raesir_backend::replay::backend::ActiveSession>,
+    ) {
+        let audio_names = active
+            .as_ref()
+            .map(|a| raesir_backend::overlay::audio::game_audio_names(&a.pids))
+            .unwrap_or_default();
+        self.replay.sync_active_game(active, &audio_names);
+    }
+
+    pub fn save_instant_replay(&self) -> Result<raesir_backend::replay::SavedReplay, String> {
+        self.replay.save_replay()
+    }
+
+    pub fn take_game_screenshot(
+        &self,
+        game_key: &str,
+        game_title: &str,
+    ) -> Result<raesir_backend::replay::library::GameCapture, String> {
+        let save_root = self
+            .replay_config()
+            .options
+            .resolved_save_dir(&self.data);
+        raesir_backend::overlay::linux_tools::take_screenshot(
+            &self.data,
+            &save_root,
+            game_key,
+            game_title,
+        )
+    }
+
+    pub fn game_captures(
+        &self,
+        game_key: &str,
+    ) -> Vec<raesir_backend::replay::library::GameCapture> {
+        raesir_backend::replay::library::captures_for_game(&self.data, game_key)
+    }
+
+    pub fn game_notes(&self, game_key: &str) -> Vec<raesir_backend::replay::library::GameNote> {
+        raesir_backend::replay::library::notes_for_game(&self.data, game_key)
+    }
+
+    pub fn add_game_note(
+        &self,
+        game_key: &str,
+        text: &str,
+    ) -> Result<raesir_backend::replay::library::GameNote, String> {
+        raesir_backend::replay::library::add_note(&self.data, game_key, text)
+    }
+
+    pub fn delete_game_note(&self, note_id: &str) -> Result<(), String> {
+        raesir_backend::replay::library::delete_note(&self.data, note_id)
+    }
+
+    pub fn overlay_config(&self) -> raesir_backend::overlay::config::OverlayConfig {
+        lock(&self.overlay_config).clone()
+    }
+
+    pub fn set_overlay_config(
+        &self,
+        config: raesir_backend::overlay::config::OverlayConfig,
+    ) -> Result<(), String> {
+        let cleaned = config.sanitized();
+        cleaned.save(&self.data)?;
+        *lock(&self.overlay_config) = cleaned;
+        Ok(())
+    }
+
     pub fn begin_closing(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.steam.closing.store(true, Ordering::SeqCst);
@@ -2248,6 +2396,8 @@ impl Backend {
             return Ok(());
         }
         self.begin_closing();
+        self.replay.shutdown();
+        raesir_backend::overlay::linux_tools::restore_mangohud_config();
         self.save_ui();
         self.epic.shutdown();
         let steam = self.steam.stop();
@@ -2328,6 +2478,9 @@ mod tests {
         backend.client_downloads = raesir_backend::client_downloads::Manager::new(&backend.data);
         backend.epic_v2_downloads =
             raesir_backend::epic_v2::downloads::Manager::new(&backend.data);
+        backend.replay = raesir_backend::replay::Manager::new(&backend.data);
+        backend.overlay_config =
+            Mutex::new(raesir_backend::overlay::config::OverlayConfig::load(&backend.data));
         let path = dir.join("library.json");
         std::fs::write(
             &path,
@@ -2602,5 +2755,73 @@ mod tests {
         assert!(!image.as_bytes(0).unwrap().is_empty());
         let again = crate::artwork::load(&backend, &game).unwrap();
         assert_eq!(ready.card.as_bytes(0), again.card.as_bytes(0));
+    }
+
+    #[test]
+    fn replay_overlay_configs_and_local_captures_integrate_with_details() {
+        use raesir_backend::{
+            overlay::config::OverlayEdge,
+            replay::{
+                config::{GameReplayOverride, ReplayCodec, ReplayStorage},
+                library::{CaptureKind, GameCapture, register_capture},
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fixture(dir.path());
+
+        let mut replay_cfg = backend.replay_config();
+        replay_cfg.enabled = true;
+        replay_cfg.set_game_override(
+            "steam:440".into(),
+            GameReplayOverride {
+                enabled: Some(true),
+                codec: Some(ReplayCodec::Lossless),
+                storage: Some(ReplayStorage::Disk),
+                ..Default::default()
+            },
+        );
+        backend.set_replay_config(replay_cfg).unwrap();
+
+        let mut overlay_cfg = backend.overlay_config();
+        overlay_cfg.enabled = true;
+        overlay_cfg.edge = OverlayEdge::Left;
+        backend.set_overlay_config(overlay_cfg).unwrap();
+
+        let reopened = fixture(dir.path());
+        let resolved = reopened.replay_config().resolve_for_game("steam:440");
+        assert!(resolved.enabled);
+        assert!(resolved.options.is_lossless());
+        assert_eq!(resolved.options.storage, ReplayStorage::Disk);
+        assert!(reopened.overlay_config().enabled);
+        assert_eq!(reopened.overlay_config().edge, OverlayEdge::Left);
+
+        let clip = dir.path().join("clip.mkv");
+        std::fs::write(&clip, b"mkv").unwrap();
+        register_capture(
+            &reopened.data,
+            GameCapture {
+                id: "c1".into(),
+                game_key: "steam:440".into(),
+                game_title: "TF2".into(),
+                kind: CaptureKind::Replay,
+                path: clip.clone(),
+                thumbnail: None,
+                created_at: 42,
+                duration_secs: Some(30),
+                codec: Some(ReplayCodec::Lossless),
+                lossless: true,
+            },
+        )
+        .unwrap();
+
+        let mut details = raesir_backend::details::Details::default();
+        reopened.attach_local_captures("steam:440", &mut details);
+        assert_eq!(details.media.len(), 1);
+        assert!(details.media[0].video);
+        assert_eq!(details.media[0].url, clip.to_string_lossy());
+        assert_eq!(
+            reopened.detail_media(&clip.to_string_lossy()).unwrap(),
+            clip.to_string_lossy()
+        );
     }
 }

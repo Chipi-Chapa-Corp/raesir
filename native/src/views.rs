@@ -546,6 +546,44 @@ impl Launcher {
                         ),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Instant Replay")
+                    .child(
+                        text_button("configure-replay-setting", "Configure").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.open_replay_settings(cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child({
+                let overlay_enabled = self.backend.overlay_config().enabled;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.25))
+                    .child(
+                        setting_switch("in-game-overlay-setting", "In-game overlay", overlay_enabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.update_overlay_config(|c| c.enabled = !c.enabled, cx);
+                            })),
+                    )
+                    .when(overlay_enabled, |d| {
+                        d.child(
+                            div().flex().justify_end().child(
+                                text_button("configure-overlay-setting", "Configure").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_overlay_settings(cx);
+                                    }),
+                                ),
+                            ),
+                        )
+                    })
+            })
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
             })
@@ -615,6 +653,7 @@ impl Launcher {
                 "Uninstall",
                 local && !transferring && game.source.uninstall.is_some(),
             ),
+            ("game-settings", "Game settings", true),
         ];
         let x = f32::from(position.x)
             .min(self.header_state.viewport - self.zoom * 17.)

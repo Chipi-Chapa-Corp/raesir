@@ -31,7 +31,7 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "o
 x11rb = "0.13"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
 winresource = { version = "0.1.31", default-features = false }

@@ -990,6 +990,14 @@ impl DetailsPage {
         }));
         cx.notify();
     }
+    pub fn refresh_local_media(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = &self.data {
+            let mut updated = (**existing).clone();
+            self.backend.attach_local_captures(&self.game.key, &mut updated);
+            self.apply_details(Arc::new(updated), cx);
+        }
+    }
+
     fn apply_details(&mut self, data: Arc<Details>, cx: &mut Context<Self>) {
         let selected = self
             .data
@@ -1564,6 +1572,20 @@ impl DetailsPage {
                         cx.reveal_path(&path);
                     }
                 }),
+            );
+        }
+        {
+            let settings_owner = self.owner.clone();
+            let settings_game = Arc::new(self.game.clone());
+            actions = actions.child(
+                action_button("details-game-settings", "menu", "Game settings")
+                    .size(rems(3.3))
+                    .on_click(move |_, _, cx| {
+                        let game = settings_game.clone();
+                        settings_owner
+                            .update(cx, |this, cx| this.open_game_settings(game, cx))
+                            .ok();
+                    }),
             );
         }
         let show_primary = installable

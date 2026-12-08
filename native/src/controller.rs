@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 impl Launcher {
     pub fn start(&mut self, cx: &mut Context<Self>) {
         crate::compatibility::load_cached(self, cx);
+        self.sync_overlay_watcher(cx);
         let backend = self.backend.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let cached = cx
@@ -482,6 +483,14 @@ impl Launcher {
         if self.closing {
             return;
         }
+        if kind == "game-settings" {
+            self.game_menu = None;
+            if let Some(game) = self.games.iter().find(|g| g.source.key == key) {
+                let source = Arc::new(game.source.clone());
+                self.open_game_settings(source, cx);
+            }
+            return;
+        }
         if kind == "quit" {
             self.game_menu = None;
             self.quit_running_game(key, cx);
@@ -945,6 +954,9 @@ impl Launcher {
             return;
         }
         self.closing = true;
+        self.close_overlay_window(cx);
+        self.close_toast_window(cx);
+        self.overlay.watcher = None;
         self.details = None;
         self.backend.begin_closing();
         self.wheel.reset(0.);

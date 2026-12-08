@@ -10,6 +10,12 @@ pub struct ProcessId {
     started: u64,
 }
 
+impl ProcessId {
+    pub const fn pid(self) -> u32 {
+        self.pid
+    }
+}
+
 #[derive(Serialize)]
 struct Target<'a> {
     key: &'a str,

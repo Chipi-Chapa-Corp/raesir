@@ -25,12 +25,15 @@ mod details;
 mod downloads;
 mod eac_ui;
 mod game_activity;
+mod game_settings_ui;
 mod header;
 mod icons;
 mod library;
 mod nexus_account;
+mod overlay_ui;
 mod providers_ui;
 mod recent;
+mod replay_ui;
 mod video;
 mod views;
 use header::{Header, HeaderState, action_button, pill};
@@ -91,6 +94,14 @@ struct Launcher {
     )>,
     eac_modal: Option<eac_ui::EacModalState>,
     eac_task: Option<Task<()>>,
+    replay_modal_open: bool,
+    replay_scroll: ScrollHandle,
+    replay_capability: Option<raesir_backend::replay::backend::BackendCapability>,
+    replay_probe_task: Option<Task<()>>,
+    overlay_modal_open: bool,
+    game_settings: Option<Arc<raesir_backend::model::LibraryGame>>,
+    game_settings_scroll: ScrollHandle,
+    overlay: overlay_ui::OverlayRuntime,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -250,6 +261,14 @@ impl Launcher {
             provider_task: None,
             eac_modal: None,
             eac_task: None,
+            replay_modal_open: false,
+            replay_scroll: ScrollHandle::new(),
+            replay_capability: None,
+            replay_probe_task: None,
+            overlay_modal_open: false,
+            game_settings: None,
+            game_settings_scroll: ScrollHandle::new(),
+            overlay: overlay_ui::OverlayRuntime::default(),
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -611,6 +630,9 @@ impl Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.replay_modal_open
+            || self.overlay_modal_open
+            || self.game_settings.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1446,6 +1468,9 @@ impl Render for Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.replay_modal_open
+            || self.overlay_modal_open
+            || self.game_settings.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1551,6 +1576,24 @@ impl Render for Launcher {
                     cx.notify();
                     return;
                 }
+                if this.game_settings.is_some() {
+                    this.game_settings = None;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.overlay_modal_open {
+                    this.overlay_modal_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.replay_modal_open {
+                    this.replay_modal_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if this.eac_modal.is_some() {
                     this.close_eac_setup(cx);
                     cx.stop_propagation();
@@ -1605,6 +1648,18 @@ impl Render for Launcher {
                     window.cycle_debug_frame_overlay_mode();
                     return;
                 }
+                let overlay_cfg = this.backend.overlay_config();
+                if overlay_cfg.enabled && Launcher::matches_hotkey(&overlay_cfg.toggle_hotkey, key) {
+                    this.toggle_overlay_window(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                let replay_cfg = this.backend.replay_config();
+                if Launcher::matches_hotkey(&replay_cfg.save_hotkey, key) {
+                    this.trigger_save_replay(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if key.modifiers.control {
                     if key.key == "f" {
                         if let Some(mods) = &this.mods {
@@ -1628,6 +1683,23 @@ impl Render for Launcher {
                     return;
                 }
                 if key.key == "escape" {
+                    if this.game_settings.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.overlay_modal_open {
+                        this.overlay_modal_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.replay_modal_open {
+                        this.replay_modal_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if this.confirm.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
@@ -1769,6 +1841,15 @@ impl Render for Launcher {
             .when(self.providers_open, |d| d.child(self.providers_modal(cx)))
             .when(self.eac_modal.is_some(), |d| {
                 d.child(self.eac_modal_view(cx))
+            })
+            .when(self.replay_modal_open, |d| {
+                d.child(self.replay_settings_modal(cx))
+            })
+            .when(self.overlay_modal_open, |d| {
+                d.child(self.overlay_settings_modal(cx))
+            })
+            .when(self.game_settings.is_some(), |d| {
+                d.child(self.game_settings_modal(cx))
             })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))
