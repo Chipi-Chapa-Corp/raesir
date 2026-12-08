@@ -606,6 +606,20 @@ impl Launcher {
                         ),
                     ),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Statistics")
+                    .child(
+                        text_button("open-statistics-setting", "Open").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.open_statistics(cx);
+                            }),
+                        ),
+                    ),
+            )
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
             })

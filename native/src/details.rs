@@ -130,6 +130,10 @@ pub struct DetailsPage {
     achievement_focus: FocusHandle,
     achievement_wheel: SmoothWheel,
     achievement_frame_pending: bool,
+    playtime_open: bool,
+    playtime_focus: FocusHandle,
+    playtime_scroll: ScrollHandle,
+    playtime_history: Option<raesir_backend::game_sessions::GameSessionHistory>,
     images: HashMap<String, Arc<RenderImage>>,
     image_blurs: HashMap<String, Arc<RenderImage>>,
     pending: HashSet<String>,
@@ -208,6 +212,10 @@ impl DetailsPage {
             achievement_focus: cx.focus_handle(),
             achievement_wheel: SmoothWheel::default(),
             achievement_frame_pending: false,
+            playtime_open: false,
+            playtime_focus: cx.focus_handle(),
+            playtime_scroll: ScrollHandle::new(),
+            playtime_history: None,
             images: HashMap::new(),
             image_blurs: HashMap::new(),
             pending: HashSet::new(),
@@ -667,7 +675,10 @@ impl Launcher {
             return false;
         };
         if !page.update(cx, |page, cx| {
-            if page.achievements_open {
+            if page.playtime_open {
+                page.close_playtime(window, cx);
+                true
+            } else if page.achievements_open {
                 page.close_achievements(window, cx);
                 true
             } else if page.has_extra_modal_open() {
@@ -1186,6 +1197,9 @@ impl DetailsPage {
         true
     }
     fn scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.playtime_open {
+            return;
+        }
         if self.achievements_open {
             self.scroll_achievements(event, window, cx);
             return;
@@ -2663,6 +2677,7 @@ impl Render for DetailsPage {
         let properties_modal = self.properties_popup(cx);
         let specs_modal = self.specs_popup(cx);
         let capture_modal = self.capture_popup(cx);
+        let playtime = self.playtime_popup(cx);
         let owner = cx.weak_entity();
         let scroll_bounds = self.scroll_bounds.clone();
         let scroll_input = canvas(
@@ -2716,6 +2731,7 @@ impl Render for DetailsPage {
             .child(properties_modal)
             .child(specs_modal)
             .child(capture_modal)
+            .child(playtime)
             .when_some(
                 self.player.clone().filter(|_| self.fullscreen),
                 |d, player| {

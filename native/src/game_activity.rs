@@ -13,6 +13,8 @@ use std::{
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_START_TIMEOUT: Duration = Duration::from_secs(20);
+const CHECKPOINT_INTERVAL: Duration =
+    Duration::from_secs(game_sessions::CHECKPOINT_INTERVAL_SECONDS);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Activity {
@@ -29,6 +31,7 @@ pub(crate) struct GameSession {
     // Set after dispatch. A failed process lookup or a game that was already
     // running cannot trigger an automatic exit.
     pub started_by_raesir: Option<bool>,
+    pub last_checkpoint: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +277,9 @@ impl Launcher {
                     let mut changed = false;
                     let mut game_stopped = false;
                     let mut to_quit = Vec::new();
+                    let mut to_start = Vec::new();
+                    let mut to_checkpoint = Vec::new();
+                    let mut to_finish = Vec::new();
                     for previous in tracked {
                         let key = &previous.game.key;
                         let Some(current) = this.game_activity.get_mut(key) else {
@@ -295,21 +301,48 @@ impl Launcher {
                             observed.is_err(),
                             now,
                         );
+                        let was_starting = matches!(previous.activity, Activity::Starting(_));
+                        let was_running = matches!(
+                            previous.activity,
+                            Activity::Running(_) | Activity::Quitting(..)
+                        );
                         match transition {
-                            Transition::Unchanged => {}
+                            Transition::Unchanged => {
+                                if was_running
+                                    && current.last_checkpoint.is_none_or(|last| {
+                                        now.saturating_duration_since(last) >= CHECKPOINT_INTERVAL
+                                    })
+                                {
+                                    current.last_checkpoint = Some(now);
+                                    to_checkpoint.push(key.clone());
+                                }
+                            }
                             Transition::Update(next) => {
+                                let entered_running =
+                                    was_starting && matches!(next, Activity::Running(_));
                                 current.activity = next;
+                                if entered_running {
+                                    current.last_checkpoint = Some(now);
+                                    to_start.push((key.clone(), previous.game.title.clone()));
+                                } else if was_running
+                                    && current.last_checkpoint.is_none_or(|last| {
+                                        now.saturating_duration_since(last) >= CHECKPOINT_INTERVAL
+                                    })
+                                {
+                                    current.last_checkpoint = Some(now);
+                                    to_checkpoint.push(key.clone());
+                                }
                                 changed = true;
                             }
                             Transition::QuitProcesses(processes) => {
                                 to_quit.push((key.clone(), processes));
                             }
                             Transition::Clear(message) => {
-                                game_stopped |= previous.started_by_raesir == Some(true)
-                                    && matches!(
-                                        previous.activity,
-                                        Activity::Running(_) | Activity::Quitting(..)
-                                    );
+                                game_stopped |=
+                                    previous.started_by_raesir == Some(true) && was_running;
+                                if was_running {
+                                    to_finish.push(key.clone());
+                                }
                                 this.game_activity.remove(key);
                                 changed = true;
                                 if let Some(message) = message {
@@ -318,10 +351,50 @@ impl Launcher {
                             }
                             Transition::UpdateWithNotice(next, message) => {
                                 current.activity = next;
+                                if was_running
+                                    && current.last_checkpoint.is_none_or(|last| {
+                                        now.saturating_duration_since(last) >= CHECKPOINT_INTERVAL
+                                    })
+                                {
+                                    current.last_checkpoint = Some(now);
+                                    to_checkpoint.push(key.clone());
+                                }
                                 changed = true;
                                 this.notice(message.into(), cx);
                             }
                         }
+                    }
+                    if !to_start.is_empty() || !to_checkpoint.is_empty() || !to_finish.is_empty() {
+                        let backend = this.backend.clone();
+                        let finished_keys = to_finish.clone();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    for (key, title) in to_start {
+                                        backend.start_play_session(&key, &title);
+                                    }
+                                    for key in to_checkpoint {
+                                        backend.checkpoint_play_session(&key);
+                                    }
+                                    for key in to_finish {
+                                        backend.finish_play_session(&key);
+                                    }
+                                })
+                                .await;
+                            if !finished_keys.is_empty() {
+                                let _ = this.update(cx, |this, cx| {
+                                    if let Some(details) = &this.details {
+                                        details.update(cx, |page, cx| {
+                                            if finished_keys.iter().any(|k| k == page.game_key()) {
+                                                page.refresh_playtime_history(cx);
+                                            }
+                                        });
+                                    }
+                                    this.refresh_statistics_if_open(cx);
+                                });
+                            }
+                        })
+                        .detach();
                     }
                     for (key, processes) in to_quit {
                         this.dispatch_quit_processes(key, processes, cx);

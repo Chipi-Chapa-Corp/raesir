@@ -1,7 +1,15 @@
 use super::*;
-use raesir_backend::player_stats::{Achievement, PlayerStats};
+use raesir_backend::{
+    game_sessions::{
+        GameSessionHistory, format_duration, format_hours, format_session_timestamp, today_utc,
+    },
+    player_stats::{Achievement, PlayerStats},
+};
 
 fn hours(seconds: u64) -> String {
+    if seconds < 3600 {
+        return format!("Played {}", format_duration(seconds));
+    }
     let n = seconds as f64 / 3600.;
     if n.fract() < 0.05 {
         format!("Played {n:.0} hours")
@@ -347,6 +355,34 @@ impl DetailsPage {
             .ok();
         }));
     }
+    pub(crate) fn game_key(&self) -> &str {
+        &self.game.key
+    }
+
+    pub(crate) fn refresh_playtime_history(&mut self, cx: &mut Context<Self>) {
+        if self.playtime_open {
+            self.playtime_history = Some(self.backend.game_session_history(&self.game.key, 30));
+        }
+        self.load_stats(cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_playtime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_menu = None;
+        self.achievements_open = false;
+        self.playtime_history = Some(self.backend.game_session_history(&self.game.key, 30));
+        self.playtime_open = true;
+        self.wheel.reset(-f32::from(self.scroll.offset().y) as f64);
+        window.focus(&self.playtime_focus, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_playtime(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.playtime_open = false;
+        window.focus(&self.return_focus, cx);
+        cx.notify();
+    }
+
     pub(super) fn close_achievements(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.achievements_open = false;
         self.achievement_wheel.reset(0.);
@@ -354,51 +390,77 @@ impl DetailsPage {
         cx.notify();
     }
     pub(super) fn stats_block(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let local_seconds = self.backend.local_playtime_seconds(&self.game.key);
         if self.stats_loading {
             // Most Steam games show an achievements panel; other stores rarely
             // have stats, so reserving space there would collapse on load.
             if self.game.store != "steam" && self.stats.is_none() {
-                return None;
+                return (local_seconds > 0).then(|| self.playtime_bubble(local_seconds, cx));
             }
             return Some(stats_skeleton().into_any_element());
         }
-        let stats = self.stats.clone()?;
+        let stats = self.stats.clone();
+        let playtime = stats
+            .as_ref()
+            .and_then(|s| s.playtime_seconds)
+            .map(|s| s.max(local_seconds))
+            .or((local_seconds > 0).then_some(local_seconds));
+        let Some(stats) = stats else {
+            return playtime.map(|seconds| self.playtime_bubble(seconds, cx));
+        };
         if stats.achievements.is_empty() {
-            if stats.playtime_seconds.is_none() && stats.last_played.is_none() {
-                return None;
-            }
-            let mut parts = Vec::new();
-            if let Some(seconds) = stats.playtime_seconds {
-                parts.push(hours(seconds));
+            if let Some(seconds) = playtime {
+                return Some(self.playtime_bubble(seconds, cx));
             }
             if let Some(last) = stats.last_played {
                 let label = super::extras::format_last_played(last);
                 if !label.is_empty() {
-                    parts.push(label);
+                    return Some(bubble().self_start().child(label).into_any_element());
                 }
             }
-            return Some(bubble().self_start().child(parts.join(" · ")).into_any_element());
+            return None;
         }
         let mut block = stats_panel();
-        if stats.playtime_seconds.is_some() || stats.last_played.is_some() {
+        if playtime.is_some() || stats.last_played.is_some() {
             let last_label = stats
                 .last_played
                 .map(super::extras::format_last_played)
                 .filter(|s| !s.is_empty());
             block = block.child(
                 div()
+                    .id("playtime-panel-trigger")
                     .w_full()
                     .flex()
                     .flex_wrap()
-                    .items_baseline()
+                    .items_center()
                     .justify_between()
                     .gap(rems(0.5))
-                    .when_some(stats.playtime_seconds, |d, seconds| {
-                        d.child(div().whitespace_nowrap().child(hours(seconds)))
+                    .rounded(rems(0.5))
+                    .px(rems(0.4))
+                    .py(rems(0.15))
+                    .mx(rems(-0.4))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xffffff18)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_baseline()
+                            .gap(rems(0.5))
+                            .when_some(playtime, |d, seconds| {
+                                d.child(div().whitespace_nowrap().child(hours(seconds)))
+                            })
+                            .when_some(last_label, |d, label| {
+                                d.child(muted(label).text_size(rems(0.95)))
+                            }),
+                    )
+                    .child(icon("next").size(rems(0.95)).text_color(rgb(0xaabdb4)))
+                    .when(!self.playtime_open, |d| {
+                        d.tooltip(|_, cx| cx.new(|_| Tooltip("Session history".into())).into())
                     })
-                    .when_some(last_label, |d, label| {
-                        d.child(muted(label).text_size(rems(0.95)))
-                    }),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_playtime(window, cx);
+                    })),
             );
         }
         let featured = stats.featured();
@@ -776,4 +838,429 @@ impl DetailsPage {
             )
             .into_any_element()
     }
+
+    fn playtime_bubble(&self, seconds: u64, cx: &mut Context<Self>) -> AnyElement {
+        bubble()
+            .id("playtime-bubble")
+            .self_start()
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
+            .child(hours(seconds))
+            .when(!self.playtime_open, |d| {
+                d.tooltip(|_, cx| cx.new(|_| Tooltip("Session history".into())).into())
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_playtime(window, cx);
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn playtime_popup(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.playtime_open {
+            return div().into_any_element();
+        }
+        let history = self
+            .playtime_history
+            .clone()
+            .unwrap_or_else(|| self.backend.game_session_history(&self.game.key, 30));
+        let store_seconds = self.stats.as_ref().and_then(|s| s.playtime_seconds);
+        let effective_total = store_seconds.unwrap_or(0).max(history.total_seconds);
+        let year = raesir_backend::game_sessions::date_year(today_utc());
+        let beaten = self.backend.is_beaten(year, &self.game.key);
+        let sparkline = playtime_sparkline(&history);
+
+        div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(rgba(0x00000070))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.close_playtime(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .child(
+                panel()
+                    .id("playtime-popup")
+                    .track_focus(&self.playtime_focus)
+                    .w(rems(38.))
+                    .max_w(relative(0.9))
+                    .max_h(relative(0.8))
+                    .p_0()
+                    .gap(rems(0.85))
+                    .bg(rgba(0x181818f2))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_action(cx.listener(|this, _: &crate::ClearSearch, window, cx| {
+                        this.close_playtime(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if e.keystroke.key == "escape" {
+                            this.close_playtime(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(rems(0.75))
+                            .px(rems(1.5))
+                            .pt(rems(1.25))
+                            .flex_none()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rems(0.1))
+                                    .child(heading("Playtime"))
+                                    .child(muted(self.game.title.clone()).text_ellipsis()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.5))
+                                    .flex_none()
+                                    .child(
+                                        div()
+                                            .id("toggle-game-beaten")
+                                            .flex()
+                                            .items_center()
+                                            .gap(rems(0.35))
+                                            .px(rems(0.75))
+                                            .py(rems(0.4))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .text_size(rems(0.95))
+                                            .bg(if beaten {
+                                                rgba(0x9ff4bc29)
+                                            } else {
+                                                rgba(0xffffff12)
+                                            })
+                                            .text_color(if beaten {
+                                                rgb(0x9ff4bc)
+                                            } else {
+                                                rgb(0xd8e6df)
+                                            })
+                                            .hover(|s| {
+                                                s.bg(if beaten {
+                                                    rgba(0x9ff4bc38)
+                                                } else {
+                                                    rgba(0xffffff20)
+                                                })
+                                            })
+                                            .when(beaten, |d| {
+                                                d.child(
+                                                    icon("check")
+                                                        .size(rems(0.95))
+                                                        .text_color(rgb(0x9ff4bc)),
+                                                )
+                                            })
+                                            .child(if beaten {
+                                                format!("Beaten in {year}")
+                                            } else {
+                                                format!("Mark beaten ({year})")
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.backend
+                                                    .toggle_beaten_game(year, &this.game.key);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        action_button("close-playtime", "close", "Close playtime")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_playtime(window, cx)
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px(rems(1.5))
+                            .flex()
+                            .gap(rems(0.55))
+                            .flex_none()
+                            .child(playtime_metric(
+                                "Total",
+                                format_hours(effective_total),
+                                (history.total_seconds > 0
+                                    && effective_total > history.total_seconds)
+                                    .then(|| format!("{} local", format_duration(history.total_seconds))),
+                            ))
+                            .child(playtime_metric(
+                                "Sessions",
+                                history.session_count.to_string(),
+                                None,
+                            ))
+                            .child(playtime_metric(
+                                "Average",
+                                if history.average_session_seconds > 0 {
+                                    format_duration(history.average_session_seconds)
+                                } else {
+                                    "—".into()
+                                },
+                                None,
+                            ))
+                            .child(playtime_metric(
+                                "Longest",
+                                if history.longest_session_seconds > 0 {
+                                    format_duration(history.longest_session_seconds)
+                                } else {
+                                    "—".into()
+                                },
+                                None,
+                            )),
+                    )
+                    .child(div().px(rems(1.5)).flex_none().child(sparkline))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .px(rems(1.5))
+                            .pb(rems(1.25))
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.5))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_none()
+                                    .child(
+                                        div()
+                                            .text_size(rems(0.95))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xc8dad1))
+                                            .child("Recent sessions"),
+                                    )
+                                    .when(history.session_count > 0, |d| {
+                                        d.child(muted(format!(
+                                            "Showing {} of {}",
+                                            history.recent_sessions.len(),
+                                            history.session_count
+                                        )))
+                                    }),
+                            )
+                            .child(if history.recent_sessions.is_empty() {
+                                div()
+                                    .p(rems(1.))
+                                    .rounded(rems(0.9))
+                                    .bg(rgba(0xffffff0c))
+                                    .child(muted(
+                                        "No local sessions recorded yet. Sessions launched through Raesir will appear here.",
+                                    ))
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("playtime-sessions-list")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .max_h(rems(18.))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.playtime_scroll)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rems(0.45))
+                                            .children(history.recent_sessions.into_iter().map(
+                                                |session| {
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(rems(0.75))
+                                                        .px(rems(0.9))
+                                                        .py(rems(0.6))
+                                                        .rounded(rems(0.75))
+                                                        .bg(rgba(0xffffff0c))
+                                                        .child(
+                                                            div()
+                                                                .text_size(rems(0.95))
+                                                                .text_color(rgb(0xdbe8e1))
+                                                                .child(format_session_timestamp(
+                                                                    session.started_at,
+                                                                    session.ended_at,
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_none()
+                                                                .text_size(rems(0.95))
+                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                                .text_color(rgb(0x9ff4bc))
+                                                                .child(format_duration(
+                                                                    session.duration_seconds,
+                                                                )),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                    .into_any_element()
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn playtime_metric(label: &'static str, value: String, sublabel: Option<String>) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .px(rems(0.75))
+        .py(rems(0.6))
+        .rounded(rems(0.85))
+        .bg(rgba(0xffffff0c))
+        .flex()
+        .flex_col()
+        .gap(rems(0.1))
+        .child(
+            div()
+                .text_size(rems(0.8))
+                .text_color(rgb(0xaabdb4))
+                .child(label),
+        )
+        .child(
+            div()
+                .text_size(rems(1.1))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(0xf0f8f3))
+                .child(value),
+        )
+        .when_some(sublabel, |d, text| {
+            d.child(
+                div()
+                    .text_size(rems(0.75))
+                    .text_color(rgb(0x8fa69b))
+                    .child(text),
+            )
+        })
+}
+
+fn playtime_sparkline(history: &GameSessionHistory) -> Div {
+    let max_seconds = history
+        .daily_breakdown
+        .iter()
+        .map(|b| b.seconds)
+        .max()
+        .unwrap_or(0);
+    let peak = history
+        .daily_breakdown
+        .iter()
+        .filter(|b| b.seconds > 0)
+        .max_by_key(|b| b.seconds)
+        .map(|b| format!("Peak {} ({})", b.detail_label, format_duration(b.seconds)));
+    let axis_start = history
+        .daily_breakdown
+        .first()
+        .map(|b| b.label.clone())
+        .unwrap_or_default();
+    let axis_mid = history
+        .daily_breakdown
+        .get(6)
+        .map(|b| b.label.clone())
+        .unwrap_or_default();
+    let axis_end = history
+        .daily_breakdown
+        .last()
+        .map(|b| b.label.clone())
+        .unwrap_or_default();
+
+    div()
+        .w_full()
+        .p(rems(0.85))
+        .rounded(rems(0.95))
+        .bg(rgba(0xffffff0c))
+        .flex()
+        .flex_col()
+        .gap(rems(0.5))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(rems(0.9))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xc8dad1))
+                        .child("Last 14 days"),
+                )
+                .when_some(peak, |d, text| {
+                    d.child(
+                        div()
+                            .text_size(rems(0.8))
+                            .text_color(rgb(0xaabdb4))
+                            .child(text),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(rems(4.2))
+                .flex()
+                .items_end()
+                .gap(rems(0.25))
+                .children(history.daily_breakdown.iter().enumerate().map(|(idx, bucket)| {
+                    let ratio = if max_seconds > 0 {
+                        bucket.seconds as f32 / max_seconds as f32
+                    } else {
+                        0.
+                    };
+                    let tip = if bucket.seconds > 0 {
+                        format!("{} · {}", bucket.detail_label, format_duration(bucket.seconds))
+                    } else {
+                        format!("{} · No play", bucket.detail_label)
+                    };
+                    let bar_color = if bucket.seconds == 0 {
+                        rgba(0xffffff18)
+                    } else if bucket.is_current {
+                        rgba(0x9ff4bcff)
+                    } else {
+                        rgba(0x9ff4bcaa)
+                    };
+                    div()
+                        .id(("playtime-day-bar", idx))
+                        .flex_1()
+                        .h_full()
+                        .flex()
+                        .items_end()
+                        .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
+                        .child(
+                            div()
+                                .w_full()
+                                .rounded(rems(0.2))
+                                .bg(bar_color)
+                                .when(bucket.seconds == 0, |d| d.h(px(3.)))
+                                .when(bucket.seconds > 0, |d| d.h(relative(ratio.max(0.12)))),
+                        )
+                })),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(rems(0.75))
+                .text_color(rgb(0x8fa69b))
+                .child(axis_start)
+                .child(axis_mid)
+                .child(axis_end),
+        )
 }

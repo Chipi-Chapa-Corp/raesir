@@ -53,6 +53,7 @@ pub struct Backend {
     mounts: mount::Manager,
     partition_mounts: Mutex<HashMap<String, Result<(), String>>>,
     provider_statuses_cache: Mutex<Option<Vec<raesir_backend::providers::ProviderStatus>>>,
+    sessions: Mutex<raesir_backend::game_sessions::SessionStore>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,6 +126,7 @@ impl Backend {
         let downloads = raesir_backend::downloads::Manager::new(&data);
         let client_downloads = raesir_backend::client_downloads::Manager::new(&data);
         let epic_v2_downloads = raesir_backend::epic_v2::downloads::Manager::new(&data);
+        let sessions = raesir_backend::game_sessions::SessionStore::load(&data);
         Arc::new(Self {
             data,
             cache,
@@ -156,6 +158,7 @@ impl Backend {
             mounts: Default::default(),
             partition_mounts: Default::default(),
             provider_statuses_cache: Mutex::new(None),
+            sessions: Mutex::new(sessions),
         })
     }
 
@@ -1935,26 +1938,121 @@ impl Backend {
         game: &LibraryGame,
         refresh: bool,
     ) -> raesir_backend::player_stats::PlayerStats {
-        if self.fixture.is_some() {
-            return std::fs::read(self.data.join("player-stats.json"))
+        let mut stats = if self.fixture.is_some() {
+            std::fs::read(self.data.join("player-stats.json"))
                 .ok()
                 .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
                 .and_then(|v| serde_json::from_value(v.get(&game.key)?.clone()).ok())
-                .unwrap_or_default();
-        }
-        let report = self
-            .report
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(report) = report else {
-            return Default::default();
-        };
-        if refresh {
-            raesir_backend::player_stats::refresh(game, &report, &self.cache.join("player-stats"))
+                .unwrap_or_default()
         } else {
-            raesir_backend::player_stats::cached(game, &report, &self.cache.join("player-stats"))
+            let report = self
+                .report
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            match report {
+                Some(report) if refresh => raesir_backend::player_stats::refresh(
+                    game,
+                    &report,
+                    &self.cache.join("player-stats"),
+                ),
+                Some(report) => raesir_backend::player_stats::cached(
+                    game,
+                    &report,
+                    &self.cache.join("player-stats"),
+                ),
+                None => Default::default(),
+            }
+        };
+        let local_seconds = self.local_playtime_seconds(&game.key);
+        if local_seconds > 0 {
+            stats.playtime_seconds = Some(stats.playtime_seconds.unwrap_or(0).max(local_seconds));
         }
+        stats
+    }
+
+    pub fn start_play_session(&self, game_key: &str, title: &str) {
+        let now = raesir_backend::util::unix_now();
+        let _ = lock(&self.sessions).start(game_key, title, now);
+    }
+
+    pub fn checkpoint_play_session(&self, game_key: &str) {
+        let now = raesir_backend::util::unix_now();
+        let _ = lock(&self.sessions).checkpoint(game_key, now);
+    }
+
+    pub fn finish_play_session(&self, game_key: &str) {
+        let now = raesir_backend::util::unix_now();
+        let _ = lock(&self.sessions).finish(game_key, now);
+    }
+
+    pub fn local_playtime_seconds(&self, game_key: &str) -> u64 {
+        let now = raesir_backend::util::unix_now();
+        lock(&self.sessions).local_playtime_seconds(game_key, now)
+    }
+
+    pub fn game_session_history(
+        &self,
+        game_key: &str,
+        recent_limit: usize,
+    ) -> raesir_backend::game_sessions::GameSessionHistory {
+        let now = raesir_backend::util::unix_now();
+        let today = raesir_backend::game_sessions::date_from_unix(now);
+        let sessions = lock(&self.sessions).all_sessions_including_active(now);
+        raesir_backend::game_sessions::game_history(&sessions, game_key, today, recent_limit)
+    }
+
+    pub fn period_stats(
+        &self,
+        period: raesir_backend::game_sessions::StatsPeriod,
+        anchor: raesir_backend::game_sessions::NaiveDate,
+        titles: &HashMap<String, String>,
+    ) -> raesir_backend::game_sessions::PeriodStats {
+        let now = raesir_backend::util::unix_now();
+        let today = raesir_backend::game_sessions::date_from_unix(now);
+        let store = lock(&self.sessions);
+        let sessions = store.all_sessions_including_active(now);
+        raesir_backend::game_sessions::aggregate_period(
+            &sessions,
+            period,
+            anchor,
+            today,
+            store.goals(),
+            titles,
+        )
+    }
+
+    pub fn year_in_review(
+        &self,
+        year: i32,
+        titles: &HashMap<String, String>,
+    ) -> raesir_backend::game_sessions::YearInReview {
+        let now = raesir_backend::util::unix_now();
+        let today = raesir_backend::game_sessions::date_from_unix(now);
+        let store = lock(&self.sessions);
+        let sessions = store.all_sessions_including_active(now);
+        raesir_backend::game_sessions::year_in_review(&sessions, year, today, store.goals(), titles)
+    }
+
+    pub fn available_stat_years(&self) -> Vec<i32> {
+        let now = raesir_backend::util::unix_now();
+        let today = raesir_backend::game_sessions::date_from_unix(now);
+        let sessions = lock(&self.sessions).all_sessions_including_active(now);
+        raesir_backend::game_sessions::available_years(&sessions, today)
+    }
+
+    pub fn set_yearly_goal_target(&self, year: i32, target: Option<u32>) {
+        let _ = lock(&self.sessions).set_yearly_goal_target(year, target);
+    }
+
+    pub fn toggle_beaten_game(&self, year: i32, game_key: &str) -> bool {
+        lock(&self.sessions)
+            .toggle_beaten_game(year, game_key)
+            .unwrap_or(false)
+    }
+
+    pub fn is_beaten(&self, year: i32, game_key: &str) -> bool {
+        lock(&self.sessions).is_beaten(year, game_key)
     }
 
     pub fn details(&self, game: &LibraryGame) -> Result<raesir_backend::details::Details, String> {
@@ -2606,6 +2704,7 @@ impl Backend {
         }
         self.begin_closing();
         self.save_ui();
+        let _ = lock(&self.sessions).checkpoint_all(raesir_backend::util::unix_now());
         self.epic.shutdown();
         let steam = self.steam.stop();
         let mounts = self.mounts.shutdown();
@@ -2685,6 +2784,9 @@ mod tests {
         backend.client_downloads = raesir_backend::client_downloads::Manager::new(&backend.data);
         backend.epic_v2_downloads =
             raesir_backend::epic_v2::downloads::Manager::new(&backend.data);
+        backend.sessions = Mutex::new(raesir_backend::game_sessions::SessionStore::load(
+            &backend.data,
+        ));
         let path = dir.join("library.json");
         std::fs::write(
             &path,
@@ -3081,5 +3183,53 @@ mod tests {
         let ico = raesir_backend::shortcuts::ico_from_png(&png).unwrap();
         assert_eq!(&ico[..6], &[0, 0, 1, 0, 1, 0]);
         assert_eq!(&ico[6..8], &[0, 0]); // 256x256
+    }
+
+    #[test]
+    fn local_sessions_merge_into_player_stats_and_power_aggregations() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let now = raesir_backend::util::unix_now();
+        let mut seeded = raesir_backend::game_sessions::SessionStore::load(&data_dir);
+        seeded
+            .record_completed(raesir_backend::game_sessions::PlaySession {
+                id: "s1".into(),
+                game_key: "steam:55".into(),
+                title: "Hollow Knight".into(),
+                started_at: now.saturating_sub(3600),
+                ended_at: now.saturating_sub(1800),
+                duration_seconds: 1800,
+            })
+            .unwrap();
+
+        let backend = fixture(dir.path());
+        let game =
+            raesir_backend::catalog::entry("steam", "55", "Hollow Knight", vec![], "fixture");
+        let stats = backend.player_stats(&game, false);
+        assert_eq!(stats.playtime_seconds, Some(1800));
+
+        let history = backend.game_session_history("steam:55", 10);
+        assert_eq!(history.session_count, 1);
+        assert_eq!(history.total_seconds, 1800);
+
+        let today = raesir_backend::game_sessions::today_utc();
+        let year = raesir_backend::game_sessions::date_year(today);
+        backend.set_yearly_goal_target(year, Some(5));
+        assert!(backend.toggle_beaten_game(year, "steam:55"));
+        assert!(backend.is_beaten(year, "steam:55"));
+
+        let period = backend.period_stats(
+            raesir_backend::game_sessions::StatsPeriod::Year,
+            today,
+            &HashMap::new(),
+        );
+        assert_eq!(period.total_seconds, 1800);
+        assert_eq!(period.yearly_goal.as_ref().unwrap().target, 5);
+        assert_eq!(period.yearly_goal.as_ref().unwrap().beaten_count, 1);
+
+        let review = backend.year_in_review(year, &HashMap::new());
+        assert_eq!(review.total_seconds, 1800);
+        assert_eq!(review.beaten_count, 1);
+        assert_eq!(review.goal_target, Some(5));
     }
 }

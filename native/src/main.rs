@@ -32,6 +32,8 @@ mod library;
 mod nexus_account;
 mod providers_ui;
 mod recent;
+mod stats_card_export;
+mod stats_ui;
 mod tray;
 mod video;
 mod views;
@@ -97,6 +99,7 @@ struct Launcher {
     )>,
     eac_modal: Option<eac_ui::EacModalState>,
     eac_task: Option<Task<()>>,
+    stats_modal: Option<stats_ui::StatsModalState>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -276,6 +279,7 @@ impl Launcher {
             provider_task: None,
             eac_modal: None,
             eac_task: None,
+            stats_modal: None,
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -750,6 +754,7 @@ impl Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.stats_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1587,6 +1592,7 @@ impl Render for Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.stats_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1697,6 +1703,10 @@ impl Render for Launcher {
                     cx.stop_propagation();
                     return;
                 }
+                if this.dismiss_statistics(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.providers_open {
                     this.providers_open = false;
                     cx.stop_propagation();
@@ -1773,10 +1783,34 @@ impl Render for Launcher {
                     cx.stop_propagation();
                     return;
                 }
+                if key.key == "left"
+                    && this
+                        .stats_modal
+                        .as_mut()
+                        .is_some_and(|s| s.step_review_slide(-1))
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if key.key == "right"
+                    && this
+                        .stats_modal
+                        .as_mut()
+                        .is_some_and(|s| s.step_review_slide(1))
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if key.key == "escape" {
                     if this.confirm.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
+                        return;
+                    }
+                    if this.dismiss_statistics(cx) {
+                        cx.stop_propagation();
                         return;
                     }
                     if this.mods.is_some() && (this.menu || this.downloads_open) {
@@ -1922,6 +1956,9 @@ impl Render for Launcher {
             .when(self.providers_open, |d| d.child(self.providers_modal(cx)))
             .when(self.eac_modal.is_some(), |d| {
                 d.child(self.eac_modal_view(cx))
+            })
+            .when(self.stats_modal.is_some(), |d| {
+                d.child(self.statistics_modal(cx))
             })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))
