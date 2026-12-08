@@ -23,14 +23,18 @@ mod backend;
 mod compatibility;
 mod controller;
 mod details;
+mod diagnostics_ui;
 mod downloads;
 mod eac_ui;
 mod game_activity;
 mod game_settings_ui;
+mod launch_settings_ui;
 mod header;
 mod icons;
 mod library;
+mod mangohud_ui;
 mod nexus_account;
+mod proton_ui;
 mod providers_ui;
 mod recent;
 mod stats_card_export;
@@ -102,6 +106,13 @@ struct Launcher {
     eac_task: Option<Task<()>>,
     stats_modal: Option<stats_ui::StatsModalState>,
     game_settings: Option<game_settings_ui::GameSettingsState>,
+    proton_modal: Option<proton_ui::ProtonModalState>,
+    proton_fetch_task: Option<Task<()>>,
+    mangohud_modal: Option<mangohud_ui::MangoHudModalState>,
+    game_settings_modal: Option<launch_settings_ui::GameSettingsModalState>,
+    diagnostic_banner: Option<raesir_backend::diagnostics::DiagnosticReport>,
+    diagnostic_log_open: bool,
+    diagnostic_fixing: bool,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -283,6 +294,13 @@ impl Launcher {
             eac_task: None,
             stats_modal: None,
             game_settings: None,
+            proton_modal: None,
+            proton_fetch_task: None,
+            mangohud_modal: None,
+            game_settings_modal: None,
+            diagnostic_banner: None,
+            diagnostic_log_open: false,
+            diagnostic_fixing: false,
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -766,6 +784,10 @@ impl Launcher {
             || self.eac_modal.is_some()
             || self.stats_modal.is_some()
             || self.game_settings.is_some()
+            || self.proton_modal.is_some()
+            || self.mangohud_modal.is_some()
+            || self.game_settings_modal.is_some()
+            || self.diagnostic_log_open
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1605,6 +1627,10 @@ impl Render for Launcher {
             || self.eac_modal.is_some()
             || self.stats_modal.is_some()
             || self.game_settings.is_some()
+            || self.proton_modal.is_some()
+            || self.mangohud_modal.is_some()
+            || self.game_settings_modal.is_some()
+            || self.diagnostic_log_open
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1708,6 +1734,27 @@ impl Render for Launcher {
                 if this.confirm.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
+                    return;
+                }
+                if this.diagnostic_log_open {
+                    this.diagnostic_log_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.game_settings_modal.is_some() {
+                    this.save_and_close_launch_settings(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.mangohud_modal.is_some() {
+                    this.close_mangohud_settings(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.proton_modal.is_some() {
+                    this.close_proton_manager(cx);
+                    cx.stop_propagation();
                     return;
                 }
                 if this.eac_modal.is_some() {
@@ -1824,6 +1871,27 @@ impl Render for Launcher {
                     if this.confirm.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
+                        return;
+                    }
+                    if this.diagnostic_log_open {
+                        this.diagnostic_log_open = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.game_settings_modal.is_some() {
+                        this.save_and_close_launch_settings(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.mangohud_modal.is_some() {
+                        this.close_mangohud_settings(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.proton_modal.is_some() {
+                        this.close_proton_manager(cx);
+                        cx.stop_propagation();
                         return;
                     }
                     if this.dismiss_statistics(cx) {
@@ -1960,7 +2028,17 @@ impl Render for Launcher {
                 d
             })
             .when(self.details.is_some() && self.mods.is_none(), |d| {
-                d.when_some(self.download_summary(), |d, label| {
+                d.when_some(self.diagnostic_banner_element(cx), |d, banner| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(rems(4.2))
+                            .left(rems(1.5))
+                            .right(rems(1.5))
+                            .child(banner),
+                    )
+                })
+                .when_some(self.download_summary(), |d, label| {
                     d.child(
                         downloads::queue_pill(
                             label,
@@ -1976,6 +2054,18 @@ impl Render for Launcher {
             })
             .when(self.menu, |d| d.child(self.settings(cx)))
             .when(self.providers_open, |d| d.child(self.providers_modal(cx)))
+            .when(self.proton_modal.is_some(), |d| {
+                d.child(self.proton_manager_modal(cx))
+            })
+            .when(self.mangohud_modal.is_some(), |d| {
+                d.child(self.mangohud_modal_view(cx))
+            })
+            .when(self.game_settings_modal.is_some(), |d| {
+                d.child(self.launch_settings_modal_view(cx))
+            })
+            .when(self.diagnostic_log_open, |d| {
+                d.child(self.diagnostic_log_modal(cx))
+            })
             .when(self.eac_modal.is_some(), |d| {
                 d.child(self.eac_modal_view(cx))
             })

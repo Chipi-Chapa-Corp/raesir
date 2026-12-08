@@ -28,6 +28,7 @@ pub(crate) enum Activity {
 pub(crate) struct GameSession {
     pub game: Arc<LibraryGame>,
     pub activity: Activity,
+    pub started_at: Instant,
     // Set after dispatch. A failed process lookup or a game that was already
     // running cannot trigger an automatic exit.
     pub started_by_raesir: Option<bool>,
@@ -280,6 +281,7 @@ impl Launcher {
                     let mut to_start = Vec::new();
                     let mut to_checkpoint = Vec::new();
                     let mut to_finish = Vec::new();
+                    let mut quick_exits = Vec::new();
                     for previous in tracked {
                         let key = &previous.game.key;
                         let Some(current) = this.game_activity.get_mut(key) else {
@@ -338,6 +340,16 @@ impl Launcher {
                                 to_quit.push((key.clone(), processes));
                             }
                             Transition::Clear(message) => {
+                                let elapsed_ms =
+                                    now.saturating_duration_since(previous.started_at).as_millis()
+                                        as u64;
+                                if previous.started_by_raesir == Some(true)
+                                    && matches!(previous.activity, Activity::Running(_))
+                                    && elapsed_ms
+                                        < raesir_backend::diagnostics::FAST_EXIT_SECS * 1000
+                                {
+                                    quick_exits.push((previous.game.clone(), elapsed_ms));
+                                }
                                 game_stopped |=
                                     previous.started_by_raesir == Some(true) && was_running;
                                 if was_running {
@@ -399,6 +411,20 @@ impl Launcher {
                     for (key, processes) in to_quit {
                         this.dispatch_quit_processes(key, processes, cx);
                         changed = false;
+                    }
+                    for (game, elapsed_ms) in quick_exits {
+                        let backend = this.backend.clone();
+                        cx.spawn(async move |this, cx| {
+                            let diag = cx
+                                .background_executor()
+                                .spawn(async move { backend.diagnose_quick_exit(&game, elapsed_ms) })
+                                .await;
+                            if let Some(report) = diag {
+                                this.update(cx, |this, cx| this.show_diagnostic(report, cx))
+                                    .ok();
+                            }
+                        })
+                        .detach();
                     }
                     if changed {
                         this.refresh_game_activity(cx);

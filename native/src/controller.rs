@@ -9,6 +9,7 @@ use std::{collections::HashMap, sync::Arc};
 impl Launcher {
     pub fn start(&mut self, cx: &mut Context<Self>) {
         crate::compatibility::load_cached(self, cx);
+        self.start_proton_auto_updates(cx);
         let backend = self.backend.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let cached = cx
@@ -512,6 +513,11 @@ impl Launcher {
             self.create_shortcut(key, cx);
             return;
         }
+        if kind == "launch_settings" {
+            self.game_menu = None;
+            self.open_launch_settings(key, cx);
+            return;
+        }
         if self.pending_action.is_some() {
             return;
         }
@@ -554,11 +560,13 @@ impl Launcher {
                 return;
             };
             let game = Arc::new(game.source.clone());
+            let now = std::time::Instant::now();
             self.game_activity.insert(
                 key.clone(),
                 crate::game_activity::GameSession {
                     game: game.clone(),
-                    activity: crate::game_activity::Activity::Starting(std::time::Instant::now()),
+                    activity: crate::game_activity::Activity::Starting(now),
+                    started_at: now,
                     started_by_raesir: None,
                     last_checkpoint: None,
                 },
@@ -663,6 +671,13 @@ impl Launcher {
                     }
                 } else {
                     match result {
+                        Err(error) if error == "LAUNCH_DIAGNOSTIC" => {
+                            if let Some(report) = this.backend.take_last_diagnostic() {
+                                this.show_diagnostic(report, cx);
+                            } else {
+                                this.notice("The game exited immediately after launch.".into(), cx);
+                            }
+                        }
                         Err(error)
                             if error == "EAC_SETUP_REQUIRED"
                                 || raesir_backend::eac_setup::is_eac_error(&error) =>

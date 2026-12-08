@@ -146,7 +146,7 @@ pub(crate) fn switch_pill(enabled: bool) -> Div {
         }))
 }
 
-fn setting_switch(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+pub(crate) fn setting_switch(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -257,14 +257,16 @@ impl Launcher {
             }
         });
         let app_update = self.app_update.clone();
+        let diagnostic_banner = self.diagnostic_banner_element(cx);
         div()
             .w_full()
             .pt(rems(self.header_state.bottom() + BANNER_GAP))
             .px(rems(1.5))
-            .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() && app_update.is_none() { 0. } else { BANNER_GAP }))
+            .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() && app_update.is_none() && diagnostic_banner.is_none() { 0. } else { BANNER_GAP }))
             .flex()
             .flex_col()
             .gap(rems(0.5))
+            .when_some(diagnostic_banner, |d, banner| d.child(banner))
             .when_some(app_update, |d, state| {
                 let version = state.release().version.clone();
                 let busy = state.busy();
@@ -620,6 +622,36 @@ impl Launcher {
                         ),
                     ),
             )
+            .when(self.host == Os::Linux, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("Proton")
+                        .child(
+                            text_button("manage-proton-setting", "Manage").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_proton_manager(None, cx);
+                                }),
+                            ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child("MangoHud")
+                        .child(
+                            text_button("configure-mangohud-setting", "Configure").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.open_mangohud_settings(None, cx);
+                                }),
+                            ),
+                        ),
+                )
+            })
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(self.nexus_account_settings(cx))
             })

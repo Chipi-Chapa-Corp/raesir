@@ -325,6 +325,127 @@ pub fn run_to_completion(target: &ActionTarget) -> Result<(), String> {
 /// starts. A launch still running after this is left to the game.
 const LAUNCH_GRACE: Duration = Duration::from_secs(20);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MonitoredLaunch {
+    Running,
+    FastExit {
+        exit_code: Option<i32>,
+        elapsed_ms: u64,
+        log: String,
+    },
+}
+
+/// Start a tuned command, stream stderr/stdout into `log_path`, launch optional
+/// companion programs, run `post_launch_script` when the game exits, and return
+/// `FastExit` if the process terminates quickly (`< fast_exit_window`).
+pub fn launch_monitored(
+    target: &ActionTarget,
+    log_path: &std::path::Path,
+    fast_exit_window: Duration,
+    companions: &[crate::launch_tuning::CompanionProgram],
+    post_launch_script: Option<String>,
+) -> Result<MonitoredLaunch, String> {
+    let mut command = client_command(target, false)?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let env_for_hooks = match target {
+        ActionTarget::Command { env, .. } => env.clone(),
+        _ => Default::default(),
+    };
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("Could not start the game: {e}"))?;
+    let started = Instant::now();
+    let companion_children = crate::launch_tuning::spawn_companions(companions, &env_for_hooks);
+
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let log_file = std::fs::File::create(log_path)
+        .ok()
+        .map(|f| Arc::new(Mutex::new(f)));
+    let buffer = Arc::new(Mutex::new(VecDeque::<String>::new()));
+
+    let spawn_reader = |stream: Box<dyn std::io::Read + Send>,
+                        buffer: Arc<Mutex<VecDeque<String>>>,
+                        log_file: Option<Arc<Mutex<std::fs::File>>>| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            for line in BufReader::new(stream).lines() {
+                let Ok(line) = line else { break };
+                if let Some(file) = &log_file
+                    && let Ok(mut guard) = file.lock()
+                {
+                    let _ = writeln!(guard, "{line}");
+                }
+                let mut guard = buffer.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.len() >= 512 {
+                    guard.pop_front();
+                }
+                guard.push_back(line);
+            }
+            let _ = tx.send(());
+        });
+        rx
+    };
+
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|s| spawn_reader(Box::new(s), buffer.clone(), log_file.clone()));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|s| spawn_reader(Box::new(s), buffer.clone(), log_file.clone()));
+
+    let deadline = started + fast_exit_window;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                for rx in [stdout_rx, stderr_rx].into_iter().flatten() {
+                    let _ = rx.recv_timeout(Duration::from_millis(500));
+                }
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                for mut comp in companion_children {
+                    let _ = comp.kill();
+                    let _ = comp.wait();
+                }
+                if let Some(script) = post_launch_script.as_deref() {
+                    let _ = crate::launch_tuning::run_script(script, &env_for_hooks);
+                }
+                let log = buffer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                return Ok(MonitoredLaunch::FastExit {
+                    exit_code: status.code(),
+                    elapsed_ms,
+                    log,
+                });
+            }
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            _ => break,
+        }
+    }
+
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        for mut comp in companion_children {
+            let _ = comp.kill();
+            let _ = comp.wait();
+        }
+        if let Some(script) = post_launch_script.as_deref() {
+            let _ = crate::launch_tuning::run_script(script, &env_for_hooks);
+        }
+    });
+    Ok(MonitoredLaunch::Running)
+}
+
 /// Start a game through its client and watch the first moments of the launch,
 /// so a client that refuses to start the game reports why.
 pub fn launch_watched(target: &ActionTarget) -> Result<(), String> {
@@ -664,6 +785,50 @@ mod tests {
                 .unwrap_err()
                 .contains("exit status: 4")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn monitored_launch_captures_fast_exit_logs_and_runs_post_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("launch.log");
+        let post_marker = dir.path().join("post.txt");
+        let post_script = dir.path().join("post.sh");
+        std::fs::write(
+            &post_script,
+            format!("#!/bin/sh\necho done > '{}'\n", post_marker.display()),
+        )
+        .unwrap();
+        let target = ActionTarget::Command {
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo '0024:err:module:import_dll Library MSVCP140.dll (which is needed by L\"C:\\\\game.exe\") not found' >&2; exit 1".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+        };
+        let outcome = launch_monitored(
+            &target,
+            &log_path,
+            Duration::from_secs(5),
+            &[],
+            Some(post_script.to_string_lossy().into_owned()),
+        )
+        .unwrap();
+        let MonitoredLaunch::FastExit {
+            exit_code,
+            elapsed_ms,
+            log,
+        } = outcome
+        else {
+            panic!("expected fast exit");
+        };
+        assert_eq!(exit_code, Some(1));
+        assert!(elapsed_ms < 5000);
+        assert!(log.contains("MSVCP140.dll"));
+        assert!(std::fs::read_to_string(&log_path).unwrap().contains("MSVCP140.dll"));
+        assert_eq!(std::fs::read_to_string(&post_marker).unwrap().trim(), "done");
     }
 
     use super::*;

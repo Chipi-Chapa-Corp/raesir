@@ -1614,6 +1614,7 @@ impl Launcher {
                 .unwrap_or(&state.store_title),
             state.store_name
         );
+        let game_key = state.game_key.clone();
         let error = state.error.clone();
         let status = state.status.clone();
         let scroll = state.scroll.clone();
@@ -1654,6 +1655,40 @@ impl Launcher {
                                     this.close_game_settings(window, cx);
                                 }),
                             ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.4))
+                        .child(
+                            div()
+                                .px(rems(0.6))
+                                .py(rems(0.26))
+                                .rounded_full()
+                                .text_size(rems(0.86))
+                                .bg(rgba(0x9ff4bc2e))
+                                .text_color(rgb(0x9ff4bc))
+                                .child("Cover & metadata"),
+                        )
+                        .child(
+                            div()
+                                .id("switch-to-launch-settings")
+                                .px(rems(0.6))
+                                .py(rems(0.26))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_size(rems(0.86))
+                                .bg(rgba(0xffffff12))
+                                .hover(|s| s.bg(rgba(0xffffff22)))
+                                .text_color(rgb(0xdce6e1))
+                                .child("Launch & compatibility")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let key = game_key.clone();
+                                    this.close_game_settings(window, cx);
+                                    this.open_launch_settings(key, cx);
+                                })),
                         ),
                 )
                 .when_some(error, |d, error| {
