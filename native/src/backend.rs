@@ -1834,6 +1834,22 @@ impl Backend {
         )
     }
 
+    pub fn console_on_connect(&self) -> bool {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("console_on_connect")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_console_on_connect(&self, enabled: bool) {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("console_on_connect".into(), serde_json::json!(enabled));
+    }
+
     pub fn check_game_updates(&self, force: bool) -> (HashMap<String, Progress>, Vec<String>) {
         if self.fixture.is_some()
             || self.closing.load(Ordering::SeqCst)
@@ -4294,20 +4310,25 @@ mod tests {
         let backend = fixture(dir.path());
         assert!(backend.automatic_game_updates());
         assert!(!backend.exit_with_game());
+        assert!(!backend.console_on_connect());
         backend.set_zoom(19.);
         backend.set_automatic_game_updates(false);
         backend.set_exit_with_game(true);
+        backend.set_console_on_connect(true);
         backend.save_ui();
         let reopened = fixture(dir.path());
         assert!(!reopened.automatic_game_updates());
         assert!(reopened.exit_with_game());
+        assert!(reopened.console_on_connect());
         assert_eq!(reopened.zoom(), 19.);
         reopened.set_automatic_game_updates(true);
         reopened.set_exit_with_game(false);
+        reopened.set_console_on_connect(false);
         reopened.save_ui();
         let reopened = fixture(dir.path());
         assert!(reopened.automatic_game_updates());
         assert!(!reopened.exit_with_game());
+        assert!(!reopened.console_on_connect());
     }
 
     #[test]

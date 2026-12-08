@@ -559,7 +559,51 @@ impl Launcher {
         cx.notify();
     }
 
+    pub(crate) fn providers_action_count(&self) -> usize {
+        self.backend.provider_statuses().len() * 2
+    }
+
+    pub(crate) fn activate_provider_action(&mut self, index: usize, cx: &mut Context<Self>) {
+        let statuses = self.backend.provider_statuses();
+        let provider_idx = index / 2;
+        let is_secondary = index % 2 == 1;
+        let Some(status) = statuses.get(provider_idx) else {
+            return;
+        };
+        let id = status.id;
+        if !is_secondary {
+            self.toggle_provider_panel(id, cx);
+            return;
+        }
+        if id == ProviderId::Xbox {
+            if !status.detected && status.managed_installable {
+                self.configure_ferestre(FerestreSetup::Install, cx);
+            } else if status.detected && status.signed_in == Some(false) {
+                self.configure_ferestre(FerestreSetup::SignIn, cx);
+            } else if status.detected && status.signed_in == Some(true) {
+                self.configure_ferestre(FerestreSetup::SignOut, cx);
+            } else {
+                self.choose_provider_path(id, cx);
+            }
+        } else if id == ProviderId::EpicV2 {
+            if !status.detected && status.managed_installable {
+                self.install_provider(id, cx);
+            } else if status.detected && status.signed_in == Some(false) {
+                self.sign_in_epic_v2(None, cx);
+            } else if status.detected && status.signed_in == Some(true) {
+                self.sign_out_epic_v2(cx);
+            } else {
+                self.choose_provider_path(id, cx);
+            }
+        } else if !status.detected && status.managed_installable {
+            self.install_provider(id, cx);
+        } else {
+            self.choose_provider_path(id, cx);
+        }
+    }
+
     pub(crate) fn providers_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let focused_action = self.desktop_pad.focused_providers();
         let statuses = self.backend.provider_statuses();
         let active_task = self
             .provider_task
@@ -655,6 +699,8 @@ impl Launcher {
                                     }
                                 });
 
+                            let row_focused = focused_action.is_some_and(|f| f / 2 == idx);
+                            let secondary_focused = focused_action == Some(idx * 2 + 1);
                             div()
                                 .flex_none()
                                 .flex()
@@ -663,6 +709,13 @@ impl Launcher {
                                 .p(rems(0.85))
                                 .rounded(rems(0.9))
                                 .bg(rgba(0xffffff0f))
+                                .when(row_focused, |d| {
+                                    d.border_1()
+                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                        .when(secondary_focused, |d| {
+                                            d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                                        })
+                                })
                                 .child(
                                     div()
                                         .flex()

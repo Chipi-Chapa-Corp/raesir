@@ -5744,6 +5744,7 @@ dependencies = [
  "gpui_ce_elements",
  "gpui_ce_platform",
  "image",
+ "libc",
  "libloading",
  "raesir-backend",
  "raw-window-handle",

@@ -159,6 +159,10 @@ pub struct ModBrowser {
     all_rows: Vec<Row>,
     rows: Vec<usize>,
     scroll: UniformListScrollHandle,
+    pad_focus: Option<usize>,
+    pad_search_open: bool,
+    profile_focus: usize,
+    columns: usize,
     zoom: f32,
     loading: bool,
     installing: Option<String>,
@@ -251,6 +255,10 @@ impl Launcher {
                 all_rows: Vec::new(),
                 rows: Vec::new(),
                 scroll: UniformListScrollHandle::new(),
+                pad_focus: None,
+                pad_search_open: false,
+                profile_focus: 0,
+                columns: 4,
                 zoom,
                 loading: false,
                 installing: None,
@@ -276,9 +284,14 @@ impl Launcher {
                 nexus_archive: None,
             }
         });
+        let focus_search = !self.console_mode && !self.desktop_pad.visible;
         page.update(cx, |page, cx| {
             page.load(false, cx);
-            page.focus_search(window, cx);
+            if focus_search {
+                page.focus_search(window, cx);
+            } else {
+                page.pad_focus = Some(0);
+            }
         });
         self.mods = Some(page);
         self.menu = false;
@@ -291,6 +304,247 @@ impl Launcher {
 impl ModBrowser {
     pub(crate) fn game(&self) -> &LibraryGame {
         &self.game
+    }
+
+    pub(crate) fn clear_pad_focus(&mut self) {
+        self.pad_focus = None;
+        self.card_tilt.clear();
+    }
+
+    pub(crate) fn set_search_query(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.emplace(text, cx));
+    }
+
+    pub(crate) fn set_profile_name(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.profile_name.update(cx, |s, cx| s.emplace(text, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn current_query(&self, cx: &App) -> String {
+        self.search.read(cx).as_str().to_owned()
+    }
+
+    pub(crate) fn current_profile_name(&self, cx: &App) -> String {
+        self.profile_name.read(cx).as_str().to_owned()
+    }
+
+    pub(crate) fn close_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pad_search_open = false;
+        if let Some(owner) = self.owner.upgrade() {
+            let focus = owner.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_pad(
+        &mut self,
+        pad: crate::gamepad::Pad,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<crate::console::osk::OskTarget> {
+        use crate::gamepad::Pad;
+        if let Some(details) = self.details.clone() {
+            details.update(cx, |page, cx| page.on_pad(pad, window, cx));
+            return None;
+        }
+        if self.pad_search_open && pad == Pad::B {
+            self.set_search_query("", cx);
+            self.close_pad_search(window, cx);
+            return None;
+        }
+        if self.dialog.is_some() {
+            match pad {
+                Pad::B => {
+                    self.dismiss_overlay(window, cx);
+                }
+                Pad::Y
+                    if matches!(
+                        self.dialog,
+                        Some(profile_ui::Dialog::Create | profile_ui::Dialog::Rename { .. })
+                    ) =>
+                {
+                    return Some(crate::console::osk::OskTarget::ModProfileName);
+                }
+                Pad::A => {
+                    self.submit_dialog(cx);
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if self.profiles_open {
+            let count = self
+                .snapshot
+                .as_ref()
+                .map_or(0, |s| s.profiles.len());
+            match pad {
+                Pad::Up if count > 0 => {
+                    self.profile_focus = (self.profile_focus + count - 1) % count;
+                    cx.notify();
+                }
+                Pad::Down if count > 0 => {
+                    self.profile_focus = (self.profile_focus + 1) % count;
+                    cx.notify();
+                }
+                Pad::A => {
+                    if let Some(id) = self
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.profiles.get(self.profile_focus))
+                        .map(|p| p.id.clone())
+                    {
+                        self.choose_profile(id, cx);
+                    }
+                }
+                Pad::X => {
+                    self.open_profile_dialog(profile_ui::Dialog::Create, window, cx);
+                    return Some(crate::console::osk::OskTarget::ModProfileName);
+                }
+                Pad::B | Pad::Start => {
+                    self.profiles_open = false;
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return None;
+        }
+
+        let total = self.rows.len();
+        let cols = self.columns.max(1);
+        let cur = self.pad_focus.unwrap_or(0).min(total.saturating_sub(1));
+        match pad {
+            Pad::Up | Pad::Down | Pad::Left | Pad::Right => {
+                if total == 0 {
+                    return None;
+                }
+                let next = match pad {
+                    Pad::Left => cur.saturating_sub(1),
+                    Pad::Right => (cur + 1).min(total - 1),
+                    Pad::Up => cur.saturating_sub(cols),
+                    Pad::Down => (cur + cols).min(total - 1),
+                    _ => cur,
+                };
+                self.pad_focus = Some(next);
+                self.scroll.scroll_to_item(next / cols, ScrollStrategy::Nearest);
+                self.card_tilt
+                    .hover_at(next as u64, 0., -0.2, window, cx, |this| {
+                        &mut this.card_tilt
+                    });
+                cx.notify();
+            }
+            Pad::ScrollUp if total > 0 => {
+                let next = cur.saturating_sub(cols);
+                self.pad_focus = Some(next);
+                self.scroll.scroll_to_item(next / cols, ScrollStrategy::Nearest);
+                self.card_tilt
+                    .hover_at(next as u64, 0., -0.2, window, cx, |this| {
+                        &mut this.card_tilt
+                    });
+                cx.notify();
+            }
+            Pad::ScrollDown if total > 0 => {
+                let next = (cur + cols).min(total - 1);
+                self.pad_focus = Some(next);
+                self.scroll.scroll_to_item(next / cols, ScrollStrategy::Nearest);
+                self.card_tilt
+                    .hover_at(next as u64, 0., -0.2, window, cx, |this| {
+                        &mut this.card_tilt
+                    });
+                cx.notify();
+            }
+            Pad::A => {
+                if let Some(&row_idx) = self.rows.get(cur)
+                    && let Some(row) = self.all_rows.get(row_idx)
+                {
+                    let id = row.id.clone();
+                    self.open_mod(&id, window, cx);
+                }
+            }
+            Pad::X => {
+                if let Some(&row_idx) = self.rows.get(cur)
+                    && let Some(row) = self.all_rows.get(row_idx)
+                {
+                    let id = row.id.clone();
+                    let installed = row.installed;
+                    if self.mod_action(&id, installed, cx).is_ok()
+                        && self.installing.as_deref() != Some(&id)
+                    {
+                        self.request_mod_change(id, installed, window, cx);
+                    }
+                }
+            }
+            Pad::Y => {
+                self.pad_search_open = true;
+                self.focus_search(window, cx);
+                cx.notify();
+                return Some(crate::console::osk::OskTarget::ModSearch);
+            }
+            Pad::LB | Pad::RB => {
+                if self.shows_installation_filter() {
+                    let delta: isize = if pad == Pad::LB { -1 } else { 1 };
+                    let was_installed = self.filter == 1;
+                    self.filter = ((self.filter as isize + delta).rem_euclid(3)) as u8;
+                    self.pad_focus = Some(0);
+                    if self.filter == 1 {
+                        self.catalog_task = None;
+                    } else if was_installed {
+                        self.load_discovery(None, false, false, cx);
+                    }
+                    self.filter_rows(cx);
+                }
+            }
+            Pad::LT | Pad::RT => {
+                let online = raesir_backend::mods::can_discover_mods(&self.game);
+                let orders: Vec<CatalogOrder> = if online {
+                    vec![
+                        CatalogOrder::All,
+                        CatalogOrder::Trending,
+                        CatalogOrder::Downloads,
+                    ]
+                } else {
+                    vec![CatalogOrder::All, CatalogOrder::Downloads]
+                };
+                let idx = orders.iter().position(|&o| o == self.order).unwrap_or(0) as isize;
+                let delta = if pad == Pad::LT { -1 } else { 1 };
+                self.order = orders[(idx + delta).rem_euclid(orders.len() as isize) as usize];
+                self.rebuild_rows(cx);
+                if self.filter != 1 {
+                    self.load_discovery(None, false, false, cx);
+                }
+            }
+            Pad::Start => {
+                if self.manages_profiles() {
+                    self.profiles_open = !self.profiles_open;
+                    self.profile_focus = 0;
+                    cx.notify();
+                } else {
+                    self.kind_filter = match self.kind_filter {
+                        ModKindFilter::All => ModKindFilter::Mods,
+                        ModKindFilter::Mods => ModKindFilter::Dependencies,
+                        ModKindFilter::Dependencies => ModKindFilter::All,
+                    };
+                    self.filter_rows(cx);
+                }
+            }
+            Pad::Select => {
+                if let Some(owner) = self.owner.upgrade() {
+                    let key = self.game.key.clone();
+                    owner.update(cx, |this, cx| this.action(key, "launch-modded", cx));
+                }
+            }
+            Pad::B => {
+                if let Some(owner) = self.owner.upgrade() {
+                    owner.update(cx, |this, cx| {
+                        this.mods = None;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    });
+                }
+            }
+            _ => {}
+        }
+        None
     }
 
     pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1808,27 +2062,70 @@ impl ModBrowser {
                         d.child(self.overwrite_pill(cx))
                     }),
             )
-            .child(
-                header::search_field(
-                    "mods-search-pill",
-                    "search-mods",
-                    &self.search,
-                    self.search_size,
-                    "Search mods",
-                    window,
-                    cx,
-                )
-                .on_prepaint(cx.listener(
-                    |this, paint: &InteractivityPrepaint, window, cx| {
-                        let width = paint.bounds.size.width / window.rem_size();
-                        let size = SearchSize::for_width(width);
-                        if this.search_size != size {
-                            this.search_size = size;
-                            cx.notify();
+            .child({
+                let pad_controls = self.owner.upgrade().and_then(|o| {
+                    let owner = o.read(cx);
+                    let search_focused = self.search.focus_handle(cx).is_focused(window);
+                    ((owner.console_mode || owner.desktop_pad.visible)
+                        && !self.pad_search_open
+                        && !search_focused)
+                        .then_some(owner.gamepad_family)
+                });
+                if let Some(family) = pad_controls {
+                    use crate::gamepad::Pad;
+                    let hints: &[(Pad, &'static str)] = &[
+                        (Pad::A, "Details"),
+                        (Pad::X, "Install"),
+                        (Pad::Y, "Search"),
+                        (Pad::B, "Back"),
+                    ];
+                    crate::console::glyphs::controls_pill(
+                        "mods-pad-controls-pill",
+                        family,
+                        hints,
+                        2.9,
+                        28.,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.pad_search_open = true;
+                        this.focus_search(window, cx);
+                        if let Some(owner) = this.owner.upgrade() {
+                            let query = this.current_query(cx);
+                            owner.update(cx, |owner, cx| {
+                                if owner.console_mode {
+                                    owner.open_osk(
+                                        "Search mods",
+                                        crate::console::osk::OskTarget::ModSearch,
+                                        &query,
+                                        cx,
+                                    );
+                                }
+                            });
                         }
-                    },
-                )),
-            )
+                        cx.notify();
+                    }))
+                } else {
+                    header::search_field(
+                        "mods-search-pill",
+                        "search-mods",
+                        &self.search,
+                        self.search_size,
+                        "Search mods",
+                        window,
+                        cx,
+                    )
+                    .on_prepaint(cx.listener(
+                        |this, paint: &InteractivityPrepaint, window, cx| {
+                            let width = paint.bounds.size.width / window.rem_size();
+                            let size = SearchSize::for_width(width);
+                            if this.search_size != size {
+                                this.search_size = size;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                }
+            })
             .child(
                 div()
                     .flex()
@@ -1965,6 +2262,7 @@ impl Render for ModBrowser {
         };
         self.maintain_thumbnails(first, after, window, cx);
         let this = cx.weak_entity();
+        self.columns = columns;
         let row_count = (self.rows.len() + offset).div_ceil(columns);
         let remote_rows = self
             .rows

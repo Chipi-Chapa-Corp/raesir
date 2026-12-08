@@ -118,8 +118,15 @@ impl ModBrowser {
                             id: p.id.clone(),
                             name: p.name.clone(),
                         };
+                        let focused = self.profile_focus == i;
                         div()
                             .w_full()
+                            .rounded(rems(0.6))
+                            .when(focused, |d| {
+                                d.border_1()
+                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                            })
                             .flex()
                             .items_center()
                             .child(
@@ -175,7 +182,7 @@ impl ModBrowser {
             .into_any_element()
     }
 
-    fn submit_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn submit_dialog(&mut self, cx: &mut Context<Self>) {
         if self.loading || self.installing.is_some() {
             return;
         }

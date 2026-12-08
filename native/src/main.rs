@@ -21,13 +21,16 @@ mod artwork;
 mod backdrop;
 mod backend;
 mod compatibility;
+mod console;
 mod controller;
+mod desktop_pad;
 mod details;
 mod diagnostics_ui;
 mod downloads;
 mod eac_ui;
 mod game_activity;
 mod game_settings_ui;
+mod gamepad;
 mod launch_settings_ui;
 mod header;
 mod icons;
@@ -221,12 +224,20 @@ struct Launcher {
     frame_pending: bool,
     row_height: f32,
     card_tilt: views::CardTilt,
+    console_mode: bool,
+    pad_search_open: bool,
+    desktop_pad: desktop_pad::DesktopPadState,
+    osk: Option<console::osk::OskState>,
+    gamepad_family: gamepad::GlyphFamily,
+    gamepad_reader: Option<gamepad::GamepadReader>,
+    _gamepad_task: Option<Task<()>>,
 }
 
 impl Launcher {
     fn new(
         backend: Arc<backend::Backend>,
         shell: app_shell::SharedShell,
+        start_console: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -290,6 +301,8 @@ impl Launcher {
             downloads: None,
             downloads_open: false,
             add_modal_open: false,
+            focused: None,
+            controls_pill: start_console.then_some(gamepad::GlyphFamily::default()),
             zoom,
             viewport: f32::from(window.viewport_size().width),
         };
@@ -311,10 +324,33 @@ impl Launcher {
             }
         });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            let active = window.is_window_active();
+            if let Some(reader) = &this.gamepad_reader {
+                reader.set_paused(!active);
+            }
+            if active {
                 this.refresh_on_focus(cx);
             }
         });
+        let (gamepad_reader, gamepad_task) = match gamepad::GamepadReader::start() {
+            Some((reader, mut rx)) => {
+                let task = cx.spawn_in(window, async move |this, cx| {
+                    use futures::StreamExt;
+                    while let Some(event) = rx.next().await {
+                        let ok = this
+                            .update_in(cx, |launcher, window, cx| {
+                                launcher.on_gamepad_event(event, window, cx);
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                    }
+                });
+                (Some(reader), Some(task))
+            }
+            None => (None, None),
+        };
         let mut launcher = Self {
             backend,
             shell,
@@ -438,6 +474,19 @@ impl Launcher {
             frame_pending: false,
             row_height: 0.,
             card_tilt: views::CardTilt::default(),
+            console_mode: start_console,
+            pad_search_open: false,
+            desktop_pad: {
+                let mut pad = desktop_pad::DesktopPadState::default();
+                if start_console {
+                    pad.show();
+                }
+                pad
+            },
+            osk: None,
+            gamepad_family: gamepad::GlyphFamily::default(),
+            gamepad_reader,
+            _gamepad_task: gamepad_task,
         };
         if std::env::var_os("RAESIR_EAC_FIXTURE").is_some() {
             launcher.open_eac_setup(cx);
@@ -828,6 +877,213 @@ impl Launcher {
         } else {
             0
         }
+    }
+
+    pub(crate) fn toggle_console_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.console_mode = !self.console_mode;
+        if self.console_mode {
+            self.desktop_pad.show();
+        } else {
+            self.osk = None;
+            self.pad_search_open = false;
+            self.desktop_pad.hide();
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pad_search_open = true;
+        window.focus(&self.search.focus_handle(cx), cx);
+        if self.console_mode {
+            let current = self.query.clone();
+            self.open_osk(
+                if self.in_store_mode() {
+                    "Search stores"
+                } else {
+                    "Search games"
+                },
+                console::osk::OskTarget::LibrarySearch,
+                &current,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.osk = None;
+        self.pad_search_open = false;
+        self.search.update(cx, |s, cx| s.emplace("", cx));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_osk(
+        &mut self,
+        title: &str,
+        target: console::osk::OskTarget,
+        initial: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.console_mode {
+            return;
+        }
+        self.osk = Some(console::osk::OskState::new(title, target, initial));
+        cx.notify();
+    }
+
+    pub(crate) fn apply_osk_action(
+        &mut self,
+        action: console::osk::OskAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use console::osk::{OskAction, OskTarget};
+        let Some(target) = self.osk.as_ref().map(|o| (o.target.clone(), o.initial.clone())) else {
+            return;
+        };
+        match action {
+            OskAction::None => cx.notify(),
+            OskAction::Changed(text) => {
+                match target.0 {
+                    OskTarget::LibrarySearch => {
+                        self.search.update(cx, |s, cx| s.emplace(&text, cx));
+                    }
+                    OskTarget::ModSearch => {
+                        if let Some(mods) = &self.mods {
+                            mods.update(cx, |m, cx| m.set_search_query(&text, cx));
+                        }
+                    }
+                    OskTarget::ModProfileName => {
+                        if let Some(mods) = &self.mods {
+                            mods.update(cx, |m, cx| m.set_profile_name(&text, cx));
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            OskAction::Submit(text) => {
+                self.osk = None;
+                match target.0 {
+                    OskTarget::LibrarySearch => {
+                        self.pad_search_open = false;
+                        self.search.update(cx, |s, cx| s.emplace(&text, cx));
+                    }
+                    OskTarget::ModSearch => {
+                        if let Some(mods) = &self.mods {
+                            mods.update(cx, |m, cx| {
+                                m.set_search_query(&text, cx);
+                                m.close_pad_search(window, cx);
+                            });
+                        }
+                    }
+                    OskTarget::ModProfileName => {
+                        if let Some(mods) = &self.mods {
+                            mods.update(cx, |m, cx| {
+                                m.set_profile_name(&text, cx);
+                                m.on_pad(gamepad::Pad::A, window, cx);
+                            });
+                        }
+                    }
+                }
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+            OskAction::Cancel => {
+                self.osk = None;
+                match target.0 {
+                    OskTarget::LibrarySearch => {
+                        self.pad_search_open = false;
+                        self.search.update(cx, |s, cx| s.emplace(&target.1, cx));
+                    }
+                    OskTarget::ModSearch => {
+                        if let Some(mods) = &self.mods {
+                            mods.update(cx, |m, cx| {
+                                m.set_search_query(&target.1, cx);
+                                m.close_pad_search(window, cx);
+                            });
+                        }
+                    }
+                    OskTarget::ModProfileName => {
+                        if let Some(mods) = &self.mods {
+                            mods.update(cx, |m, cx| m.set_profile_name(&target.1, cx));
+                        }
+                    }
+                }
+                window.focus(&self.focus, cx);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn on_gamepad_event(
+        &mut self,
+        event: gamepad::PadEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            gamepad::PadEvent::Connected {
+                family, plugged, ..
+            } => {
+                self.gamepad_family = family;
+                if plugged && self.backend.console_on_connect() && !self.console_mode {
+                    self.console_mode = true;
+                    self.desktop_pad.show();
+                }
+                cx.notify();
+            }
+            gamepad::PadEvent::Disconnected { remaining } => {
+                self.gamepad_family = remaining.map_or(gamepad::GlyphFamily::Xbox, |(_, f)| f);
+                cx.notify();
+            }
+            gamepad::PadEvent::Press(pad) => {
+                if !window.is_window_active() || self.closing {
+                    return;
+                }
+                self.dispatch_pad(pad, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn dispatch_pad(
+        &mut self,
+        pad: gamepad::Pad,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(osk) = self.osk.as_mut() {
+            let action = osk.on_pad(pad);
+            self.apply_osk_action(action, window, cx);
+            return;
+        }
+        if self.handle_modal_pad(pad, window, cx) {
+            return;
+        }
+        if let Some(mods) = self.mods.clone() {
+            let osk_req = mods.update(cx, |m, cx| m.on_pad(pad, window, cx));
+            if self.console_mode
+                && let Some(target) = osk_req
+            {
+                let (title, initial) = match target {
+                    console::osk::OskTarget::ModSearch => {
+                        ("Search mods", mods.read(cx).current_query(cx))
+                    }
+                    console::osk::OskTarget::ModProfileName => {
+                        ("Profile name", mods.read(cx).current_profile_name(cx))
+                    }
+                    console::osk::OskTarget::LibrarySearch => ("Search library", self.query.clone()),
+                };
+                self.open_osk(title, target, &initial, cx);
+            }
+            return;
+        }
+        if let Some(details) = self.details.clone() {
+            details.update(cx, |page, cx| page.on_pad(pad, window, cx));
+            return;
+        }
+        self.on_desktop_pad(pad, window, cx);
     }
 
     fn reset_rows(&mut self) {
@@ -1656,6 +1912,13 @@ impl Render for Launcher {
         }
         let viewport = f32::from(window.viewport_size().width);
         self.viewport_height = f32::from(window.viewport_size().height);
+        let search_focused = self.search.focus_handle(cx).is_focused(window);
+        if !search_focused && self.osk.is_none() && self.pad_search_open {
+            self.pad_search_open = false;
+        }
+        let show_controls_pill = (self.console_mode || self.desktop_pad.visible)
+            && !self.pad_search_open
+            && !search_focused;
         let header_state = HeaderState {
             store: self.store,
             visible_stores: self.backend.visible_stores(),
@@ -1671,6 +1934,8 @@ impl Render for Launcher {
             downloads: self.download_summary(),
             downloads_open: self.downloads_open,
             add_modal_open: self.sideload_modal.is_some(),
+            focused: self.active_header_target(),
+            controls_pill: show_controls_pill.then_some(self.gamepad_family),
             zoom: self.zoom,
             viewport,
         };
@@ -1722,6 +1987,16 @@ impl Render for Launcher {
             || self.confirm.is_some()
         {
             self.card_tilt.clear();
+        } else if let Some(&game_idx) = self
+            .desktop_pad
+            .focused_grid()
+            .and_then(|pos| self.visible.get(pos))
+            && self.card_tilt.sample(game_idx as u64).is_none()
+        {
+            self.card_tilt
+                .hover_at(game_idx as u64, 0., -0.2, window, cx, |this| {
+                    &mut this.card_tilt
+                });
         }
         self.card_tilt.release_textures(window);
         let this = cx.weak_entity();
@@ -1817,6 +2092,16 @@ impl Render for Launcher {
             .text_color(rgb(0xf0f8f3))
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &ClearSearch, window, cx| {
+                if this.osk.is_some() {
+                    this.apply_osk_action(console::osk::OskAction::Cancel, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.pad_search_open {
+                    this.close_pad_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.confirm.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
@@ -1954,6 +2239,13 @@ impl Render for Launcher {
                     cx.stop_propagation();
                     return;
                 }
+                if let Some(osk) = this.osk.as_mut() {
+                    if let Some(action) = osk.on_key(key) {
+                        this.apply_osk_action(action, window, cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if key.modifiers.control {
                     if key.key == "f" {
                         if let Some(mods) = &this.mods {
@@ -2001,7 +2293,20 @@ impl Render for Launcher {
                     cx.notify();
                     return;
                 }
+                if this.console_mode
+                    && !this.search.focus_handle(cx).is_focused(window)
+                    && let Some(pad) = gamepad::pad_from_key(key)
+                {
+                    this.dispatch_pad(pad, window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if key.key == "escape" {
+                    if this.pad_search_open {
+                        this.close_pad_search(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.replay_game_settings.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
@@ -2108,6 +2413,19 @@ impl Render for Launcher {
                     this.menu = false;
                     this.game_menu = None;
                     window.focus(&this.focus, cx);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if !this.console_mode && this.desktop_pad.visible {
+                    this.desktop_pad.hide();
+                    this.card_tilt.clear();
+                    if let Some(details) = &this.details {
+                        details.update(cx, |d, _| d.clear_pad_focus());
+                    }
+                    if let Some(mods) = &this.mods {
+                        mods.update(cx, |m, _| m.clear_pad_focus());
+                    }
                     cx.notify();
                 }
             }))
@@ -2271,6 +2589,31 @@ impl Render for Launcher {
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))
             .when(self.confirm.is_some(), |d| {
                 d.child(self.confirm_uninstall(cx))
+            })
+            .when_some(self.osk.clone(), |d, osk| {
+                let weak_press = cx.weak_entity();
+                let weak_cancel = cx.weak_entity();
+                d.child(console::osk::render_osk(
+                    &osk,
+                    self.gamepad_family,
+                    move |r, c, window, cx| {
+                        weak_press
+                            .update(cx, |this, cx| {
+                                if let Some(osk) = this.osk.as_mut() {
+                                    let action = osk.activate_key(r, c);
+                                    this.apply_osk_action(action, window, cx);
+                                }
+                            })
+                            .ok();
+                    },
+                    move |window, cx| {
+                        weak_cancel
+                            .update(cx, |this, cx| {
+                                this.apply_osk_action(console::osk::OskAction::Cancel, window, cx);
+                            })
+                            .ok();
+                    },
+                ))
             })
             .when(self.closing, |d| {
                 d.child(
@@ -2446,6 +2789,8 @@ fn main() {
         return;
     }
     let startup = parse_startup_options(&args);
+    let start_console = args.iter().any(|arg| arg == "--console")
+        || std::env::var_os("RAESIR_CONSOLE").is_some();
     let cache_dir = std::env::var_os("RAESIR_CACHE_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -2531,6 +2876,7 @@ fn main() {
                 instance_rx,
                 startup.launch_key,
                 startup.autostart,
+                start_console,
                 cx,
             );
         });

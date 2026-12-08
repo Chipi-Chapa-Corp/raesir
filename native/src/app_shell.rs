@@ -41,6 +41,7 @@ pub struct AppShell {
     tray_tx: futures::channel::mpsc::UnboundedSender<tray::TrayCommand>,
     instance_guard: Option<InstanceGuard>,
     quitting: bool,
+    start_console: bool,
     pub available_update: Option<Release>,
 }
 
@@ -53,6 +54,7 @@ impl AppShell {
         instance_rx: futures::channel::mpsc::UnboundedReceiver<InstanceMessage>,
         initial_launch: Option<String>,
         start_in_tray: bool,
+        start_console: bool,
         cx: &mut App,
     ) -> SharedShell {
         let (tray_tx, mut tray_rx) = futures::channel::mpsc::unbounded();
@@ -63,6 +65,7 @@ impl AppShell {
             tray_tx,
             instance_guard,
             quitting: false,
+            start_console,
             available_update: None,
         }));
 
@@ -203,9 +206,13 @@ impl AppShell {
             shell.borrow_mut().window = None;
         }
 
-        let (backend, update) = {
+        let (backend, update, start_console) = {
             let this = shell.borrow();
-            (this.backend.clone(), this.available_update.clone())
+            (
+                this.backend.clone(),
+                this.available_update.clone(),
+                this.start_console,
+            )
         };
         let bounds = Bounds::centered(None, size(px(1440.), px(960.)), cx);
         let shell_for_window = shell.clone();
@@ -239,8 +246,13 @@ impl AppShell {
                         eprintln!("Could not hide the native X11 frame: {error}");
                     }
                     let root = cx.new(|cx| {
-                        let mut launcher =
-                            Launcher::new(backend.clone(), shell_for_window.clone(), window, cx);
+                        let mut launcher = Launcher::new(
+                            backend.clone(),
+                            shell_for_window.clone(),
+                            start_console,
+                            window,
+                            cx,
+                        );
                         if let Some(release) = update {
                             launcher.app_update = Some(AppUpdateState::Available(release));
                         }

@@ -165,6 +165,17 @@ impl Launcher {
         cx.notify();
     }
 
+    pub(crate) fn trigger_nexus_account_action(&mut self, cx: &mut Context<Self>) {
+        if self.nexus_account.busy() {
+            return;
+        }
+        if matches!(self.nexus_account.status, Status::SignedIn(_)) {
+            self.sign_out_nexus(cx);
+        } else {
+            self.sign_in_nexus(cx);
+        }
+    }
+
     pub(crate) fn nexus_account_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let account = &self.nexus_account;
         if matches!(account.status, Status::Unchecked) {

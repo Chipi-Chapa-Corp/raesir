@@ -130,7 +130,7 @@ pub fn xbox_runtime_notice(
             .any(|system| !system.xbox_runtime)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FerestreSetup {
     Install,
     SignIn,

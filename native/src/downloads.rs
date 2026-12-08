@@ -345,6 +345,53 @@ impl Launcher {
         true
     }
 
+    fn sorted_download_entries(&self) -> Vec<(usize, Progress)> {
+        let mut entries: Vec<_> = self
+            .games
+            .iter()
+            .enumerate()
+            .filter_map(|(index, game)| {
+                let state = self.download_operations.get(&game.source.key)?;
+                download_entry(state).then_some((index, state.clone()))
+            })
+            .collect();
+        entries.sort_by_key(|(index, p)| (queue_order(p), self.games[*index].title.clone()));
+        entries
+    }
+
+    pub(crate) fn download_action_count(&self) -> usize {
+        self.sorted_download_entries().len()
+    }
+
+    pub(crate) fn activate_download_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        let entries = self.sorted_download_entries();
+        let Some((index, state)) = entries.get(row) else {
+            return;
+        };
+        let game = &self.games[*index];
+        let key = game.source.key.clone();
+        if needs_xbox_sign_in(state) {
+            self.retry_ferestre_sign_in(key, state.operation, cx);
+        } else if needs_epic_v2_sign_in(state) {
+            self.sign_in_epic_v2(Some(key), cx);
+        } else if matches!(state.phase, Phase::Available | Phase::Paused | Phase::Failed) {
+            self.control_download(key, true, cx);
+        } else if state.controllable {
+            self.control_download(key, false, cx);
+        } else {
+            self.open_details(&key, cx);
+        }
+    }
+
+    pub(crate) fn open_download_row_details(&mut self, row: usize, cx: &mut Context<Self>) {
+        let entries = self.sorted_download_entries();
+        let Some((index, _)) = entries.get(row) else {
+            return;
+        };
+        let key = self.games[*index].source.key.clone();
+        self.open_details(&key, cx);
+    }
+
     pub(crate) fn download_popup(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let progress = &self.download_operations;
         let speed = self.download_rates.label(progress);
@@ -358,16 +405,8 @@ impl Launcher {
                     .map(|state| (title, state))
             })
             .collect();
-        let mut entries: Vec<_> = self
-            .games
-            .iter()
-            .enumerate()
-            .filter_map(|(index, game)| {
-                let state = progress.get(&game.source.key)?;
-                download_entry(state).then_some((index, state.clone()))
-            })
-            .collect();
-        entries.sort_by_key(|(index, p)| (queue_order(p), self.games[*index].title.clone()));
+        let entries = self.sorted_download_entries();
+        let focused_row = self.desktop_pad.focused_downloads();
         let count = entries.len();
         self.downloads_visible.clear();
         if self.download_rows.item_count() != count {
@@ -398,11 +437,9 @@ impl Launcher {
                 .max_h(px(max_list_height))
                 .w_full()
                 .overflow_y_scroll()
-                .children(
-                    entries
-                        .iter()
-                        .map(|(index, state)| self.download_row(&self.games[*index], state, cx)),
-                )
+                .children(entries.iter().enumerate().map(|(row_idx, (index, state))| {
+                    self.download_row(&self.games[*index], state, focused_row == Some(row_idx), cx)
+                }))
                 .into_any_element()
         } else {
             let owner = cx.weak_entity();
@@ -421,7 +458,8 @@ impl Launcher {
                             this.download_failures_seen
                                 .insert(game.source.key.clone(), state.clone());
                         }
-                        this.download_row(game, state, cx)
+                        let focused = this.desktop_pad.focused_downloads() == Some(row);
+                        this.download_row(game, state, focused, cx)
                     })
                     .unwrap_or_else(|_| div().into_any_element())
             })
@@ -510,6 +548,7 @@ impl Launcher {
         &self,
         game: &crate::library::Game,
         state: &Progress,
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = game.source.key.clone();
@@ -561,6 +600,13 @@ impl Launcher {
             .w_full()
             .min_h(rems(5.1))
             .py(rems(0.25))
+            .px(rems(0.35))
+            .rounded(rems(0.75))
+            .when(focused, |d| {
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
             .flex()
             .items_center()
             .gap(rems(0.55))

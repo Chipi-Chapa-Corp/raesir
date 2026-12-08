@@ -21,6 +21,8 @@ pub struct HeaderState {
     pub downloads: Option<String>,
     pub downloads_open: bool,
     pub add_modal_open: bool,
+    pub focused: Option<crate::desktop_pad::HeaderTarget>,
+    pub controls_pill: Option<crate::gamepad::GlyphFamily>,
     pub zoom: f32,
     pub viewport: f32,
 }
@@ -439,10 +441,21 @@ impl Header {
         )
     }
 
+    fn ring(&self, target: crate::desktop_pad::HeaderTarget, d: Stateful<Div>) -> Stateful<Div> {
+        d.when(self.state.focused == Some(target), |d| {
+            d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                .border_1()
+                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+        })
+    }
+
     fn stores(&self, width: f32) -> Div {
-        let all = button_tooltip(
-            sized_button("all-stores", "all", self.state.store.is_none(), width),
-            "All platforms",
+        let all = self.ring(
+            crate::desktop_pad::HeaderTarget::AllStores,
+            button_tooltip(
+                sized_button("all-stores", "all", self.state.store.is_none(), width),
+                "All platforms",
+            ),
         )
         .on_click(self.listener(|this, _, _, cx| {
             this.store = None;
@@ -452,9 +465,12 @@ impl Header {
             .child(all)
             .children(self.state.visible_stores.iter().copied().map(|i| {
                 let name = STORES[i];
-                button_tooltip(
-                    sized_button(("store", i), name, self.state.store == Some(i), width),
-                    STORE_NAMES[i],
+                self.ring(
+                    crate::desktop_pad::HeaderTarget::Store(i),
+                    button_tooltip(
+                        sized_button(("store", i), name, self.state.store == Some(i), width),
+                        STORE_NAMES[i],
+                    ),
                 )
                 .on_click(self.listener(move |this, _, _, cx| {
                     this.store = Some(i);
@@ -465,7 +481,11 @@ impl Header {
 
     fn access(&self) -> Div {
         pill().children(ACCESS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
-            filter_button(("access", i), icon, self.state.access == i as u8, label).on_click(
+            self.ring(
+                crate::desktop_pad::HeaderTarget::Access(i as u8),
+                filter_button(("access", i), icon, self.state.access == i as u8, label),
+            )
+            .on_click(
                 self.listener(move |this, _, _, cx| {
                     this.access = i as u8;
                     if matches!(i, 3 | 4) {
@@ -503,12 +523,14 @@ impl Header {
                         label,
                     )
                 } else {
-                    filter_button(("status", i), icon_name, selected, label).on_click(
-                        self.listener(move |this, _, _, cx| {
-                            this.status = i as u8;
-                            this.filter(cx);
-                        }),
+                    self.ring(
+                        crate::desktop_pad::HeaderTarget::Status(i as u8),
+                        filter_button(("status", i), icon_name, selected, label),
                     )
+                    .on_click(self.listener(move |this, _, _, cx| {
+                        this.status = i as u8;
+                        this.filter(cx);
+                    }))
                 }
             }))
     }
@@ -520,14 +542,17 @@ impl Header {
     fn verification_sized(&self, width: f32) -> Div {
         pill()
             .child(
-                button_tooltip(
-                    sized_button(
-                        "all-verification",
-                        "all",
-                        self.state.verification.is_none(),
-                        width,
+                self.ring(
+                    crate::desktop_pad::HeaderTarget::AllVerification,
+                    button_tooltip(
+                        sized_button(
+                            "all-verification",
+                            "all",
+                            self.state.verification.is_none(),
+                            width,
+                        ),
+                        "All compatibility ratings",
                     ),
-                    "All compatibility ratings",
                 )
                 .on_click(self.listener(|this, _, _, cx| {
                     this.verification = None;
@@ -535,12 +560,15 @@ impl Header {
                 })),
             )
             .children(CompatibilityBadge::ALL.into_iter().map(|badge| {
-                button_tooltip(
-                    button_shell(badge.key(), self.state.verification == Some(badge))
-                        .w(rems(width))
-                        .hover(|s| s.bg(rgba(0xffffff29)))
-                        .child(badge.icon()),
-                    badge.label(),
+                self.ring(
+                    crate::desktop_pad::HeaderTarget::Verification(badge),
+                    button_tooltip(
+                        button_shell(badge.key(), self.state.verification == Some(badge))
+                            .w(rems(width))
+                            .hover(|s| s.bg(rgba(0xffffff29)))
+                            .child(badge.icon()),
+                        badge.label(),
+                    ),
                 )
                 .on_click(self.listener(move |this, _, _, cx| {
                     this.verification = Some(badge);
@@ -551,7 +579,11 @@ impl Header {
 
     fn os(&self) -> Div {
         pill().children(OS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
-            filter_button(("os", i), icon, self.state.os == i as u8, label).on_click(
+            self.ring(
+                crate::desktop_pad::HeaderTarget::Os(i as u8),
+                filter_button(("os", i), icon, self.state.os == i as u8, label),
+            )
+            .on_click(
                 self.listener(move |this, _, _, cx| {
                     this.select_os_filter(i as u8, cx);
                 }),
@@ -702,19 +734,59 @@ impl Render for Header {
                             })
                             .when(wide, |d| d.child(self.access())),
                     )
-                    .child(search_field(
-                        "search-pill",
-                        "search-games",
-                        &self.search,
-                        SearchSize::for_width(layout.search_width),
-                        match self.state.access {
-                            3 => "Search stores",
-                            4 => "Search discounts",
-                            _ => "Search games",
-                        },
-                        window,
-                        cx,
-                    ))
+                    .child(if let Some(family) = self.state.controls_pill {
+                        use crate::gamepad::Pad;
+                        let hints: &[(Pad, &'static str)] = if layout.search_width >= 21. {
+                            if self.state.query.is_empty() {
+                                &[
+                                    (Pad::A, "Open"),
+                                    (Pad::X, "Actions"),
+                                    (Pad::Y, "Search"),
+                                    (Pad::Start, "Settings"),
+                                ]
+                            } else {
+                                &[
+                                    (Pad::A, "Open"),
+                                    (Pad::Y, "Search"),
+                                    (Pad::B, "Clear"),
+                                ]
+                            }
+                        } else if layout.search_width >= 14. {
+                            &[(Pad::A, "Open"), (Pad::X, "Actions"), (Pad::Y, "Search")]
+                        } else {
+                            &[(Pad::A, "Open"), (Pad::Y, "Search")]
+                        };
+                        self.ring(
+                            crate::desktop_pad::HeaderTarget::Search,
+                            crate::console::glyphs::controls_pill(
+                                "pad-controls-pill",
+                                family,
+                                hints,
+                                BAR_HEIGHT,
+                                MAX_SEARCH_WIDTH,
+                            ),
+                        )
+                        .on_click(self.listener(|this, _, window, cx| {
+                            this.open_pad_search(window, cx);
+                        }))
+                    } else {
+                        self.ring(
+                            crate::desktop_pad::HeaderTarget::Search,
+                            search_field(
+                                "search-pill",
+                                "search-games",
+                                &self.search,
+                                SearchSize::for_width(layout.search_width),
+                                match self.state.access {
+                                    3 => "Search stores",
+                                    4 => "Search discounts",
+                                    _ => "Search games",
+                                },
+                                window,
+                                cx,
+                            ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -722,14 +794,17 @@ impl Render for Header {
                             .gap(rems(layout.top_gap))
                             .when_some(self.state.downloads.clone(), |d, label| {
                                 d.child(
-                                    crate::downloads::queue_pill(
-                                        if layout.queue_icon_only {
-                                            String::new()
-                                        } else {
-                                            label
-                                        },
-                                        self.state.downloads_open,
-                                        self.downloads_bounds.clone(),
+                                    self.ring(
+                                        crate::desktop_pad::HeaderTarget::Downloads,
+                                        crate::downloads::queue_pill(
+                                            if layout.queue_icon_only {
+                                                String::new()
+                                            } else {
+                                                label
+                                            },
+                                            self.state.downloads_open,
+                                            self.downloads_bounds.clone(),
+                                        ),
                                     )
                                     .on_click(
                                         self.listener(|this, _, _, cx| this.toggle_downloads(cx)),
@@ -744,19 +819,25 @@ impl Render for Header {
                             .child(
                                 pill()
                                     .child(
-                                        refresh_button(
-                                            "sync",
-                                            "Refresh games",
-                                            top_button_width,
-                                            self.state.syncing,
+                                        self.ring(
+                                            crate::desktop_pad::HeaderTarget::Refresh,
+                                            refresh_button(
+                                                "sync",
+                                                "Refresh games",
+                                                top_button_width,
+                                                self.state.syncing,
+                                            ),
                                         )
                                         .on_click(self.listener(|this, _, _, cx| this.sync(cx))),
                                     )
-                                    .child(settings_button(
-                                        self.owner.clone(),
-                                        top_button_width,
-                                        self.state.menu,
-                                        Some(self.settings_bounds.clone()),
+                                    .child(self.ring(
+                                        crate::desktop_pad::HeaderTarget::Settings,
+                                        settings_button(
+                                            self.owner.clone(),
+                                            top_button_width,
+                                            self.state.menu,
+                                            Some(self.settings_bounds.clone()),
+                                        ),
                                     )),
                             )
                             .when(show_controls, |d| {

@@ -496,7 +496,11 @@ impl DetailsPage {
             }
             return None;
         }
-        let mut block = stats_panel();
+        let achievements_focused = self.pad_focus == Some(super::DetailsPadFocus::Achievements);
+        let mut block = stats_panel().when(achievements_focused, |d| {
+            d.border_1()
+                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+        });
         if playtime.is_some() || stats.last_played.is_some() {
             let last_label = stats
                 .last_played

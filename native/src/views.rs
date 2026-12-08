@@ -258,6 +258,20 @@ impl Launcher {
         });
         let app_update = self.app_update.clone();
         let diagnostic_banner = self.diagnostic_banner_element(cx);
+        let focused_banner = self.desktop_pad.focused_banner();
+        let mut banner_slot = 0usize;
+        let mut next_banner_focused = || {
+            let hit = focused_banner == Some(banner_slot);
+            banner_slot += 1;
+            hit
+        };
+        let ring = |d: Stateful<Div>, hit: bool| {
+            d.when(hit, |d| {
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
         div()
             .w_full()
             .pt(rems(self.header_state.bottom() + BANNER_GAP))
@@ -305,9 +319,10 @@ impl Launcher {
                 )
             })
             .when_some(epic_v2_banner, |d, (is_sign_in, message, label, busy)| {
+                let hit = !busy && next_banner_focused();
                 d.child(
                     action_banner(message).child(
-                        banner_button("configure-epic-v2", label).when(!busy, |d| {
+                        ring(banner_button("configure-epic-v2", label), hit).when(!busy, |d| {
                             d.on_click(cx.listener(move |this, _, _, cx| {
                                 if is_sign_in {
                                     this.sign_in_epic_v2(None, cx);
@@ -349,31 +364,38 @@ impl Launcher {
                 } else {
                     (message.to_owned(), label)
                 };
+                let primary_hit = action.is_none() && !runtime_active && next_banner_focused();
+                let signin_hit = runtime_setup && xbox_link_needed && action.is_none() && next_banner_focused();
+                let nexus_hit = setup == FerestreSetup::Install && !busy && next_banner_focused();
                 d.child(
                     action_banner(message)
-                        .child(banner_button("configure-ferestre", label)
+                        .child(ring(banner_button("configure-ferestre", label), primary_hit)
                             .when(action.is_none() && !runtime_active, |d| d.on_click(cx.listener(move |this, _, _, cx| this.configure_ferestre(setup, cx)))))
                         .when(runtime_setup && xbox_link_needed, |d| d.child(
-                            banner_button("xbox-sign-in-during-runtime",
-                                if action == Some(FerestreSetup::SignIn) { "Signing in…" } else { "Sign in to Xbox" })
+                            ring(banner_button("xbox-sign-in-during-runtime",
+                                if action == Some(FerestreSetup::SignIn) { "Signing in…" } else { "Sign in to Xbox" }), signin_hit)
                                 .when(action.is_none(), |d| d.on_click(cx.listener(|this, _, _, cx| {
                                     this.configure_ferestre(FerestreSetup::SignIn, cx);
                                 })))))
-                        .when(setup == FerestreSetup::Install && !busy, |d| d.child(banner_button("nexus-alternative", "Xodus Nexus").flex_none()
+                        .when(setup == FerestreSetup::Install && !busy, |d| d.child(ring(banner_button("nexus-alternative", "Xodus Nexus").flex_none(), nexus_hit)
                             .on_click(cx.listener(|this, _, _, cx| this.support_project("nexus", cx)))))
                 )
             })
-            .when(xbox_notice, |d| d.child(
-                pill().w_full().rounded(rems(1.4)).px(rems(1.)).py(rems(0.7)).gap(rems(0.8))
-                    .child(crate::icons::icon("warning").flex_none().text_color(rgb(0xffcf70)))
-                    .child(div().flex_1().min_w_0().whitespace_normal().child("One of your Linux installations is missing Ferestre or Xodus Nexus to run Xbox games."))
-                    .child(div().flex().gap(rems(0.5)).flex_none().children(
-                        [("ferestre", "Ferestre"), ("nexus", "Xodus Nexus")].into_iter().map(|(project, label)| {
-                            text_button(project, label).rounded_full().bg(rgba(0xffffff12))
-                                .on_click(cx.listener(move |this, _, _, cx| this.support_project(project, cx)))
-                        })
-                    ))
-            ))
+            .when(xbox_notice, |d| {
+                let ferestre_hit = next_banner_focused();
+                let nexus_hit = next_banner_focused();
+                d.child(
+                    pill().w_full().rounded(rems(1.4)).px(rems(1.)).py(rems(0.7)).gap(rems(0.8))
+                        .child(crate::icons::icon("warning").flex_none().text_color(rgb(0xffcf70)))
+                        .child(div().flex_1().min_w_0().whitespace_normal().child("One of your Linux installations is missing Ferestre or Xodus Nexus to run Xbox games."))
+                        .child(div().flex().gap(rems(0.5)).flex_none().children(
+                            [("ferestre", "Ferestre", ferestre_hit), ("nexus", "Xodus Nexus", nexus_hit)].into_iter().map(|(project, label, hit)| {
+                                ring(text_button(project, label).rounded_full().bg(rgba(0xffffff12)), hit)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.support_project(project, cx)))
+                            })
+                        ))
+                )
+            })
             .children(volumes.into_iter().map(|volume| {
                 let id = volume.id.clone();
                 let ntfs = volume.filesystem.eq_ignore_ascii_case("ntfs");
@@ -384,6 +406,10 @@ impl Launcher {
                 };
                 let can_mount = self.host == Os::Linux
                     && raesir_backend::mount::mount_options(&volume.filesystem).is_some();
+                let busy = (self.host == Os::Linux && self.syncing) || self.closing;
+                let rem_hit = self.host == Os::Linux && !busy && rememberable_partition(&id) && next_banner_focused();
+                let dis_hit = self.host == Os::Linux && !busy && next_banner_focused();
+                let mnt_hit = self.host == Os::Linux && !busy && can_mount && next_banner_focused();
                 let (title, metadata) = volume_banner_text(volume, can_mount);
                 let failure = mount_failures.get(&id).cloned()
                     .filter(|_| partition_choices.get(&id) == Some(&PartitionChoice::Mount));
@@ -413,7 +439,7 @@ impl Launcher {
                                 ))),
                     )
                     .when(self.host == Os::Linux, |d| {
-                        d.child(self.partition_actions(&id, &volume.device, can_mount, cx).when(compact_mount_banners, |actions| {
+                        d.child(self.partition_actions(&id, &volume.device, can_mount, [rem_hit, dis_hit, mnt_hit], cx).when(compact_mount_banners, |actions| {
                             actions.flex_wrap().justify_end()
                         }))
                     })
@@ -425,6 +451,7 @@ impl Launcher {
         id: &str,
         device: &str,
         can_mount: bool,
+        focused: [bool; 3],
         cx: &mut Context<Self>,
     ) -> Div {
         let checked = self.remember_partition(id);
@@ -488,11 +515,20 @@ impl Launcher {
             .items_center()
             .gap(rems(0.45))
             .when(busy, |d| d.opacity(0.55))
-            .child(remember)
+            .child(remember.when(focused[0], |d| {
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+            }))
             .child(
                 text_button(format!("ignore-{device}"), "Dismiss")
                     .role(Role::Button)
                     .aria_disabled(busy)
+                    .when(focused[1], |d| {
+                        d.border_1()
+                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                            .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                    })
                     .when(busy, |d| d.cursor_default())
                     .when(!busy, |d| {
                         d.tab_index(0)
@@ -507,6 +543,11 @@ impl Launcher {
                     text_button(format!("mount-{device}"), "Mount")
                         .role(Role::Button)
                         .aria_label("Mount read-only")
+                        .when(focused[2], |d| {
+                            d.border_1()
+                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                        })
                         .tooltip(|_, cx| {
                             cx.new(|_| crate::header::Tooltip("Mount read-only".into()))
                                 .into()
@@ -530,6 +571,15 @@ impl Launcher {
             .as_ref()
             .map(|r| r.warnings.clone())
             .unwrap_or_default();
+        let focused = self.desktop_pad.focused_settings();
+        let focus_row = |idx: usize, d: Stateful<Div>| {
+            d.rounded(rems(0.65)).px(rems(0.4)).when(focused == Some(idx), |d| {
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
+        let console_active = self.console_mode;
         div().absolute().inset_0()
             .child(pill()
             .id("settings-panel")
@@ -546,9 +596,9 @@ impl Launcher {
             .right(rems(5.))
             .rounded(rems(1.))
             .p(rems(1.2))
-            .w(rems(27.))
+            .w(rems(28.))
             .max_w(px(self.header_state.viewport - self.zoom * 6.1))
-            .max_h(rems(28.))
+            .max_h(rems(32.))
             .overflow_y_scroll()
             .shadow_lg()
             .flex_col()
@@ -556,8 +606,24 @@ impl Launcher {
             .gap(rems(0.75))
             .child(div().flex().items_center().justify_between()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-                .child(crate::header::button("close-settings","close",false).on_click(cx.listener(|this,_,_,cx| { this.menu=false; cx.notify(); }))))
-            .child(setting_switch("automatic-game-updates-setting", "Automatic game updates", self.backend.automatic_game_updates())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.35))
+                        .child(
+                            crate::header::button_tooltip(
+                                crate::header::button("toggle-console-mode-icon", "gamepad", console_active),
+                                if console_active { "Disable Console Mode" } else { "Enable Console Mode" },
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.menu = false;
+                                this.toggle_console_mode(window, cx);
+                            })),
+                        )
+                        .child(crate::header::button("close-settings","close",false).on_click(cx.listener(|this,_,_,cx| { this.menu=false; cx.notify(); }))),
+                ))
+            .child(focus_row(0, setting_switch("automatic-game-updates-setting", "Automatic game updates", self.backend.automatic_game_updates()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
                     backend.set_automatic_game_updates(!backend.automatic_game_updates());
@@ -565,7 +631,7 @@ impl Launcher {
                     this.check_game_updates(false,cx);
                     cx.notify();
                 })))
-            .child(setting_switch("exit-with-game-setting", "Exit with game", self.backend.exit_with_game())
+            .child(focus_row(1, setting_switch("exit-with-game-setting", "Exit with game", self.backend.exit_with_game()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
                     backend.set_exit_with_game(!backend.exit_with_game());
@@ -606,6 +672,13 @@ impl Launcher {
                     let _ = backend.set_save_settings(&settings);
                     cx.notify();
                 })))
+            .child(focus_row(2, setting_switch("console-on-connect-setting", "Open Console Mode on controller connect", self.backend.console_on_connect()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let backend = this.backend.clone();
+                    backend.set_console_on_connect(!backend.console_on_connect());
+                    cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
+                    cx.notify();
+                })))
             .child(
                 div()
                     .flex()
@@ -639,6 +712,14 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .rounded(rems(0.65))
+                    .px(rems(0.4))
+                    .py(rems(0.25))
+                    .when(focused == Some(3), |d| {
+                        d.border_1()
+                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                            .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                    })
                     .child("Providers")
                     .child(
                         text_button("configure-providers-setting", "Configure").on_click(
@@ -731,7 +812,18 @@ impl Launcher {
                 )
             })
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
-                d.child(self.nexus_account_settings(cx))
+                d.child(
+                    div()
+                        .rounded(rems(0.65))
+                        .px(rems(0.4))
+                        .py(rems(0.25))
+                        .when(focused == Some(4), |d| {
+                            d.border_1()
+                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                        })
+                        .child(self.nexus_account_settings(cx)),
+                )
             })
             .when(!warnings.is_empty(), |d| {
                 d.child(
@@ -757,12 +849,9 @@ impl Launcher {
             }))
     }
 
-    pub fn game_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some((key, position)) = &self.game_menu else {
-            return div().into_any_element();
-        };
-        let Some(game) = self.games.iter().find(|g| &g.source.key == key) else {
-            return div().into_any_element();
+    pub(crate) fn game_menu_actions(&self, key: &str) -> Vec<(&'static str, &'static str)> {
+        let Some(game) = self.games.iter().find(|g| g.source.key == key) else {
+            return Vec::new();
         };
         let busy = self
             .download_operations
@@ -828,6 +917,21 @@ impl Launcher {
                 local && !transferring && game.source.uninstall.is_some(),
             ),
         ];
+        items
+            .into_iter()
+            .filter_map(|(kind, label, enabled)| enabled.then_some((kind, label)))
+            .collect()
+    }
+
+    pub fn game_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((key, position)) = &self.game_menu else {
+            return div().into_any_element();
+        };
+        let actions = self.game_menu_actions(key);
+        if actions.is_empty() {
+            return div().into_any_element();
+        }
+        let focused = self.desktop_pad.focused_game_menu();
         let x = f32::from(position.x)
             .min(self.header_state.viewport - self.zoom * 17.)
             .max(0.);
@@ -854,22 +958,24 @@ impl Launcher {
                     .p(rems(0.5))
                     .flex_col()
                     .items_stretch()
-                    .children(items.into_iter().filter(|(_, _, enabled)| *enabled).map(
-                        |(kind, label, _)| {
-                            let key = key.clone();
-                            text_button(kind, label).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    if kind == "settings" {
-                                        this.open_game_settings(&key, window, cx);
-                                    } else if kind == "edit" {
-                                        this.open_edit_modal(key.clone(), window, cx);
-                                    } else {
-                                        this.action(key.clone(), kind, cx);
-                                    }
-                                }),
-                            )
-                        },
-                    )),
+                    .children(actions.into_iter().enumerate().map(|(idx, (kind, label))| {
+                        let key = key.clone();
+                        text_button(kind, label)
+                            .when(focused == Some(idx), |d| {
+                                d.border_1()
+                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if kind == "settings" {
+                                    this.open_game_settings(&key, window, cx);
+                                } else if kind == "edit" {
+                                    this.open_edit_modal(key.clone(), window, cx);
+                                } else {
+                                    this.action(key.clone(), kind, cx);
+                                }
+                            }))
+                    })),
             )
             .into_any_element()
     }
@@ -934,6 +1040,7 @@ impl Launcher {
         } else {
             "Uninstall"
         };
+        let focused = self.desktop_pad.focused_confirm();
         modal(30., |panel| {
             panel
                 .child(
@@ -945,16 +1052,26 @@ impl Launcher {
                 .child(
                     dialog_actions()
                         .child(
-                            text_button("cancel-uninstall", "Cancel").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.confirm = None;
-                                    cx.notify();
-                                },
-                            )),
+                            text_button("cancel-uninstall", "Cancel")
+                                .when(focused == Some(0), |d| {
+                                    d.border_1()
+                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                        .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirm = None;
+                                        cx.notify();
+                                    },
+                                )),
                         )
                         .child(
                             text_button("confirm-uninstall", confirm_label)
                                 .bg(rgba(0xff8f8f22))
+                                .when(focused == Some(1), |d| {
+                                    d.border_1()
+                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm = None;
                                     match &target {

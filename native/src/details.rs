@@ -102,7 +102,17 @@ fn owned_offer_action(
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetailsPadFocus {
+    Action(usize),
+    Media,
+    Achievements,
+    About,
+    ReviewFilter(usize),
+}
+
 pub struct DetailsPage {
+    pad_focus: Option<DetailsPadFocus>,
     game: LibraryGame,
     store_offers: Vec<raesir_backend::store_search::StoreItem>,
     offer_downloads: HashMap<String, raesir_backend::steam_control::Progress>,
@@ -189,6 +199,7 @@ impl DetailsPage {
         cx: &mut Context<Self>,
     ) -> Self {
         Self {
+            pad_focus: None,
             game: source,
             store_offers: Vec::new(),
             offer_downloads: HashMap::new(),
@@ -983,6 +994,382 @@ impl DetailsPage {
         cx.notify();
     }
 
+    pub(crate) fn clear_pad_focus(&mut self) {
+        self.pad_focus = None;
+    }
+
+    fn details_action_kinds(&self) -> Vec<&'static str> {
+        if self.mod_context.is_some() {
+            return vec!["mod-toggle", "mod-page"];
+        }
+        let mut kinds = Vec::new();
+        let installed_here = raesir_backend::catalog::local(&self.game.installations);
+        let playable = installed_here && self.game.launch.is_some();
+        let installable = raesir_backend::actions::can_install(&self.game);
+        let working = self
+            .download_progress
+            .as_ref()
+            .is_some_and(|p| self.play_button.is_none() && crate::downloads::has_primary_action(p));
+        if self.play_button.is_some_and(PlayButton::can_quit) {
+            kinds.push("quit");
+        } else if working {
+            kinds.push("download");
+        } else if playable {
+            kinds.push("launch");
+        } else if installable {
+            kinds.push("install");
+        }
+        if playable
+            && (self.game.modded_launch
+                || self.game.mods.as_ref().is_some_and(|m| m.launchable))
+            && !working
+            && self.play_button.is_none()
+        {
+            kinds.push("launch-modded");
+        }
+        if raesir_backend::mods::can_browse_mods(&self.game) {
+            kinds.push("mods");
+        }
+        if self.game.store_page.is_some() {
+            kinds.push("store");
+        }
+        if installed_here
+            && self.game.uninstall.is_some()
+            && !self.download_progress.as_ref().is_some_and(|p| p.active())
+            && self.play_button.is_none()
+        {
+            kinds.push("uninstall");
+        }
+        kinds
+    }
+
+    fn scroll_by(&mut self, delta: f64, window: &mut Window, cx: &mut Context<Self>) {
+        let current = -f32::from(self.scroll.offset().y) as f64;
+        let max = f32::from(self.scroll.max_offset().y) as f64;
+        if !self.wheel.active() {
+            self.wheel.reset(current);
+        }
+        self.wheel.push(delta, Instant::now(), max);
+        self.schedule(window, cx);
+    }
+
+    fn details_sections(&self) -> Vec<DetailsPadFocus> {
+        let mut sections = Vec::new();
+        if !self.details_action_kinds().is_empty() {
+            sections.push(DetailsPadFocus::Action(0));
+        }
+        if self.data.as_ref().is_some_and(|d| !d.media.is_empty()) {
+            sections.push(DetailsPadFocus::Media);
+        }
+        if self
+            .stats
+            .as_ref()
+            .is_some_and(|s| !s.achievements.is_empty())
+        {
+            sections.push(DetailsPadFocus::Achievements);
+        }
+        if self.data.is_some() {
+            sections.push(DetailsPadFocus::About);
+            sections.push(DetailsPadFocus::ReviewFilter(0));
+        }
+        sections
+    }
+
+    pub(crate) fn on_pad(
+        &mut self,
+        pad: crate::gamepad::Pad,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::gamepad::Pad;
+        if self.achievements_open {
+            match pad {
+                Pad::B => {
+                    self.close_achievements(window, cx);
+                }
+                Pad::X => {
+                    self.hidden_achievements_expanded = !self.hidden_achievements_expanded;
+                    cx.notify();
+                }
+                Pad::Up | Pad::ScrollUp => {
+                    let top = self.achievement_rows.logical_scroll_top().item_ix;
+                    self.achievement_rows.scroll_to_reveal_item(top.saturating_sub(1));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let top = self.achievement_rows.logical_scroll_top().item_ix;
+                    let max = self.achievement_rows.item_count().saturating_sub(1);
+                    self.achievement_rows.scroll_to_reveal_item((top + 1).min(max));
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if let Some((kind, active)) = self.filter_menu {
+            let count = self.review_options(kind).len().max(1);
+            match pad {
+                Pad::Up => {
+                    let next = (active + count - 1) % count;
+                    self.filter_menu = Some((kind, next));
+                    self.review_state.menu_scroll.scroll_to_item(next);
+                    cx.notify();
+                }
+                Pad::Down => {
+                    let next = (active + 1) % count;
+                    self.filter_menu = Some((kind, next));
+                    self.review_state.menu_scroll.scroll_to_item(next);
+                    cx.notify();
+                }
+                Pad::A => {
+                    self.select_filter(kind, active, window, cx);
+                }
+                Pad::B => {
+                    self.close_filter(window, cx);
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if let Some(player) = self.player.clone() {
+            match pad {
+                Pad::A => {
+                    player.update(cx, |p, _| p.toggle_pause());
+                    return true;
+                }
+                Pad::Left => {
+                    player.update(cx, |p, _| p.seek_by(-10.));
+                    return true;
+                }
+                Pad::Right => {
+                    player.update(cx, |p, _| p.seek_by(10.));
+                    return true;
+                }
+                Pad::X => {
+                    player.update(cx, |p, _| p.toggle_mute());
+                    return true;
+                }
+                Pad::Y => {
+                    player.update(cx, |p, cx| p.toggle_fullscreen(window, cx));
+                    return true;
+                }
+                Pad::B => {
+                    if self.exit_fullscreen(window, cx) {
+                        return true;
+                    }
+                    self.player = None;
+                    self.player_events = None;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        match pad {
+            Pad::ScrollUp => {
+                self.scroll_by(-220., window, cx);
+                return true;
+            }
+            Pad::ScrollDown => {
+                self.scroll_by(220., window, cx);
+                return true;
+            }
+            Pad::B => {
+                if let Some(context) = &self.mod_context
+                    && let Some(browser) = context.browser.upgrade()
+                {
+                    browser.update(cx, |b, cx| b.close_mod_details(window, cx));
+                    return true;
+                }
+                if let Some(owner) = self.owner.upgrade() {
+                    owner.update(cx, |this, cx| {
+                        this.details = None;
+                        cx.notify();
+                    });
+                }
+                return true;
+            }
+            _ => {}
+        }
+
+        let sections = self.details_sections();
+        let current = self.pad_focus.unwrap_or_else(|| {
+            sections.first().copied().unwrap_or(DetailsPadFocus::Action(0))
+        });
+        let section_index = sections
+            .iter()
+            .position(|s| std::mem::discriminant(s) == std::mem::discriminant(&current))
+            .unwrap_or(0);
+
+        match pad {
+            Pad::Up | Pad::LB => {
+                if section_index > 0 {
+                    let next = sections[section_index - 1];
+                    self.pad_focus = Some(next);
+                    if matches!(next, DetailsPadFocus::Action(_) | DetailsPadFocus::Media) {
+                        self.scroll_by(-340., window, cx);
+                    } else {
+                        self.scroll_by(-180., window, cx);
+                    }
+                } else {
+                    self.pad_focus = Some(current);
+                    self.scroll_by(-220., window, cx);
+                }
+                cx.notify();
+            }
+            Pad::Down | Pad::RB => {
+                if section_index + 1 < sections.len() {
+                    let next = sections[section_index + 1];
+                    self.pad_focus = Some(next);
+                    if matches!(next, DetailsPadFocus::ReviewFilter(_)) {
+                        self.scroll_to_reviews(window, cx);
+                    } else {
+                        self.scroll_by(240., window, cx);
+                    }
+                } else {
+                    self.pad_focus = Some(current);
+                    self.scroll_by(240., window, cx);
+                }
+                cx.notify();
+            }
+            Pad::Left | Pad::Right => {
+                let delta: isize = if pad == Pad::Left { -1 } else { 1 };
+                match current {
+                    DetailsPadFocus::Action(idx) => {
+                        let count = self.details_action_kinds().len().max(1);
+                        let next = (idx as isize + delta).rem_euclid(count as isize) as usize;
+                        self.pad_focus = Some(DetailsPadFocus::Action(next));
+                    }
+                    DetailsPadFocus::Media => {
+                        let count = self.data.as_ref().map_or(0, |d| d.media.len());
+                        if count > 0 {
+                            let next = (self.selected as isize + delta).rem_euclid(count as isize)
+                                as usize;
+                            self.select(next, cx);
+                        }
+                        self.pad_focus = Some(DetailsPadFocus::Media);
+                    }
+                    DetailsPadFocus::ReviewFilter(idx) => {
+                        let full = self.review_state.show_proton || self.steam_reviews();
+                        let count = if full { 6 } else { 2 };
+                        let next = (idx as isize + delta).rem_euclid(count as isize) as usize;
+                        self.pad_focus = Some(DetailsPadFocus::ReviewFilter(next));
+                    }
+                    other => {
+                        self.pad_focus = Some(other);
+                    }
+                }
+                cx.notify();
+            }
+            Pad::X => {
+                if matches!(current, DetailsPadFocus::ReviewFilter(_)) && self.has_proton_reviews()
+                {
+                    self.review_state.show_proton = !self.review_state.show_proton;
+                    if self.review_state.show_proton && !self.review_state.proton.loaded {
+                        self.request_proton_reviews(false, false, cx);
+                    }
+                    cx.notify();
+                } else if let Some(owner) = self.owner.upgrade()
+                    && raesir_backend::mods::can_browse_mods(&self.game)
+                {
+                    let key = self.game.key.clone();
+                    owner.update(cx, |this, cx| this.open_mods(&key, window, cx));
+                }
+            }
+            Pad::Y => {
+                if matches!(current, DetailsPadFocus::ReviewFilter(_)) {
+                    self.reviews_visible += 4;
+                    cx.notify();
+                } else if self
+                    .stats
+                    .as_ref()
+                    .is_some_and(|s| !s.achievements.is_empty())
+                {
+                    self.achievements_open = true;
+                    window.focus(&self.achievement_focus, cx);
+                    cx.notify();
+                }
+            }
+            Pad::A => match current {
+                DetailsPadFocus::Action(idx) => {
+                    let kinds = self.details_action_kinds();
+                    if let Some(&kind) = kinds.get(idx) {
+                        if kind == "mod-toggle" {
+                            if let Some(ctx) = &self.mod_context
+                                && let Some(browser) = ctx.browser.upgrade()
+                            {
+                                let id = ctx.id.clone();
+                                let installed = browser.read(cx).mod_status(&id).0;
+                                browser.update(cx, |b, cx| {
+                                    b.request_mod_change(id, installed, window, cx)
+                                });
+                            }
+                        } else if kind == "mod-page" {
+                            if let Some(raesir_backend::model::ActionTarget::Url { url }) =
+                                self.game.store_page.as_ref().map(|a| &a.target)
+                                && std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none()
+                            {
+                                cx.open_url(url);
+                            }
+                        } else if let Some(owner) = self.owner.upgrade() {
+                            let key = self.game.key.clone();
+                            owner.update(cx, |this, cx| match kind {
+                                "mods" => this.open_mods(&key, window, cx),
+                                "download" => {
+                                    if !this.primary_download_action(&key, cx) {
+                                        this.action(key, "install", cx);
+                                    }
+                                }
+                                other => this.action(key, other, cx),
+                            });
+                        }
+                    }
+                }
+                DetailsPadFocus::Media => {
+                    let is_video = self
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.media.get(self.selected))
+                        .is_some_and(|m| m.video);
+                    if is_video {
+                        self.play(cx);
+                    }
+                }
+                DetailsPadFocus::Achievements => {
+                    self.achievements_open = true;
+                    window.focus(&self.achievement_focus, cx);
+                    cx.notify();
+                }
+                DetailsPadFocus::About => {
+                    self.about_expanded = !self.about_expanded;
+                    cx.notify();
+                }
+                DetailsPadFocus::ReviewFilter(idx) => {
+                    let full = self.review_state.show_proton || self.steam_reviews();
+                    let kind = if full {
+                        idx.min(5)
+                    } else if idx == 0 {
+                        0
+                    } else {
+                        3
+                    };
+                    let labels = self.review_options(kind);
+                    let selected = self.review_state.selected()[kind]
+                        .min(labels.len().saturating_sub(1));
+                    self.filter_menu = Some((kind, selected));
+                    self.review_state.menu_scroll.scroll_to_item(selected);
+                    window.focus(&self.filter_focus, cx);
+                    cx.notify();
+                }
+            },
+            _ => {}
+        }
+        true
+    }
+
     fn close_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.filter_menu = None;
         window.focus(&self.return_focus, cx);
@@ -1463,12 +1850,22 @@ impl DetailsPage {
                 self.player.clone().filter(|_| !self.fullscreen),
                 |d, player| d.child(player),
             );
+        let media_focused = self.pad_focus == Some(DetailsPadFocus::Media);
         let strip_bounds = self.strip_bounds.clone();
         div()
             .flex()
             .flex_col()
             .gap(rems(0.9))
-            .child(div().relative().child(viewer).when(count > 1, |d| {
+            .child(
+                div()
+                    .relative()
+                    .rounded(rems(1.1))
+                    .when(media_focused, |d| {
+                        d.border_1()
+                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                    })
+                    .child(viewer)
+                    .when(count > 1, |d| {
                 d.child(
                     action_button("media-previous", "back", "Previous media")
                         .absolute()
@@ -2717,8 +3114,13 @@ impl Render for DetailsPage {
             {
                 body = body.child(about_skeleton());
             } else {
+                let about_focused = self.pad_focus == Some(DetailsPadFocus::About);
                 body = body.child(
                     panel()
+                        .when(about_focused, |d| {
+                            d.border_1()
+                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                        })
                         .child(heading("About"))
                         .child(about)
                         .children(self.about_metadata(data))
