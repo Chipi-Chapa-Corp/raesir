@@ -576,16 +576,28 @@ pub(crate) fn search_field(
 ) -> Stateful<Div> {
     let search_focus = search.focus_handle(cx);
     let search_active = search_focus.is_focused(window);
+    let has_text = !search.read(cx).as_str().is_empty();
+    let clear_search = search.downgrade();
+    let clear_focus = search_focus.clone();
+    let clear_id: SharedString = format!("{id}-clear").into();
+    let clear_size = if size == SearchSize::Compact {
+        1.7
+    } else {
+        1.85
+    };
     pill()
         .id(id)
         .flex_1()
         .min_w_0()
         .max_w(rems(MAX_SEARCH_WIDTH))
         .h(rems(BAR_HEIGHT))
-        .px(rems(0.8))
+        .pl(rems(0.8))
+        .pr(rems(if has_text { 0.45 } else { 0.8 }))
         .gap(rems(0.65))
         .when(size == SearchSize::Compact, |d| {
-            d.px(rems(0.5)).gap(rems(0.45))
+            d.pl(rems(0.5))
+                .pr(rems(if has_text { 0.3 } else { 0.5 }))
+                .gap(rems(0.45))
         })
         .when(search_active, |d| d.bg(rgba(0x2e2e2eb3)))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -615,6 +627,31 @@ pub(crate) fn search_field(
                 .py(rems(0.25))
                 .rounded_full(),
         )
+        .when(has_text, |d| {
+            d.child(
+                button_tooltip(
+                    button_shell(clear_id.clone(), false)
+                        .group(clear_id.clone())
+                        .role(Role::Button)
+                        .size(rems(clear_size))
+                        .hover(|s| s.bg(rgba(0xffffff24)))
+                        .child(
+                            icon("edit-clear-symbolic")
+                                .size(rems(1.05))
+                                .text_color(rgb(0xacbdb5))
+                                .group_hover(clear_id, |s| s.text_color(rgb(0xf0f8f3))),
+                        ),
+                    "Clear search",
+                )
+                .on_click(move |_, window, cx| {
+                    clear_search
+                        .update(cx, |search, cx| search.emplace("", cx))
+                        .ok();
+                    window.focus(&clear_focus, cx);
+                    cx.stop_propagation();
+                }),
+            )
+        })
 }
 
 impl Render for Header {

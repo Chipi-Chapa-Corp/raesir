@@ -100,6 +100,7 @@ pub fn assets() -> AssetRegistry {
         asset!("maximize", "adwaita/window-maximize-symbolic.svg"),
         asset!("close", "adwaita/window-close-symbolic.svg"),
         asset!("search", "adwaita/edit-find-symbolic.svg"),
+        asset!("edit-clear-symbolic", "adwaita/edit-clear-symbolic.svg"),
         asset!("empty-search", "adwaita/loupe-symbolic.svg"),
         asset!("play", "adwaita/media-playback-start-symbolic.svg"),
         asset!("external", "adwaita/adw-external-link-symbolic.svg"),
@@ -188,4 +189,19 @@ pub fn rating_image(rating: &str) -> Option<&'static str> {
         "PEGI18" => "pegi-18",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assets;
+
+    #[test]
+    fn edit_clear_symbolic_asset_is_registered() {
+        let registry = assets();
+        let bytes = registry
+            .load("edit-clear-symbolic")
+            .expect("edit-clear-symbolic should be registered");
+        let svg = std::str::from_utf8(&bytes).expect("SVG asset should be UTF-8");
+        assert!(svg.contains("<svg"));
+    }
 }

@@ -202,8 +202,14 @@ impl Launcher {
                         {
                             this.filter_rows(cx);
                         } else {
+                            let same_discovery = this.query == this.discovery.query;
                             this.load_discovery(None, false, true, cx);
+                            if same_discovery {
+                                this.filter_rows(cx);
+                            }
                         }
+                    } else {
+                        cx.notify();
                     }
                 },
             );
@@ -637,6 +643,30 @@ impl ModBrowser {
         self.details = Some(page);
         self.profiles_open = false;
         cx.notify();
+    }
+
+    pub(crate) fn has_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search.focus_handle(cx).is_focused(window)
+            || self.profile_name.focus_handle(cx).is_focused(window)
+            || self.nexus_url.focus_handle(cx).is_focused(window)
+            || self.nexus_folder.focus_handle(cx).is_focused(window)
+    }
+
+    pub(crate) fn focus_search_from_shortcut(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.dialog.is_some()
+            || self.details.is_some()
+            || self.has_text_input_focused(window, cx)
+        {
+            return false;
+        }
+        self.profiles_open = false;
+        window.focus(&self.search.focus_handle(cx), cx);
+        cx.notify();
+        true
     }
 
     pub(crate) fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
