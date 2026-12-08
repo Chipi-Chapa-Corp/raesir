@@ -284,6 +284,7 @@ impl ModBrowser {
 
     pub(crate) fn clear_pad_focus(&mut self) {
         self.pad_focus = None;
+        self.card_tilt.clear();
     }
 
     pub(crate) fn set_search_query(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -402,18 +403,30 @@ impl ModBrowser {
                 };
                 self.pad_focus = Some(next);
                 self.scroll.scroll_to_item(next / cols, ScrollStrategy::Nearest);
+                self.card_tilt
+                    .hover_at(next as u64, 0., -0.2, window, cx, |this| {
+                        &mut this.card_tilt
+                    });
                 cx.notify();
             }
             Pad::ScrollUp if total > 0 => {
                 let next = cur.saturating_sub(cols);
                 self.pad_focus = Some(next);
                 self.scroll.scroll_to_item(next / cols, ScrollStrategy::Nearest);
+                self.card_tilt
+                    .hover_at(next as u64, 0., -0.2, window, cx, |this| {
+                        &mut this.card_tilt
+                    });
                 cx.notify();
             }
             Pad::ScrollDown if total > 0 => {
                 let next = (cur + cols).min(total - 1);
                 self.pad_focus = Some(next);
                 self.scroll.scroll_to_item(next / cols, ScrollStrategy::Nearest);
+                self.card_tilt
+                    .hover_at(next as u64, 0., -0.2, window, cx, |this| {
+                        &mut this.card_tilt
+                    });
                 cx.notify();
             }
             Pad::A => {
@@ -1517,7 +1530,6 @@ impl ModBrowser {
         }).flatten();
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let move_bounds = bounds.clone();
-        let focused = self.pad_focus == Some(i);
         ArtworkCard {
             width,
             ratio,
@@ -1530,11 +1542,6 @@ impl ModBrowser {
         }
         .render(format!("mod-poster-{id}"), badges, Some(actions), self.zoom)
         .id(format!("mod-card-{id}"))
-        .when(focused, |d| {
-            d.rounded(rems(0.9))
-                .border_2()
-                .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
-        })
         .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
             let rect = move_bounds.get();

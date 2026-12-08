@@ -506,8 +506,8 @@ impl DetailsPage {
                             .flex_none()
                             .justify_between()
                             .when(focused_filter == Some(kind), |d| {
-                                d.border_2()
-                                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                d.border_1()
+                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                     .bg(rgba(crate::console::glyphs::FOCUS_BG))
                             })
                             .child(icon("expand"))

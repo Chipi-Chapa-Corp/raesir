@@ -396,8 +396,8 @@ impl Launcher {
                                 .rounded(rems(0.9))
                                 .bg(rgba(0xffffff0f))
                                 .when(row_focused, |d| {
-                                    d.border_2()
-                                        .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                    d.border_1()
+                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                         .when(secondary_focused, |d| {
                                             d.bg(rgba(crate::console::glyphs::FOCUS_BG))
                                         })

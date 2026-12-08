@@ -1693,8 +1693,8 @@ impl DetailsPage {
                     .relative()
                     .rounded(rems(1.1))
                     .when(media_focused, |d| {
-                        d.border_2()
-                            .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                        d.border_1()
+                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                     })
                     .child(viewer)
                     .when(count > 1, |d| {
@@ -2809,8 +2809,8 @@ impl Render for DetailsPage {
                 body = body.child(
                     panel()
                         .when(about_focused, |d| {
-                            d.border_2()
-                                .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                            d.border_1()
+                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                         })
                         .child(heading("About"))
                         .child(about)

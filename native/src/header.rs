@@ -420,8 +420,9 @@ impl Header {
 impl Header {
     fn ring(&self, target: crate::desktop_pad::HeaderTarget, d: Stateful<Div>) -> Stateful<Div> {
         d.when(self.state.focused == Some(target), |d| {
-            d.border_2()
-                .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+            d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                .border_1()
+                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
         })
     }
 

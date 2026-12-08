@@ -119,8 +119,8 @@ impl ModBrowser {
                             .w_full()
                             .rounded(rems(0.6))
                             .when(focused, |d| {
-                                d.border_2()
-                                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                d.border_1()
+                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                     .bg(rgba(crate::console::glyphs::FOCUS_BG))
                             })
                             .flex()

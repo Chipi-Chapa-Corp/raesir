@@ -265,8 +265,8 @@ impl Launcher {
         };
         let ring = |d: Stateful<Div>, hit: bool| {
             d.when(hit, |d| {
-                d.border_2()
-                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                     .bg(rgba(crate::console::glyphs::FOCUS_BG))
             })
         };
@@ -476,8 +476,8 @@ impl Launcher {
             .gap(rems(0.45))
             .when(busy, |d| d.opacity(0.55))
             .child(remember.when(focused[0], |d| {
-                d.border_2()
-                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                     .bg(rgba(crate::console::glyphs::FOCUS_BG))
             }))
             .child(
@@ -485,8 +485,8 @@ impl Launcher {
                     .role(Role::Button)
                     .aria_disabled(busy)
                     .when(focused[1], |d| {
-                        d.border_2()
-                            .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                        d.border_1()
+                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                             .bg(rgba(crate::console::glyphs::FOCUS_BG))
                     })
                     .when(busy, |d| d.cursor_default())
@@ -504,8 +504,8 @@ impl Launcher {
                         .role(Role::Button)
                         .aria_label("Mount read-only")
                         .when(focused[2], |d| {
-                            d.border_2()
-                                .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                            d.border_1()
+                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                 .bg(rgba(crate::console::glyphs::FOCUS_BG))
                         })
                         .tooltip(|_, cx| {
@@ -534,8 +534,8 @@ impl Launcher {
         let focused = self.desktop_pad.focused_settings();
         let focus_row = |idx: usize, d: Stateful<Div>| {
             d.rounded(rems(0.65)).px(rems(0.4)).when(focused == Some(idx), |d| {
-                d.border_2()
-                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                     .bg(rgba(crate::console::glyphs::FOCUS_BG))
             })
         };
@@ -614,8 +614,8 @@ impl Launcher {
                     .px(rems(0.4))
                     .py(rems(0.25))
                     .when(focused == Some(3), |d| {
-                        d.border_2()
-                            .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                        d.border_1()
+                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                             .bg(rgba(crate::console::glyphs::FOCUS_BG))
                     })
                     .child("Providers")
@@ -634,8 +634,8 @@ impl Launcher {
                         .px(rems(0.4))
                         .py(rems(0.25))
                         .when(focused == Some(4), |d| {
-                            d.border_2()
-                                .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                            d.border_1()
+                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                 .bg(rgba(crate::console::glyphs::FOCUS_BG))
                         })
                         .child(self.nexus_account_settings(cx)),
@@ -750,8 +750,8 @@ impl Launcher {
                         let key = key.clone();
                         text_button(kind, label)
                             .when(focused == Some(idx), |d| {
-                                d.border_2()
-                                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                d.border_1()
+                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                     .bg(rgba(crate::console::glyphs::FOCUS_BG))
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -818,8 +818,8 @@ impl Launcher {
                         .child(
                             text_button("cancel-uninstall", "Cancel")
                                 .when(focused == Some(0), |d| {
-                                    d.border_2()
-                                        .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                    d.border_1()
+                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                         .bg(rgba(crate::console::glyphs::FOCUS_BG))
                                 })
                                 .on_click(cx.listener(
@@ -833,8 +833,8 @@ impl Launcher {
                             text_button("confirm-uninstall", "Uninstall")
                                 .bg(rgba(0xff8f8f22))
                                 .when(focused == Some(1), |d| {
-                                    d.border_2()
-                                        .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                    d.border_1()
+                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                                 })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm = None;

@@ -4,13 +4,13 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-pub const FOCUS_ACCENT: u32 = 0x9ff4bc;
-pub const FOCUS_BG: u32 = 0x9ff4bc24;
+pub const FOCUS_BORDER: u32 = 0xffffff55;
+pub const FOCUS_BG: u32 = 0xffffff28;
 
 pub fn glyph_badge(family: GlyphFamily, pad: Pad) -> Div {
     let label = family.button_label(pad);
     let (bg, fg) = match pad {
-        Pad::A => (rgba(0x9ff4bcdd), rgb(0x16261d)),
+        Pad::A => (rgba(0xdcece4f2), rgb(0x202020)),
         Pad::B => (rgba(0xffffff26), rgb(0xf0f8f3)),
         Pad::X | Pad::Y => (rgba(0xffffff22), rgb(0xf0f8f3)),
         _ => (rgba(0xffffff1a), rgb(0xdbe8e1)),

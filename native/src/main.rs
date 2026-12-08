@@ -1491,28 +1491,18 @@ impl Launcher {
         };
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let move_bounds = bounds.clone();
-        let desktop_focused = self
-            .desktop_pad
-            .focused_grid()
-            .and_then(|pos| self.visible.get(pos).copied())
-            == Some(i);
         views::ArtworkCard {
             width,
             ratio: CARD_POSTER_RATIO,
             title,
             cover,
-            dimmed: dimmed && !desktop_focused,
+            dimmed,
             show_title: false,
             tilt,
             warped,
         }
         .render(("poster", i), Some(badges), actions, self.zoom)
         .id(("card", i))
-        .when(desktop_focused, |d| {
-            d.rounded(rems(0.9))
-                .border_2()
-                .border_color(rgb(console::glyphs::FOCUS_ACCENT))
-        })
         .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
             let rect = move_bounds.get();
@@ -1730,6 +1720,16 @@ impl Render for Launcher {
             || self.confirm.is_some()
         {
             self.card_tilt.clear();
+        } else if let Some(&game_idx) = self
+            .desktop_pad
+            .focused_grid()
+            .and_then(|pos| self.visible.get(pos))
+            && self.card_tilt.sample(game_idx as u64).is_none()
+        {
+            self.card_tilt
+                .hover_at(game_idx as u64, 0., -0.2, window, cx, |this| {
+                    &mut this.card_tilt
+                });
         }
         self.card_tilt.release_textures(window);
         let this = cx.weak_entity();
@@ -1982,6 +1982,7 @@ impl Render for Launcher {
             .on_mouse_move(cx.listener(|this, _, _, cx| {
                 if !this.console_mode && this.desktop_pad.visible {
                     this.desktop_pad.hide();
+                    this.card_tilt.clear();
                     if let Some(details) = &this.details {
                         details.update(cx, |d, _| d.clear_pad_focus());
                     }

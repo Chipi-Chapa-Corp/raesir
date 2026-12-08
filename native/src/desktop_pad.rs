@@ -637,7 +637,18 @@ impl Launcher {
                     if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus {
                         let row = 1 + vis_pos / self.columns.max(1);
                         self.rows.scroll_to_reveal_item(row);
+                        if let Some(&game_idx) = self.visible.get(vis_pos) {
+                            self.card_tilt.hover_at(
+                                game_idx as u64,
+                                0.,
+                                -0.2,
+                                window,
+                                cx,
+                                |this| &mut this.card_tilt,
+                            );
+                        }
                     } else {
+                        self.card_tilt.clear();
                         self.rows.scroll_to_reveal_item(0);
                     }
                     cx.notify();

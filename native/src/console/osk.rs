@@ -1,4 +1,4 @@
-use super::glyphs::{FOCUS_ACCENT, glyph_badge};
+use super::glyphs::glyph_badge;
 use crate::{
     gamepad::{GlyphFamily, Pad},
     header::pill,
@@ -224,13 +224,13 @@ pub fn render_osk(
             .cursor_pointer()
             .text_size(rems(1.15))
             .when(focused, |d| {
-                d.bg(rgb(FOCUS_ACCENT))
-                    .text_color(rgb(0x16261d))
+                d.bg(rgba(0xdcece4f2))
+                    .text_color(rgb(0x202020))
                     .font_weight(FontWeight::BOLD)
             })
             .when(!focused, |d| {
                 d.bg(if active {
-                    rgba(0x9ff4bc33)
+                    rgba(0xffffff38)
                 } else {
                     rgba(0xffffff14)
                 })
@@ -376,7 +376,7 @@ pub fn render_osk(
                                 .rounded(rems(0.85))
                                 .bg(rgba(0x0b0e0cb8))
                                 .border_1()
-                                .border_color(rgba(0x9ff4bc55))
+                                .border_color(rgba(0xffffff38))
                                 .flex()
                                 .items_center()
                                 .overflow_hidden()
