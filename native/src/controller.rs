@@ -128,6 +128,7 @@ impl Launcher {
             });
         }
         self.report = Some(report);
+        self.shell.borrow().refresh_tray_games();
         self.start_mod_updates(cx);
         self.start_game_updates(cx);
         self.set_download_progress(self.backend.current_download_progress(), cx);
@@ -165,6 +166,12 @@ impl Launcher {
                 offset_in_item: top.offset_in_item,
             });
             self.wheel_needs_sync = true;
+        }
+        if let Some(key) = self.pending_launch.clone()
+            && self.games.iter().any(|g| g.source.key == key)
+        {
+            self.pending_launch = None;
+            self.action(key, "launch", cx);
         }
     }
 
@@ -493,6 +500,11 @@ impl Launcher {
             self.quit_running_game(key, cx);
             return;
         }
+        if kind == "shortcut" {
+            self.game_menu = None;
+            self.create_shortcut(key, cx);
+            return;
+        }
         if self.pending_action.is_some() {
             return;
         }
@@ -613,6 +625,12 @@ impl Launcher {
                         this.game_activity.remove(&key);
                         this.refresh_game_activity(cx);
                     } else if let Some(session) = this.game_activity.get_mut(&key) {
+                        this.backend.record_launched_game(&key);
+                        let save_backend = this.backend.clone();
+                        cx.background_executor()
+                            .spawn(async move { save_backend.save_ui() })
+                            .detach();
+                        this.shell.borrow().refresh_tray_games();
                         if session.started_by_raesir.is_none() {
                             session.started_by_raesir = Some(new_game_session);
                         }
@@ -947,34 +965,225 @@ impl Launcher {
         .detach();
     }
 
-    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn request_window_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shell.borrow().can_close_to_tray() {
+            self.close_to_tray_now(window, cx);
+            return;
+        }
+        self.quit(cx);
+    }
+
+    pub fn close_to_tray_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
-        self.closing = true;
         self.details = None;
-        self.backend.begin_closing();
+        self.mods = None;
+        self.menu = false;
+        self.downloads_open = false;
+        self.game_menu = None;
+        self.confirm = None;
         self.wheel.reset(0.);
+        self.card_tilt.drop_all(window);
+        self.artwork_cache.clear(window);
+        let shell = self.shell.clone();
+        if !crate::app_shell::AppShell::hide_window_to_tray(&shell, window, cx) {
+            self.quit(cx);
+        }
+    }
+
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request_window_close(window, cx);
+    }
+
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        let shell = self.shell.clone();
+        crate::app_shell::AppShell::quit_app(&shell, None, cx);
+    }
+
+    pub fn request_launch_when_ready(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.games.iter().any(|g| g.source.key == key) {
+            self.action(key, "launch", cx);
+        } else {
+            self.pending_launch = Some(key);
+        }
+    }
+
+    pub fn create_shortcut(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
         let backend = self.backend.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.shutdown() })
+                .spawn(async move { backend.create_shortcut(&key) })
                 .await;
-            this.update_in(cx, |this, window, cx| {
+            this.update(cx, |this, cx| {
                 match result {
-                    Ok(()) => window.remove_window(),
-                    Err(e) => {
-                        this.closing = false;
-                        this.syncing = false;
-                        this.notice(e, cx);
-                    }
+                    Ok(message) => this.notice(message, cx),
+                    Err(error) => this.notice(error, cx),
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    pub fn toggle_close_to_tray(&mut self, cx: &mut Context<Self>) {
+        let next = !self.backend.close_to_tray();
+        self.backend.set_close_to_tray(next);
+        let available = crate::app_shell::AppShell::sync_tray(&self.shell, cx);
+        if next && !available {
+            self.backend.set_close_to_tray(false);
+            self.notice(
+                "System tray is unavailable in this desktop session.".into(),
+                cx,
+            );
+        }
+        let backend = self.backend.clone();
+        cx.background_executor()
+            .spawn(async move { backend.save_ui() })
+            .detach();
+        cx.notify();
+    }
+
+    pub fn toggle_start_with_system(&mut self, cx: &mut Context<Self>) {
+        let next = !self.backend.start_with_system();
+        self.backend.set_start_with_system(next);
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let sync_result = backend.sync_autostart();
+                    if sync_result.is_err() {
+                        backend.set_start_with_system(!next);
+                    }
+                    backend.save_ui();
+                    sync_result
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Err(error) = result {
+                    this.notice(error, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn dismiss_app_update(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.app_update.take() else {
+            return;
+        };
+        let version = state.release().version.clone();
+        crate::app_shell::AppShell::dismiss_update(&self.shell, &version);
+        let backend = self.backend.clone();
+        cx.background_executor()
+            .spawn(async move { backend.save_ui() })
+            .detach();
+        self.rows.remeasure_items(0..1);
+        cx.notify();
+    }
+
+    pub fn cancel_app_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(crate::app_shell::AppUpdateState::Downloading { cancel, .. }) = &self.app_update
+        {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        cx.notify();
+    }
+
+    pub fn start_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.app_update_task.is_some() {
+            return;
+        }
+        let Some(crate::app_shell::AppUpdateState::Available(release)) = self.app_update.clone()
+        else {
+            return;
+        };
+        let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shared_percent = Arc::new(std::sync::atomic::AtomicU8::new(u8::MAX));
+        self.app_update = Some(crate::app_shell::AppUpdateState::Downloading {
+            release: release.clone(),
+            percent: None,
+            cancel: cancel.clone(),
+        });
+        let backend = self.backend.clone();
+        let bg_release = release.clone();
+        let bg_cancel = cancel.clone();
+        let bg_percent = shared_percent.clone();
+        self.app_update_task = Some(cx.spawn(async move |this, cx| {
+            let download_task = cx.background_executor().spawn(async move {
+                backend.apply_app_update(&bg_release, &bg_cancel, &mut |progress| {
+                    if let Some(pct) = progress.percent() {
+                        bg_percent.store(pct, std::sync::atomic::Ordering::Relaxed);
+                    }
+                })
+            });
+            futures::pin_mut!(download_task);
+            let result = loop {
+                let tick = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(150));
+                futures::pin_mut!(tick);
+                match futures::future::select(download_task.as_mut(), tick).await {
+                    futures::future::Either::Left((res, _)) => break res,
+                    futures::future::Either::Right((_, _)) => {
+                        let raw = shared_percent.load(std::sync::atomic::Ordering::Relaxed);
+                        let pct = (raw <= 100).then_some(raw);
+                        let _ = this.update(cx, |this, cx| {
+                            if let Some(crate::app_shell::AppUpdateState::Downloading {
+                                percent,
+                                release,
+                                ..
+                            }) = &mut this.app_update
+                            {
+                                if pct == Some(100) {
+                                    let rel = release.clone();
+                                    this.app_update =
+                                        Some(crate::app_shell::AppUpdateState::Installing(rel));
+                                    cx.notify();
+                                } else if *percent != pct {
+                                    *percent = pct;
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    }
+                }
+            };
+            this.update(cx, |this, cx| {
+                this.app_update_task = None;
+                match result {
+                    Ok(prepared) => {
+                        let shell = this.shell.clone();
+                        crate::app_shell::AppShell::quit_app(&shell, Some(prepared), cx);
+                    }
+                    Err(raesir_backend::updater::UpdateError::Cancelled) => {
+                        this.app_update =
+                            Some(crate::app_shell::AppUpdateState::Available(release));
+                        this.notice("Update cancelled".into(), cx);
+                    }
+                    Err(raesir_backend::updater::UpdateError::Failed(error)) => {
+                        this.app_update =
+                            Some(crate::app_shell::AppUpdateState::Available(release));
+                        this.notice(error, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
         cx.notify();
     }
 

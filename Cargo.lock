@@ -5753,6 +5753,7 @@ dependencies = [
  "windows-sys 0.61.2",
  "winresource",
  "x11rb",
+ "zbus 5.19.0",
 ]
 
 [[package]]
@@ -5790,6 +5791,7 @@ dependencies = [
  "tokio",
  "tungstenite",
  "uuid",
+ "windows-sys 0.61.2",
  "zbus 5.19.0",
  "zip 9.1.3",
  "zstd",
