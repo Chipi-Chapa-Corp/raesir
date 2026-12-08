@@ -70,6 +70,37 @@ impl Manager {
         file: Option<u64>,
         cancelled: impl Fn() -> bool,
     ) -> Result<NexusInstall, String> {
+        self.install_from_nexus_with_key(game, package, name, file, None, None, cancelled)
+    }
+
+    pub fn install_from_nxm(
+        &self,
+        game: &LibraryGame,
+        link: &uri_handler::NxmLink,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<NexusInstall, String> {
+        self.install_from_nexus_with_key(
+            game,
+            &format!("nexus:{}", link.mod_id),
+            None,
+            Some(link.file_id),
+            link.key.as_deref(),
+            link.expires,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn install_from_nexus_with_key(
+        &self,
+        game: &LibraryGame,
+        package: &str,
+        name: Option<&str>,
+        file: Option<u64>,
+        nxm_key: Option<&str>,
+        nxm_expires: Option<u64>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<NexusInstall, String> {
         install::changes_allowed()?;
         if crate::http::network_disabled() || cancelled() {
             return Err("Nexus downloads are disabled in this session".into());
@@ -134,7 +165,14 @@ impl Manager {
                 (file_id, ver)
             }
         };
-        let mut response = request(&format!("files/{file}/download_link.json"))
+        let download_suffix = match (nxm_key, nxm_expires) {
+            (Some(key), Some(expires)) => {
+                format!("files/{file}/download_link.json?key={key}&expires={expires}")
+            }
+            (Some(key), None) => format!("files/{file}/download_link.json?key={key}"),
+            _ => format!("files/{file}/download_link.json"),
+        };
+        let mut response = request(&download_suffix)
             .send()
             .map_err(|_| "Could not reach Nexus Mods for the download link")?;
         if response.status() == reqwest::StatusCode::FORBIDDEN {

@@ -143,6 +143,8 @@ struct Launcher {
     overlay: overlay_ui::OverlayRuntime,
     sideload_modal: Option<sideload_ui::SideloadModal>,
     nexus_account: nexus_account::NexusAccount,
+    uri_handlers_registered: bool,
+    uri_inbox_watching: bool,
     _activation: Subscription,
     last_refresh: Instant,
     pending_action: Option<String>,
@@ -354,6 +356,8 @@ impl Launcher {
             overlay: overlay_ui::OverlayRuntime::default(),
             sideload_modal: None,
             nexus_account: Default::default(),
+            uri_handlers_registered: false,
+            uri_inbox_watching: false,
             _activation: activation,
             last_refresh: Instant::now(),
             pending_action: None,
@@ -2317,7 +2321,30 @@ fn main() {
     }
     #[cfg(feature = "benchmark")]
     if args.len() == 3 && args[1] == "--artwork-probe" {
-        let backend = backend::Backend::new();
+        let cache_dir = std::env::var_os("RAESIR_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            raesir_backend::storage::application_dir(
+                &dirs::cache_dir().expect("user cache directory"),
+            )
+        });
+    let mod_uris: Vec<String> = args
+        .iter()
+        .skip(1)
+        .filter_map(|arg| arg.to_str())
+        .filter(|arg| raesir_backend::mods::uri_handler::is_mod_uri(arg))
+        .map(str::to_owned)
+        .collect();
+    if !mod_uris.is_empty() {
+        for uri in &mod_uris {
+            let _ = raesir_backend::mods::uri_handler::enqueue_uri(&cache_dir, uri);
+        }
+        if raesir_backend::mods::uri_handler::running_instance_present(&cache_dir) {
+            return;
+        }
+    }
+    let _instance_lock = raesir_backend::mods::uri_handler::acquire_instance_lock(&cache_dir);
+    let backend = backend::Backend::new();
         let mut game = raesir_backend::catalog::entry(
             "media",
             &args[2].to_string_lossy(),
@@ -2362,8 +2389,30 @@ fn main() {
         );
         return;
     }
-
     let startup = parse_startup_options(&args);
+    let cache_dir = std::env::var_os("RAESIR_CACHE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            raesir_backend::storage::application_dir(
+                &dirs::cache_dir().expect("user cache directory"),
+            )
+        });
+    let mod_uris: Vec<String> = args
+        .iter()
+        .skip(1)
+        .filter_map(|arg| arg.to_str())
+        .filter(|arg| raesir_backend::mods::uri_handler::is_mod_uri(arg))
+        .map(str::to_owned)
+        .collect();
+    if !mod_uris.is_empty() {
+        for uri in &mod_uris {
+            let _ = raesir_backend::mods::uri_handler::enqueue_uri(&cache_dir, uri);
+        }
+        if raesir_backend::mods::uri_handler::running_instance_present(&cache_dir) {
+            return;
+        }
+    }
+    let _instance_lock = raesir_backend::mods::uri_handler::acquire_instance_lock(&cache_dir);
     let backend = backend::Backend::new();
 
     raesir_backend::updater::sweep_stale_files(&backend.app_install_kind());

@@ -17,11 +17,13 @@ mod archive;
 mod deadlock;
 mod dependencies;
 mod details;
+pub mod dll_overrides;
 pub mod fomod;
 mod gamebanana;
 mod hexium;
 mod install;
 mod launch;
+pub mod load_order;
 mod modde;
 mod modworkshop;
 mod nexus;
@@ -31,6 +33,8 @@ mod nexus_details;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 mod nexus_install;
 mod noita;
+pub mod overlay;
+pub mod plugins;
 mod profiles;
 mod providers;
 pub mod recipes;
@@ -38,17 +42,23 @@ mod requirements;
 mod stardew;
 pub(crate) mod steam;
 mod updates;
+pub mod uri_handler;
 mod workshop;
+pub use dll_overrides::DetectedExtender;
 pub use launch::LaunchTask;
 pub use launch::direct::available as modded_launch_available;
+pub use load_order::{ConflictReport, FileConflict, ModConflicts};
 pub use modde::can_install as can_install_modde;
 pub use modde::check_install as check_modde_install;
 pub use nexus_details::thunderstore_package_from_url;
 pub use nexus::has_managed_nexus;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use nexus_install::NexusInstall;
+pub use overlay::{OverlaySupport, OverwriteSummary};
+pub use plugins::{PluginEntry, is_bethesda_game};
 pub use steam::helper as steam_helper;
 pub use updates::{UpdateIssue, UpdateReport};
+pub use uri_handler::{HandlerStatus, ModUri, NxmLink, Ror2mmLink};
 pub use workshop::can_manage as can_manage_workshop;
 pub use workshop::check_manage as check_workshop_management;
 
@@ -262,11 +272,13 @@ struct Catalog {
 
 pub struct Manager {
     pub data: PathBuf,
+    app_data: PathBuf,
     cache: PathBuf,
     catalogs: Mutex<HashMap<String, Catalog>>,
     operation: Arc<Mutex<()>>,
     active: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     leases: PathBuf,
+    overlay_disabled: bool,
 }
 
 pub fn community(game: &LibraryGame) -> Option<&'static str> {
@@ -305,12 +317,56 @@ impl Manager {
             data: std::env::var_os("RAESIR_MODS_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| data.join("mods")),
+            app_data: data.to_path_buf(),
             cache: cache.join("mods"),
             catalogs: Mutex::new(HashMap::new()),
             operation: Arc::new(Mutex::new(())),
             active: Default::default(),
             leases: mod_lease_dir(),
+            overlay_disabled: std::env::var_os("RAESIR_DISABLE_OVERLAY").is_some(),
         }
+    }
+
+    pub fn overlay_support(&self) -> OverlaySupport {
+        overlay::support(&self.app_data)
+    }
+
+    pub fn overlay_enabled(&self) -> bool {
+        !self.overlay_disabled && self.overlay_support().ready()
+    }
+
+    #[cfg(test)]
+    pub(super) fn disable_overlay_for_test(&mut self) {
+        self.overlay_disabled = true;
+    }
+
+    pub fn overwrite_dir(&self, game: &LibraryGame) -> Option<PathBuf> {
+        let game_dir = local_game_folder(game)?;
+        Some(overlay::OverlayDirs::for_game(&self.data, &game_dir).overwrite())
+    }
+
+    pub fn overwrite_summary(&self, game: &LibraryGame) -> OverwriteSummary {
+        let Some(dir) = self.overwrite_dir(game) else {
+            return OverwriteSummary::default();
+        };
+        overlay::overwrite_summary(&dir)
+    }
+
+    pub fn clear_overwrite(&self, game: &LibraryGame) -> Result<(), String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let game_dir = local_game_folder(game).ok_or("Install the game on this device first.")?;
+        let canonical = game_dir.canonicalize().map_err(|e| e.to_string())?;
+        let _lease = self.game_lease(&canonical)?;
+        if launch::game_running(&canonical) || overlay::is_ours_mounted(&self.data, &canonical) {
+            return Err("Close the game before clearing its overwrite folder".into());
+        }
+        let dir = overlay::OverlayDirs::for_game(&self.data, &canonical).overwrite();
+        overlay::clear_overwrite(&dir).map_err(|e| format!("Could not clear overwrite folder: {e}"))
+    }
+
+    pub fn has_modded_launch(&self, game: &LibraryGame) -> bool {
+        launch::direct::available_with_manager(game, self)
     }
 
     fn client(&self, community: &str) -> Result<ThunderstoreClient, String> {
@@ -666,11 +722,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = Manager {
             data: dir.path().join("mods"),
+            app_data: dir.path().to_path_buf(),
             cache: dir.path().join("cache"),
             catalogs: Mutex::new(HashMap::new()),
             operation: Arc::new(Mutex::new(())),
             active: Default::default(),
             leases: dir.path().join("leases"),
+            overlay_disabled: true,
         };
         fs::create_dir_all(manager.data.join("peak")).unwrap();
         crate::storage::write_json(

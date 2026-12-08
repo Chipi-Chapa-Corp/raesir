@@ -594,6 +594,10 @@ impl Launcher {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_start_with_system(cx);
                 })))
+            .child(setting_switch("mod-uri-handlers-setting", "Handle nxm:// & ror2mm:// links", self.uri_handlers_registered)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_uri_handlers(cx);
+                })))
             .child(
                 div()
                     .flex()

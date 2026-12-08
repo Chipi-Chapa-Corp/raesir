@@ -31,6 +31,10 @@ pub(super) enum Dialog {
         step: usize,
         focus: Option<(usize, usize)>,
     },
+    Conflicts {
+        mod_id: String,
+        mod_name: String,
+    },
 }
 
 impl ModBrowser {
@@ -183,7 +187,7 @@ impl ModBrowser {
                 self.submit_nexus(cx);
                 return;
             }
-            Dialog::Files { .. } => return,
+            Dialog::Files { .. } | Dialog::Conflicts { .. } => return,
             Dialog::Options { .. } => {
                 self.submit_options(cx);
                 return;
@@ -243,9 +247,14 @@ impl ModBrowser {
         if matches!(mode, Dialog::Options { .. }) {
             return self.options_dialog(cx);
         }
+        if let Dialog::Conflicts { mod_id, mod_name } = mode {
+            return self.conflicts_dialog(mod_id, mod_name, cx);
+        }
         let (heading, note, action, editing, destructive) = match mode {
             Dialog::Nexus { .. } => unreachable!(),
-            Dialog::Files { .. } | Dialog::Options { .. } => unreachable!(),
+            Dialog::Files { .. } | Dialog::Options { .. } | Dialog::Conflicts { .. } => {
+                unreachable!()
+            }
             Dialog::Create => (
                 "New profile".to_owned(),
                 String::new(),

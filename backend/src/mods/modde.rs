@@ -161,6 +161,22 @@ impl Target {
         }
     }
 
+    pub(super) fn uses_overlay(&self, manager: &Manager) -> bool {
+        manager.overlay_enabled() && self.root == self.install
+    }
+
+    pub(super) fn overlay_dirs(&self, manager: &Manager) -> overlay::OverlayDirs {
+        overlay::OverlayDirs::for_game(&manager.data, &self.install)
+    }
+
+    pub(super) fn order_path(&self, manager: &Manager) -> PathBuf {
+        load_order::modde_order_path(&self.receipt_dir(manager))
+    }
+
+    pub(super) fn load_order(&self, manager: &Manager) -> load_order::LoadOrderState {
+        load_order::LoadOrderState::read(&self.order_path(manager))
+    }
+
     pub(super) fn receipts(&self, manager: &Manager) -> Result<Vec<Receipt>, String> {
         let path = self.receipt_dir(manager);
         let mut receipts = Vec::new();
@@ -180,7 +196,87 @@ impl Target {
             Err(e) => return Err(e.to_string()),
         }
         receipts.sort_by(|a, b| a.package.name.cmp(&b.package.name));
+        let order = self.load_order(manager);
+        if !order.order.is_empty() {
+            receipts.sort_by_key(|r| {
+                (
+                    order
+                        .order
+                        .iter()
+                        .position(|id| id == &r.package.id)
+                        .unwrap_or(usize::MAX),
+                    r.package.name.clone(),
+                )
+            });
+        }
+        for receipt in &mut receipts {
+            receipt.package.enabled = order.is_enabled(&receipt.package.id);
+        }
         Ok(receipts)
+    }
+
+    pub(super) fn enabled_overlay_layers(
+        &self,
+        manager: &Manager,
+    ) -> Result<Vec<(String, PathBuf)>, String> {
+        let dirs = self.overlay_dirs(manager);
+        let mut layers = Vec::new();
+        for receipt in self.receipts(manager)? {
+            if !receipt.package.enabled || !receipt.overlay {
+                continue;
+            }
+            let dir = dirs.mod_layer(&receipt.package.id);
+            if dir.is_dir() {
+                layers.push((receipt.package.id, dir));
+            }
+        }
+        Ok(layers)
+    }
+
+    pub(super) fn mod_plugin_sources(
+        &self,
+        manager: &Manager,
+    ) -> Result<Vec<plugins::ModPluginSource>, String> {
+        let Some(spec) = plugins::bethesda_spec(self.rule.game_id) else {
+            return Ok(Vec::new());
+        };
+        let dirs = self.overlay_dirs(manager);
+        let data_dir = Path::new(spec.data_dir);
+        let data_depth = data_dir.components().count();
+        let mut sources = Vec::new();
+        for receipt in self.receipts(manager)? {
+            if !receipt.package.enabled {
+                continue;
+            }
+            let layer_dir = receipt
+                .overlay
+                .then(|| dirs.mod_layer(&receipt.package.id))
+                .filter(|p| p.is_dir());
+            for file in &receipt.files {
+                let in_data = file.relative.parent().is_some_and(|parent| {
+                    parent.components().count() == data_depth
+                        && parent
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                            .eq_ignore_ascii_case(spec.data_dir)
+                });
+                if !in_data {
+                    continue;
+                }
+                let Some(name) = file.relative.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if plugins::is_plugin_file(name) {
+                    sources.push(plugins::ModPluginSource {
+                        plugin_name: name.to_owned(),
+                        mod_id: receipt.package.id.clone(),
+                        mod_name: receipt.package.name.clone(),
+                        layer_dir: layer_dir.clone(),
+                    });
+                }
+            }
+        }
+        Ok(sources)
     }
 
     pub(super) fn profile(&self, manager: &Manager) -> Result<Profile, String> {
@@ -273,29 +369,47 @@ impl Target {
                 result => result?,
             };
         let _lease = manager.game_lease(&self.install)?;
-        if cancelled() || launch::game_running(&self.install) {
+        if cancelled()
+            || launch::game_running(&self.install)
+            || overlay::is_ours_mounted(&manager.data, &self.install)
+        {
             return Err("Close the game before installing its mods".into());
         }
         let path = self.receipt_path(manager, &package.id)?;
+        let use_overlay = self.uses_overlay(manager);
+        let overlay_dirs = self.overlay_dirs(manager);
+        let layer_root = overlay_dirs.mod_layer(&package.id);
         if let Some(previous) = Receipt::read(&path)? {
             if previous.complete {
                 return Err(
                     "This mod is already installed. Uninstall it before replacing it.".into(),
                 );
             }
-            previous.remove_files(&self.root)?;
+            if previous.overlay {
+                let _ = overlay::remove_any(&layer_root);
+            } else {
+                previous.remove_files(&self.root)?;
+            }
             fs::remove_file(&path).map_err(|e| e.to_string())?;
         }
 
-        for (file, _) in &package_files {
-            let target = archive::destination(&self.root, &file.relative)?;
-            if target.symlink_metadata().is_ok() {
-                return Err(format!(
-                    "The game already has {}. No files were replaced.",
-                    file.relative.display()
-                ));
+        let publish_root = if use_overlay {
+            overlay::remove_any(&layer_root).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&layer_root).map_err(|e| e.to_string())?;
+            layer_root.clone()
+        } else {
+            for (file, _) in &package_files {
+                let target = archive::destination(&self.root, &file.relative)?;
+                if target.symlink_metadata().is_ok() {
+                    return Err(format!(
+                        "The game already has {}. No files were replaced.",
+                        file.relative.display()
+                    ));
+                }
             }
-        }
+            self.root.clone()
+        };
+        let pkg_id = package.id.clone();
         let mut receipt = Receipt {
             package,
             complete: false,
@@ -303,12 +417,13 @@ impl Target {
             source_file_id,
             source_revision,
             options: chosen,
+            overlay: use_overlay,
         };
         crate::storage::write_json(&path, &receipt)?;
         let mut published = 0;
         let result = (|| {
             for (file, source) in &package_files {
-                let target = archive::destination(&self.root, &file.relative)?;
+                let target = archive::destination(&publish_root, &file.relative)?;
                 publish_file(&staged.join(source), &target)?;
                 published += 1;
             }
@@ -319,11 +434,28 @@ impl Target {
             receipt.complete = false;
             receipt.files.truncate(published);
             crate::storage::write_json(&path, &receipt)?;
-            receipt.remove_files(&self.root)?;
+            if use_overlay {
+                let _ = overlay::remove_any(&layer_root);
+            } else {
+                receipt.remove_files(&self.root)?;
+            }
             fs::remove_file(path).map_err(|e| e.to_string())?;
             return Err(error);
         }
-        activation::refresh(self, manager);
+        let mut order = self.load_order(manager);
+        let ids: Vec<String> = self
+            .receipts(manager)?
+            .into_iter()
+            .map(|r| r.package.id)
+            .collect();
+        order.sync_ids(&ids);
+        if !order.order.iter().any(|existing| existing == &pkg_id) {
+            order.order.push(pkg_id);
+        }
+        let _ = order.write(&self.order_path(manager));
+        if !use_overlay {
+            activation::refresh(self, manager);
+        }
         Ok(())
     }
 
@@ -350,29 +482,44 @@ impl Target {
             Options::Keep(saved.as_ref()),
         )?;
         let _lease = manager.game_lease(&self.install)?;
-        if cancelled() || launch::game_running(&self.install) {
+        if cancelled()
+            || launch::game_running(&self.install)
+            || overlay::is_ours_mounted(&manager.data, &self.install)
+        {
             return Err("Close the game before updating its mods".into());
         }
         let path = self.receipt_path(manager, &package.id)?;
         let previous = Receipt::read(&path)?.ok_or("This mod has no Raesir install receipt")?;
-        let owned: HashSet<PathBuf> = previous
-            .files
-            .iter()
-            .map(|f| f.relative.clone())
-            .collect();
-        for (file, _) in &package_files {
-            if owned.contains(&file.relative) {
-                continue;
+        let use_overlay = previous.overlay || self.uses_overlay(manager);
+        let layer_root = self.overlay_dirs(manager).mod_layer(&package.id);
+        let publish_root = if use_overlay {
+            if !previous.overlay {
+                previous.remove_files(&self.root)?;
             }
-            let target = archive::destination(&self.root, &file.relative)?;
-            if target.symlink_metadata().is_ok() {
-                return Err(format!(
-                    "The game already has {}. No files were replaced.",
-                    file.relative.display()
-                ));
+            overlay::remove_any(&layer_root).map_err(|e| e.to_string())?;
+            fs::create_dir_all(&layer_root).map_err(|e| e.to_string())?;
+            layer_root.clone()
+        } else {
+            let owned: HashSet<PathBuf> = previous
+                .files
+                .iter()
+                .map(|f| f.relative.clone())
+                .collect();
+            for (file, _) in &package_files {
+                if owned.contains(&file.relative) {
+                    continue;
+                }
+                let target = archive::destination(&self.root, &file.relative)?;
+                if target.symlink_metadata().is_ok() {
+                    return Err(format!(
+                        "The game already has {}. No files were replaced.",
+                        file.relative.display()
+                    ));
+                }
             }
-        }
-        previous.remove_files(&self.root)?;
+            previous.remove_files(&self.root)?;
+            self.root.clone()
+        };
         let mut receipt = Receipt {
             package,
             complete: false,
@@ -380,12 +527,13 @@ impl Target {
             source_file_id,
             source_revision,
             options: chosen,
+            overlay: use_overlay,
         };
         crate::storage::write_json(&path, &receipt)?;
         let mut published = 0;
         let result = (|| {
             for (file, source) in &package_files {
-                let target = archive::destination(&self.root, &file.relative)?;
+                let target = archive::destination(&publish_root, &file.relative)?;
                 publish_file(&staged.join(source), &target)?;
                 published += 1;
             }
@@ -396,12 +544,20 @@ impl Target {
             receipt.complete = false;
             receipt.files.truncate(published);
             let _ = crate::storage::write_json(&path, &receipt);
-            let _ = receipt.remove_files(&self.root);
+            if use_overlay {
+                let _ = overlay::remove_any(&layer_root);
+            } else {
+                let _ = receipt.remove_files(&self.root);
+            }
             let _ = fs::remove_file(&path);
-            activation::refresh(self, manager);
+            if !use_overlay {
+                activation::refresh(self, manager);
+            }
             return Err(error);
         }
-        activation::refresh(self, manager);
+        if !use_overlay {
+            activation::refresh(self, manager);
+        }
         Ok(())
     }
 
@@ -593,14 +749,25 @@ impl Target {
 
     pub(super) fn uninstall_package(&self, manager: &Manager, id: &str) -> Result<(), String> {
         let _lease = manager.game_lease(&self.install)?;
-        if launch::game_running(&self.install) {
+        if launch::game_running(&self.install) || overlay::is_ours_mounted(&manager.data, &self.install) {
             return Err("Close the game before removing its mods".into());
         }
         let path = self.receipt_path(manager, id)?;
         let receipt = Receipt::read(&path)?.ok_or("This mod has no Raesir install receipt")?;
-        receipt.remove_files(&self.root)?;
+        if receipt.overlay {
+            let layer_root = self.overlay_dirs(manager).mod_layer(id);
+            overlay::remove_any(&layer_root).map_err(|e| e.to_string())?;
+        } else {
+            receipt.remove_files(&self.root)?;
+        }
         fs::remove_file(path).map_err(|e| e.to_string())?;
-        activation::refresh(self, manager);
+        let mut order = self.load_order(manager);
+        order.order.retain(|existing| existing != id);
+        order.disabled.remove(id);
+        let _ = order.write(&self.order_path(manager));
+        if !receipt.overlay {
+            activation::refresh(self, manager);
+        }
         Ok(())
     }
 
@@ -623,11 +790,12 @@ impl Target {
         crate::storage::write_json(&path, &receipt)
     }
 
-    /// Installed files relative to [`Target::root`], across all complete receipts.
+    /// Installed files relative to [`Target::root`], across all complete non-overlay receipts.
     pub(super) fn installed_files(&self, manager: &Manager) -> Result<Vec<PathBuf>, String> {
         Ok(self
             .receipts(manager)?
             .into_iter()
+            .filter(|receipt| !receipt.overlay && receipt.package.enabled)
             .flat_map(|receipt| receipt.files.into_iter().map(|file| file.relative))
             .collect())
     }
@@ -867,6 +1035,268 @@ impl Manager {
         target.install_package(self, package, None, None, archive, || false)?;
         target.profile(self)
     }
+
+    /// Moves files written by the game into `overwrite/` into a new local mod
+    /// at the end of the load order.
+    pub fn promote_overwrite_to_mod(
+        &self,
+        game: &LibraryGame,
+        name: &str,
+    ) -> Result<Profile, String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        let _lease = self.game_lease(&target.install)?;
+        if launch::game_running(&target.install)
+            || overlay::is_ours_mounted(&self.data, &target.install)
+        {
+            return Err("Close the game before turning overwrite files into a mod".into());
+        }
+        let dirs = target.overlay_dirs(self);
+        let overwrite = dirs.overwrite();
+        let summary = overlay::overwrite_summary(&overwrite);
+        if summary.files == 0 {
+            return Err("The overwrite folder has no written files".into());
+        }
+        let trimmed = name.trim();
+        let display_name = if trimmed.is_empty() {
+            "Overwrite"
+        } else {
+            trimmed
+        };
+        let suffix = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("local:overwrite-{}", &suffix[..8]);
+        let layer_root = dirs.mod_layer(&id);
+        fs::create_dir_all(&layer_root).map_err(|e| e.to_string())?;
+        let moved = match overlay::move_overwrite_files(&overwrite, &layer_root) {
+            Ok(files) if !files.is_empty() => files,
+            Ok(_) => {
+                let _ = overlay::remove_any(&layer_root);
+                return Err("The overwrite folder has no written files".into());
+            }
+            Err(error) => {
+                let _ = overlay::move_overwrite_files(&layer_root, &overwrite);
+                let _ = overlay::remove_any(&layer_root);
+                return Err(format!("Could not move overwrite files: {error}"));
+            }
+        };
+        let mut files = Vec::with_capacity(moved.len());
+        for relative in moved {
+            let full = layer_root.join(&relative);
+            let hash = installer::xxh64_file_hex(&full).map_err(|e| e.to_string())?;
+            files.push(InstalledFile { relative, hash });
+        }
+        let receipt = Receipt {
+            package: InstalledMod {
+                id: id.clone(),
+                name: display_name.to_owned(),
+                owner: String::new(),
+                version: String::new(),
+                enabled: true,
+                local: true,
+                dependencies: Vec::new(),
+                automatic: false,
+                hexium: false,
+            },
+            complete: true,
+            files,
+            source_file_id: None,
+            source_revision: None,
+            options: None,
+            overlay: true,
+        };
+        let receipt_path = target.receipt_path(self, &id)?;
+        crate::storage::write_json(&receipt_path, &receipt)?;
+        let mut order = target.load_order(self);
+        let ids: Vec<String> = target
+            .receipts(self)?
+            .into_iter()
+            .map(|r| r.package.id)
+            .collect();
+        order.sync_ids(&ids);
+        let _ = order.write(&target.order_path(self));
+        target.profile(self)
+    }
+
+    pub fn mod_conflicts(&self, game: &LibraryGame) -> load_order::ConflictReport {
+        let Some(target) = Target::resolve(game) else {
+            return load_order::ConflictReport::default();
+        };
+        let Ok(receipts) = target.receipts(self) else {
+            return load_order::ConflictReport::default();
+        };
+        let dirs = target.overlay_dirs(self);
+        let sets: Vec<load_order::ModFileSet> = receipts
+            .into_iter()
+            .filter(|r| r.package.enabled)
+            .map(|r| {
+                let files = if r.overlay {
+                    let layer = dirs.mod_layer(&r.package.id);
+                    if layer.is_dir() {
+                        load_order::collect_layer_files(&layer)
+                    } else {
+                        r.files
+                            .into_iter()
+                            .map(|f| f.relative.to_string_lossy().replace('\\', "/"))
+                            .collect()
+                    }
+                } else {
+                    r.files
+                        .into_iter()
+                        .map(|f| f.relative.to_string_lossy().replace('\\', "/"))
+                        .collect()
+                };
+                load_order::ModFileSet {
+                    id: r.package.id,
+                    name: r.package.name,
+                    files,
+                }
+            })
+            .collect();
+        load_order::compute_conflicts(&sets)
+    }
+
+    pub fn reorder_mod(
+        &self,
+        game: &LibraryGame,
+        id: &str,
+        target_index: usize,
+    ) -> Result<Option<Profile>, String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = Target::resolve(game) else {
+            return Ok(None);
+        };
+        let receipts = target.receipts(self)?;
+        let ids: Vec<String> = receipts.iter().map(|r| r.package.id.clone()).collect();
+        let mut order = target.load_order(self);
+        order.sync_ids(&ids);
+        if order.move_to(id, target_index) {
+            order.write(&target.order_path(self))?;
+        }
+        target.profile(self).map(Some)
+    }
+
+    pub fn move_mod(
+        &self,
+        game: &LibraryGame,
+        id: &str,
+        delta: isize,
+    ) -> Result<Option<Profile>, String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = Target::resolve(game) else {
+            return Ok(None);
+        };
+        let receipts = target.receipts(self)?;
+        let ids: Vec<String> = receipts.iter().map(|r| r.package.id.clone()).collect();
+        let mut order = target.load_order(self);
+        order.sync_ids(&ids);
+        if order.move_by(id, delta) {
+            order.write(&target.order_path(self))?;
+        }
+        target.profile(self).map(Some)
+    }
+
+    pub fn set_mod_enabled(
+        &self,
+        game: &LibraryGame,
+        id: &str,
+        enabled: bool,
+    ) -> Result<Option<Profile>, String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(target) = Target::resolve(game) else {
+            return Ok(None);
+        };
+        let receipts = target.receipts(self)?;
+        let ids: Vec<String> = receipts.iter().map(|r| r.package.id.clone()).collect();
+        let mut order = target.load_order(self);
+        order.sync_ids(&ids);
+        order.set_enabled(id, enabled);
+        order.write(&target.order_path(self))?;
+        target.profile(self).map(Some)
+    }
+
+    pub fn detected_script_extender(
+        &self,
+        game: &LibraryGame,
+    ) -> Option<(dll_overrides::DetectedExtender, bool)> {
+        let target = Target::resolve(game)?;
+        let layers = target.enabled_overlay_layers(self).ok()?;
+        let found = dll_overrides::detect_script_extenders(&target.install, &layers);
+        let extender = found.into_iter().next()?;
+        let enabled = target.load_order(self).use_script_extender();
+        Some((extender, enabled))
+    }
+
+    pub fn set_use_script_extender(&self, game: &LibraryGame, enabled: bool) -> Result<(), String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        let mut order = target.load_order(self);
+        order.use_script_extender = Some(enabled);
+        order.write(&target.order_path(self))
+    }
+
+    pub fn bethesda_plugins(&self, game: &LibraryGame) -> Vec<plugins::PluginEntry> {
+        let Some(target) = Target::resolve(game) else {
+            return Vec::new();
+        };
+        let Some(spec) = plugins::bethesda_spec(target.rule.game_id) else {
+            return Vec::new();
+        };
+        let Ok(sources) = target.mod_plugin_sources(self) else {
+            return Vec::new();
+        };
+        let state = plugins::PluginListState::read(&plugins::plugin_state_path(
+            &target.receipt_dir(self),
+        ));
+        plugins::resolve_plugins(&spec, &sources, &state)
+    }
+
+    pub fn set_bethesda_plugin_enabled(
+        &self,
+        game: &LibraryGame,
+        plugin: &str,
+        enabled: bool,
+    ) -> Result<Vec<plugins::PluginEntry>, String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        let spec = plugins::bethesda_spec(target.rule.game_id)
+            .ok_or("This game does not use Bethesda plugins")?;
+        let path = plugins::plugin_state_path(&target.receipt_dir(self));
+        let mut state = plugins::PluginListState::read(&path);
+        let sources = target.mod_plugin_sources(self)?;
+        let current = plugins::resolve_plugins(&spec, &sources, &state);
+        state.order = current.iter().map(|p| p.name.clone()).collect();
+        state.set_enabled(plugin, enabled);
+        state.write(&path)?;
+        Ok(plugins::resolve_plugins(&spec, &sources, &state))
+    }
+
+    pub fn move_bethesda_plugin(
+        &self,
+        game: &LibraryGame,
+        plugin: &str,
+        delta: isize,
+    ) -> Result<Vec<plugins::PluginEntry>, String> {
+        install::changes_allowed()?;
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        let target = Target::resolve(game).ok_or("No supported local game installation")?;
+        let spec = plugins::bethesda_spec(target.rule.game_id)
+            .ok_or("This game does not use Bethesda plugins")?;
+        let path = plugins::plugin_state_path(&target.receipt_dir(self));
+        let mut state = plugins::PluginListState::read(&path);
+        let sources = target.mod_plugin_sources(self)?;
+        let current = plugins::resolve_plugins(&spec, &sources, &state);
+        state.order = current.iter().map(|p| p.name.clone()).collect();
+        if state.move_by(plugin, delta) {
+            state.write(&path)?;
+        }
+        Ok(plugins::resolve_plugins(&spec, &sources, &state))
+    }
 }
 
 fn existing_case(root: &Path, relative: &Path) -> Result<PathBuf, String> {
@@ -906,6 +1336,8 @@ pub(super) struct Receipt {
     /// FOMOD or BAIN choices, reused when the mod updates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     options: Option<fomod::Choices>,
+    #[serde(default)]
+    pub(super) overlay: bool,
 }
 
 impl Receipt {
@@ -1017,6 +1449,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let root = workspace.join("game");
         fs::create_dir(&root).unwrap();
         let steam = game("steam", "413150", &root);
@@ -1042,6 +1475,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let fixtures = [
             (
                 "1091500",
@@ -1112,6 +1546,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let (root, _) = steam_layout(workspace, "1091500", "Cyberpunk 2077");
         fs::create_dir_all(root.join("archive/pc/mod")).unwrap();
         fs::create_dir_all(root.join("bin/x64")).unwrap();
@@ -1164,6 +1599,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let (root, user) = steam_layout(workspace, "489830", "Skyrim Special Edition");
         fs::create_dir_all(root.join("Data")).unwrap();
         let list_dir = user.join("AppData/Local/Skyrim Special Edition");
@@ -1216,6 +1652,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let (root, user) = steam_layout(workspace, "489830", "Skyrim Special Edition");
         fs::create_dir_all(root.join("Data")).unwrap();
         let list_dir = user.join("AppData/Local/Skyrim Special Edition");
@@ -1251,6 +1688,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let apps = workspace.join("library/steamapps");
         let root = apps.join("common/Starfield");
         fs::create_dir_all(root.join("Data")).unwrap();
@@ -1287,6 +1725,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let (root, user) = steam_layout(workspace, "377160", "Fallout 4");
         fs::create_dir_all(root.join("Data")).unwrap();
         let games = user.join("Documents/My Games/Fallout4");
@@ -1365,6 +1804,7 @@ mod tests {
         let workspace = temp.path();
         let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
         manager.leases = workspace.join("leases");
+        manager.disable_overlay_for_test();
         let root = workspace.join("cyberpunk");
         fs::create_dir_all(root.join("archive/pc/mod")).unwrap();
         let cp = game("steam", "1091500", &root);
@@ -1440,5 +1880,91 @@ mod tests {
         assert!(local_id.starts_with("local:"));
         manager.uninstall_modde(&cp, &local_id).unwrap();
         assert!(manager.modde_profile(&cp).unwrap().unwrap().installed.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn overlay_mode_keeps_game_vanilla_supports_conflicts_reordering_plugins_and_overwrite() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path();
+        let mut manager = Manager::new(&workspace.join("data"), &workspace.join("cache"));
+        manager.leases = workspace.join("leases");
+        if !manager.overlay_enabled() {
+            return;
+        }
+        let (root, _user) = steam_layout(workspace, "489830", "Skyrim Special Edition");
+        fs::create_dir_all(root.join("Data")).unwrap();
+        fs::write(root.join("SkyrimSE.exe"), b"MZ").unwrap();
+        let skyrim = game("steam", "489830", &root);
+
+        let mod_a = workspace.join("mod_a.zip");
+        write_archive(
+            &mod_a,
+            &[
+                ("Data/Shared.dds", "a"),
+                ("Data/ModA.esp", "esp-a"),
+            ],
+        );
+        let mod_b = workspace.join("mod_b.zip");
+        write_archive(
+            &mod_b,
+            &[
+                ("data/shared.dds", "b"),
+                ("Data/MasterB.esm", "esm-b"),
+            ],
+        );
+
+        let p1 = manager.import_local_modde(&skyrim, &mod_a).unwrap();
+        let id_a = p1.installed[0].id.clone();
+        let p2 = manager.import_local_modde(&skyrim, &mod_b).unwrap();
+        assert_eq!(p2.installed.len(), 2);
+        let id_b = p2
+            .installed
+            .iter()
+            .find(|m| m.id != id_a)
+            .unwrap()
+            .id
+            .clone();
+
+        // Game folder stays completely vanilla!
+        assert!(!root.join("Data/Shared.dds").exists());
+        assert!(!root.join("Data/ModA.esp").exists());
+        assert!(!root.join("Data/MasterB.esm").exists());
+
+        // Conflicts show B overrides A on Data/Shared.dds.
+        let conflicts = manager.mod_conflicts(&skyrim);
+        assert_eq!(conflicts.per_mod[&id_b].winning_files, 1);
+        assert_eq!(conflicts.per_mod[&id_a].losing_files, 1);
+
+        // Reorder B before A: now A wins!
+        let reordered = manager.move_mod(&skyrim, &id_b, -1).unwrap().unwrap();
+        assert_eq!(reordered.installed[0].id, id_b);
+        assert_eq!(reordered.installed[1].id, id_a);
+        let conflicts_after = manager.mod_conflicts(&skyrim);
+        assert_eq!(conflicts_after.per_mod[&id_a].winning_files, 1);
+        assert_eq!(conflicts_after.per_mod[&id_b].losing_files, 1);
+
+        // Bethesda plugins list has master first, supports toggle & reorder.
+        let plugins = manager.bethesda_plugins(&skyrim);
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins[0].name, "MasterB.esm");
+        assert!(plugins[0].master);
+        assert_eq!(plugins[1].name, "ModA.esp");
+        let toggled = manager
+            .set_bethesda_plugin_enabled(&skyrim, "ModA.esp", false)
+            .unwrap();
+        assert!(!toggled.iter().find(|p| p.name == "ModA.esp").unwrap().enabled);
+
+        // Overwrite folder summary + promotion into a new mod at the end of load order.
+        let ov_dir = manager.overwrite_dir(&skyrim).unwrap();
+        fs::create_dir_all(ov_dir.join("Data")).unwrap();
+        fs::write(ov_dir.join("Data/Generated.ini"), "ok").unwrap();
+        assert_eq!(manager.overwrite_summary(&skyrim).files, 1);
+        let promoted = manager
+            .promote_overwrite_to_mod(&skyrim, "Generated Config")
+            .unwrap();
+        assert_eq!(promoted.installed.len(), 3);
+        assert_eq!(promoted.installed.last().unwrap().name, "Generated Config");
+        assert!(manager.overwrite_summary(&skyrim).is_empty());
     }
 }
