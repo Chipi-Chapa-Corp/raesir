@@ -20,6 +20,7 @@ pub struct HeaderState {
     pub syncing: bool,
     pub downloads: Option<String>,
     pub downloads_open: bool,
+    pub add_modal_open: bool,
     pub zoom: f32,
     pub viewport: f32,
 }
@@ -89,12 +90,13 @@ impl HeaderState {
         } else {
             0
         };
+        let add_pill = pill_width(1);
         let left_primary = if left_buttons > 0 {
-            pill_width(left_buttons)
+            pill_width(left_buttons) + PILL_GAP + add_pill
         } else {
-            0.
+            add_pill
         };
-        let left_gap = if left_buttons > 0 { PILL_GAP } else { 0. };
+        let left_gap = PILL_GAP;
         let access = pill_width(ACCESS_CHOICES.len());
         let installation = pill_width(STATUS_CHOICES.len());
         let drives = if self.show_drives {
@@ -145,7 +147,7 @@ impl HeaderState {
             };
             let actions = actions - PILL_GAP + gap + queue_icon;
             let available = inner - left_primary - actions - 2. * gap - 7.;
-            let delta = (available / (left_buttons + 5).max(1) as f32).min(0.);
+            let delta = (available / (left_buttons + 6).max(1) as f32).min(0.);
             (7. + available.max(0.), BUTTON_WIDTH + delta, gap, gap, true)
         };
         HeaderLayout {
@@ -425,6 +427,18 @@ impl Header {
 }
 
 impl Header {
+    fn add_game_pill(&self, width: f32) -> Div {
+        pill().child(
+            button_tooltip(
+                sized_button("add-game", "more", self.state.add_modal_open, width),
+                "Add game or ROM folder",
+            )
+            .on_click(self.listener(|this, _, window, cx| {
+                this.open_add_modal(window, cx);
+            })),
+        )
+    }
+
     fn stores(&self, width: f32) -> Div {
         let all = button_tooltip(
             sized_button("all-stores", "all", self.state.store.is_none(), width),
@@ -663,7 +677,6 @@ impl Render for Header {
         let show_stores = self.state.show_stores();
         let verification_in_store_slot = self.state.verification_in_store_slot();
         let show_verification_right = self.state.show_verification && !verification_in_store_slot;
-        let show_left_group = show_stores || verification_in_store_slot || wide;
         let lower_row = || div().flex().w_full().gap(rems(PILL_GAP)).justify_between();
         bar()
             .h_auto()
@@ -677,19 +690,18 @@ impl Render for Header {
                     .items_start()
                     .justify_between()
                     .gap(rems(layout.search_gap))
-                    .when(show_left_group, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .gap(rems(layout.top_gap))
-                                .when(show_stores, |d| d.child(self.stores(top_button_width)))
-                                .when(verification_in_store_slot, |d| {
-                                    d.child(self.verification_sized(top_button_width))
-                                })
-                                .when(wide, |d| d.child(self.access())),
-                        )
-                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(rems(layout.top_gap))
+                            .when(show_stores, |d| d.child(self.stores(top_button_width)))
+                            .child(self.add_game_pill(top_button_width))
+                            .when(verification_in_store_slot, |d| {
+                                d.child(self.verification_sized(top_button_width))
+                            })
+                            .when(wide, |d| d.child(self.access())),
+                    )
                     .child(search_field(
                         "search-pill",
                         "search-games",

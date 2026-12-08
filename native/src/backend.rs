@@ -3207,6 +3207,100 @@ impl Backend {
         Ok(self.scan_inventory(Vec::new()))
     }
 
+    pub fn detect_emulators(&self) -> Vec<raesir_backend::emulation::DetectedEmulator> {
+        raesir_backend::emulation::detect_emulators(&raesir_backend::emulation::SystemEnv)
+    }
+
+    pub fn sideload_store(&self) -> raesir_backend::sideload::SideloadStore {
+        raesir_backend::sideload::load(&self.data)
+    }
+
+    pub fn find_sideload_game(&self, key: &str) -> Option<raesir_backend::sideload::SideloadGame> {
+        raesir_backend::sideload::find_sideload_game(&self.data, key)
+    }
+
+    pub fn find_emulated_entry(
+        &self,
+        key: &str,
+    ) -> Option<raesir_backend::sideload::EmulatedEditInfo> {
+        raesir_backend::sideload::find_emulated_entry(&self.data, key)
+    }
+
+    fn refresh_sideload_report(&self) -> Result<Arc<Report>, String> {
+        let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
+        self.ready()?;
+        let mut report = self
+            .report
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|r| (**r).clone())
+            .unwrap_or_else(|| Report {
+                host_os: Os::host(),
+                games: Vec::new(),
+                libraries: Vec::new(),
+                volumes: Vec::new(),
+                linux_systems: Vec::new(),
+                warnings: Vec::new(),
+                owned_account: None,
+                owned_source: String::new(),
+                epic: Default::default(),
+                ea: Default::default(),
+                catalog: Vec::new(),
+                scanned_at: raesir_backend::util::unix_now(),
+            });
+        raesir_backend::sideload::hydrate_catalog(&self.data, &mut report.catalog);
+        if self.fixture.is_none() {
+            let _ = storage::write_json(&self.data.join("inventory.json"), &report);
+        }
+        Ok(self.set(report))
+    }
+
+    pub fn save_sideload_game(
+        &self,
+        game: raesir_backend::sideload::SideloadGame,
+    ) -> Result<Arc<Report>, String> {
+        raesir_backend::sideload::upsert_game(&self.data, game)?;
+        self.refresh_sideload_report()
+    }
+
+    pub fn save_rom_folder(
+        &self,
+        folder: raesir_backend::sideload::RomFolder,
+    ) -> Result<(Arc<Report>, usize), String> {
+        let (_, count) = raesir_backend::sideload::upsert_rom_folder(&self.data, folder)?;
+        let report = self.refresh_sideload_report()?;
+        Ok((report, count))
+    }
+
+    pub fn remove_rom_folder(&self, folder_id: &str) -> Result<Arc<Report>, String> {
+        raesir_backend::sideload::remove_rom_folder(&self.data, folder_id)?;
+        self.refresh_sideload_report()
+    }
+
+    pub fn update_emulated_override(
+        &self,
+        rom_id: &str,
+        override_entry: raesir_backend::sideload::RomOverride,
+    ) -> Result<Arc<Report>, String> {
+        raesir_backend::sideload::update_emulated_override(&self.data, rom_id, override_entry)?;
+        self.refresh_sideload_report()
+    }
+
+    pub fn remove_sideload_or_emulated(&self, key: &str) -> Result<Arc<Report>, String> {
+        raesir_backend::sideload::remove_entry(&self.data, key)?;
+        self.refresh_sideload_report()
+    }
+
+    pub fn import_srm(
+        &self,
+        config_path: Option<PathBuf>,
+    ) -> Result<(Arc<Report>, raesir_backend::sideload::SrmImportSummary), String> {
+        let summary = raesir_backend::sideload::import_srm(&self.data, config_path.as_deref())?;
+        let report = self.refresh_sideload_report()?;
+        Ok((report, summary))
+    }
+
     pub fn epic_v2_checkout_available(&self) -> bool {
         if !cfg!(target_os = "linux") {
             return false;
@@ -4232,6 +4326,101 @@ mod tests {
         assert_eq!(
             reopened.detail_media(&clip.to_string_lossy()).unwrap(),
             clip.to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn sideload_and_multiple_nintendo_consoles_group_cleanly_in_visible_stores() {
+        use raesir_backend::{
+            emulation::LaunchKind,
+            sideload::{RomFolder, SideloadGame},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fixture(dir.path());
+        let sideload_idx = crate::STORES.iter().position(|s| *s == "sideload").unwrap();
+        let emulated_idx = crate::STORES.iter().position(|s| *s == "emulated").unwrap();
+        assert!(!backend.visible_stores().contains(&sideload_idx));
+        assert!(!backend.visible_stores().contains(&emulated_idx));
+
+        let script = dir.path().join("game.sh");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        let report = backend
+            .save_sideload_game(SideloadGame {
+                id: String::new(),
+                title: "Sideloaded Indie".into(),
+                target: script.to_string_lossy().into_owned(),
+                args: String::new(),
+                working_dir: None,
+                cover: None,
+                os: Os::host(),
+            })
+            .unwrap();
+        assert_eq!(report.catalog.len(), 1);
+        assert!(backend.visible_stores().contains(&sideload_idx));
+
+        let emu = dir.path().join("emu");
+        std::fs::write(&emu, b"emu").unwrap();
+        let switch_dir = dir.path().join("switch");
+        let gba_dir = dir.path().join("gba");
+        std::fs::create_dir_all(&switch_dir).unwrap();
+        std::fs::create_dir_all(&gba_dir).unwrap();
+        std::fs::write(switch_dir.join("Zelda (USA).nsp"), b"x").unwrap();
+        std::fs::write(gba_dir.join("Metroid Fusion (USA).gba"), b"x").unwrap();
+
+        let (_, switch_count) = backend
+            .save_rom_folder(RomFolder {
+                id: String::new(),
+                name: String::new(),
+                emulator_id: "eden".into(),
+                profile_id: "switch".into(),
+                emulator_name: "Eden".into(),
+                platform_name: "Nintendo Switch".into(),
+                launch_kind: LaunchKind::Native,
+                executable: emu.to_string_lossy().into_owned(),
+                flatpak_id: None,
+                args_template: "-f -g {ImagePath}".into(),
+                directory: switch_dir.to_string_lossy().into_owned(),
+                extensions: vec!["nsp".into()],
+                rom_glob: None,
+                scan_subfolders: true,
+                os: Os::host(),
+            })
+            .unwrap();
+        assert_eq!(switch_count, 1);
+
+        let (report, gba_count) = backend
+            .save_rom_folder(RomFolder {
+                id: String::new(),
+                name: String::new(),
+                emulator_id: "mgba".into(),
+                profile_id: "gba".into(),
+                emulator_name: "mGBA".into(),
+                platform_name: "Game Boy Advance".into(),
+                launch_kind: LaunchKind::Native,
+                executable: emu.to_string_lossy().into_owned(),
+                flatpak_id: None,
+                args_template: "{ImagePath}".into(),
+                directory: gba_dir.to_string_lossy().into_owned(),
+                extensions: vec!["gba".into()],
+                rom_glob: None,
+                scan_subfolders: true,
+                os: Os::host(),
+            })
+            .unwrap();
+        assert_eq!(gba_count, 1);
+        assert!(backend.visible_stores().contains(&emulated_idx));
+        let emulated_games: Vec<_> = report
+            .catalog
+            .iter()
+            .filter(|g| g.store == "emulated")
+            .collect();
+        assert_eq!(emulated_games.len(), 2);
+
+        let key = emulated_games[0].key.clone();
+        let after = backend.remove_sideload_or_emulated(&key).unwrap();
+        assert_eq!(
+            after.catalog.iter().filter(|g| g.store == "emulated").count(),
+            1
         );
     }
 }

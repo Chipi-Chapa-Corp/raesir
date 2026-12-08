@@ -38,6 +38,22 @@ struct Lookup {
     portrait: Option<String>,
 }
 
+pub(super) fn launchbox_title_url(
+    title: &str,
+    platform_hint: Option<&str>,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    let mut page = |url: &str| {
+        wait_for_wiki(cancel)?;
+        let url = reqwest::Url::parse(url).map_err(|_| "Invalid LaunchBox URL")?;
+        let bytes = super::remote_bytes(url, cancel, 2 * 1024 * 1024)?;
+        String::from_utf8(bytes).map_err(|_| "Invalid LaunchBox page".into())
+    };
+    launchbox::portrait_for_title(title, platform_hint, &mut page)
+        .ok()
+        .flatten()
+}
+
 pub(super) fn fetch(game: &LibraryGame, root: &Path, cancel: &AtomicBool) -> Option<Artwork> {
     fetch_using(
         game,

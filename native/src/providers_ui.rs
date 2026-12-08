@@ -326,10 +326,13 @@ impl Launcher {
                             };
                             let busy = row_action.is_some()
                                 || (id == ProviderId::EpicV2 && active_task.is_some());
-                            let state_label = match (status.detected, status.managed_installed) {
-                                (true, true) => "Installed via Raesir",
-                                (true, false) => "Detected",
-                                (false, _) => "Not detected",
+                            let local_collection = id.is_local_collection();
+                            let state_label = match (local_collection, status.detected, status.managed_installed) {
+                                (true, true, _) => "Active",
+                                (true, false, _) => "No games added",
+                                (false, true, true) => "Installed via Raesir",
+                                (false, true, false) => "Detected",
+                                (false, false, _) => "Not detected",
                             };
                             let can_sign_in = status.detected
                                 && matches!(id, ProviderId::EpicV2 | ProviderId::Xbox);
@@ -339,7 +342,13 @@ impl Launcher {
                                 .detected_path
                                 .clone()
                                 .or_else(|| status.custom_path.clone())
-                                .unwrap_or_else(|| "No path detected".into());
+                                .unwrap_or_else(|| {
+                                    if local_collection {
+                                        "Add games or ROM folders using the + button".into()
+                                    } else {
+                                        "No path detected".into()
+                                    }
+                                });
 
                             div()
                                 .flex_none()
@@ -424,20 +433,22 @@ impl Launcher {
                                                 .flex_none()
                                                 .items_center()
                                                 .gap(rems(0.35))
-                                                .child(
-                                                    text_button(
-                                                        ("provider-path", idx),
-                                                        if path_detected {
-                                                            "Change path"
-                                                        } else {
-                                                            "Set path"
-                                                        },
+                                                .when(!local_collection, |d| {
+                                                    d.child(
+                                                        text_button(
+                                                            ("provider-path", idx),
+                                                            if path_detected {
+                                                                "Change path"
+                                                            } else {
+                                                                "Set path"
+                                                            },
+                                                        )
+                                                        .bg(rgba(0xffffff12))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.choose_provider_path(id, cx);
+                                                        })),
                                                     )
-                                                    .bg(rgba(0xffffff12))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.choose_provider_path(id, cx);
-                                                    })),
-                                                )
+                                                })
                                                 .when(status.custom_path.is_some(), |d| {
                                                     d.child(
                                                         text_button(
@@ -526,7 +537,7 @@ impl Launcher {
                                                             }),
                                                     )
                                                 })
-                                                .when(!status.detected, |d| {
+                                                .when(!local_collection && !status.detected, |d| {
                                                     let install_label = if row_action
                                                         == Some(ProviderAction::Install)
                                                     {

@@ -40,6 +40,7 @@ mod providers_ui;
 mod recent;
 mod replay_game_settings_ui;
 mod replay_ui;
+mod sideload_ui;
 mod stats_card_export;
 mod stats_ui;
 mod tray;
@@ -54,7 +55,7 @@ use smooth_scroll::SmoothWheel;
 #[cfg(feature = "benchmark")]
 mod benchmark;
 
-const STORES: [&str; 7] = [
+const STORES: [&str; 9] = [
     "steam",
     "epic",
     "epic_v2",
@@ -62,8 +63,10 @@ const STORES: [&str; 7] = [
     "ubisoft",
     "xbox",
     "wargaming",
+    "sideload",
+    "emulated",
 ];
-const STORE_NAMES: [&str; 7] = [
+const STORE_NAMES: [&str; 9] = [
     "Steam",
     "Epic Games",
     "Epic Games v2",
@@ -71,6 +74,8 @@ const STORE_NAMES: [&str; 7] = [
     "Ubisoft Connect",
     "Xbox",
     "Wargaming",
+    "Sideloaded",
+    "Emulated",
 ];
 const CARD_TITLE_HEIGHT: f32 = 4.;
 const CARD_TITLE_FONT_SIZE: f32 = 1.125;
@@ -80,6 +85,7 @@ const CARD_POSTER_RATIO: f32 = 1.5;
 #[derive(Clone)]
 enum UninstallTarget {
     Game(String),
+    RemoveSideload(String),
     Provider(raesir_backend::providers::ProviderId),
 }
 
@@ -124,6 +130,7 @@ struct Launcher {
     replay_game_settings: Option<Arc<raesir_backend::model::LibraryGame>>,
     replay_game_settings_scroll: ScrollHandle,
     overlay: overlay_ui::OverlayRuntime,
+    sideload_modal: Option<sideload_ui::SideloadModal>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -258,6 +265,7 @@ impl Launcher {
             syncing: false,
             downloads: None,
             downloads_open: false,
+            add_modal_open: false,
             zoom,
             viewport: f32::from(window.viewport_size().width),
         };
@@ -320,6 +328,7 @@ impl Launcher {
             replay_game_settings: None,
             replay_game_settings_scroll: ScrollHandle::new(),
             overlay: overlay_ui::OverlayRuntime::default(),
+            sideload_modal: None,
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -505,7 +514,7 @@ impl Launcher {
     }
 
     fn store_search_targets(&self) -> Vec<String> {
-        if let Some(store) = self.store {
+        let targets: Vec<String> = if let Some(store) = self.store {
             vec![STORES[store].to_owned()]
         } else {
             self.backend
@@ -513,7 +522,11 @@ impl Launcher {
                 .into_iter()
                 .map(|i| STORES[i].to_owned())
                 .collect()
-        }
+        };
+        targets
+            .into_iter()
+            .filter(|store| !matches!(store.as_str(), "sideload" | "emulated"))
+            .collect()
     }
 
     pub(crate) fn trigger_store_search(&mut self, debounce_ms: u64, cx: &mut Context<Self>) {
@@ -810,6 +823,7 @@ impl Launcher {
             || self.replay_modal_open
             || self.overlay_modal_open
             || self.replay_game_settings.is_some()
+            || self.sideload_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1614,6 +1628,7 @@ impl Render for Launcher {
             syncing: self.syncing,
             downloads: self.download_summary(),
             downloads_open: self.downloads_open,
+            add_modal_open: self.sideload_modal.is_some(),
             zoom: self.zoom,
             viewport,
         };
@@ -1656,6 +1671,7 @@ impl Render for Launcher {
             || self.replay_modal_open
             || self.overlay_modal_open
             || self.replay_game_settings.is_some()
+            || self.sideload_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1797,6 +1813,11 @@ impl Render for Launcher {
                     this.replay_modal_open = false;
                     cx.stop_propagation();
                     cx.notify();
+                    return;
+                }
+                if this.sideload_modal.is_some() {
+                    this.close_sideload_modal(window, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 if this.eac_modal.is_some() {
@@ -1971,6 +1992,11 @@ impl Render for Launcher {
                     }
                     if this.game_settings.is_some() {
                         this.close_game_settings(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.sideload_modal.is_some() {
+                        this.close_sideload_modal(window, cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -2154,6 +2180,9 @@ impl Render for Launcher {
             })
             .when(self.game_settings.is_some(), |d| {
                 d.child(self.game_settings_modal(cx))
+            })
+            .when(self.sideload_modal.is_some(), |d| {
+                d.child(self.sideload_modal_view(window, cx))
             })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))

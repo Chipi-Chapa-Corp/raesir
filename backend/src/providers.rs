@@ -16,10 +16,12 @@ pub enum ProviderId {
     Ubisoft,
     Xbox,
     Wargaming,
+    Sideload,
+    Emulated,
 }
 
 impl ProviderId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Steam,
         Self::Epic,
         Self::EpicV2,
@@ -27,7 +29,13 @@ impl ProviderId {
         Self::Ubisoft,
         Self::Xbox,
         Self::Wargaming,
+        Self::Sideload,
+        Self::Emulated,
     ];
+
+    pub const fn is_local_collection(self) -> bool {
+        matches!(self, Self::Sideload | Self::Emulated)
+    }
 
     pub const fn id(self) -> &'static str {
         match self {
@@ -38,6 +46,8 @@ impl ProviderId {
             Self::Ubisoft => "ubisoft",
             Self::Xbox => "xbox",
             Self::Wargaming => "wargaming",
+            Self::Sideload => "sideload",
+            Self::Emulated => "emulated",
         }
     }
 
@@ -50,6 +60,8 @@ impl ProviderId {
             Self::Ubisoft => "Ubisoft Connect",
             Self::Xbox => "Xbox",
             Self::Wargaming => "Wargaming",
+            Self::Sideload => "Sideloaded",
+            Self::Emulated => "Emulated",
         }
     }
 
@@ -72,6 +84,7 @@ impl ProviderId {
             Self::Ubisoft => "https://www.ubisoft.com/ubisoft-connect/download",
             Self::Xbox => "https://www.xbox.com/apps/xbox-app-on-pc",
             Self::Wargaming => "https://wargaming.net/en/wgc",
+            Self::Sideload | Self::Emulated => "",
         }
     }
 }
@@ -232,6 +245,32 @@ pub fn inspect(
                                 })
                                 .map(|_| "Wargaming Game Center".into())
                         });
+                    (path, false, false)
+                }
+                ProviderId::Sideload => {
+                    let count = report
+                        .map(|r| r.catalog.iter().filter(|g| g.store == "sideload").count())
+                        .unwrap_or(0);
+                    let path = (count > 0).then(|| {
+                        if count == 1 {
+                            "1 sideloaded game".into()
+                        } else {
+                            format!("{count} sideloaded games")
+                        }
+                    });
+                    (path, false, false)
+                }
+                ProviderId::Emulated => {
+                    let count = report
+                        .map(|r| r.catalog.iter().filter(|g| g.store == "emulated").count())
+                        .unwrap_or(0);
+                    let path = (count > 0).then(|| {
+                        if count == 1 {
+                            "1 emulated game".into()
+                        } else {
+                            format!("{count} emulated games")
+                        }
+                    });
                     (path, false, false)
                 }
             };

@@ -174,6 +174,8 @@ pub fn store_display_name(store: &str) -> &'static str {
         "ubisoft" => "Ubisoft Connect",
         "xbox" => "Xbox",
         "wargaming" => "Wargaming",
+        "sideload" => "Sideloaded",
+        "emulated" => "Emulated",
         _ => "Store",
     }
 }

@@ -227,7 +227,8 @@ pub(crate) fn background_uninstall(game: &LibraryGame) -> bool {
 }
 
 pub fn library_handoff_allowed(game: &LibraryGame) -> bool {
-    game.client != "Ferestre"
+    !matches!(game.store.as_str(), "sideload" | "emulated")
+        && game.client != "Ferestre"
         && game
             .library
             .as_ref()

@@ -108,6 +108,9 @@ fn retain(scan: &mut Scan<'_>, previous: &Report) {
         .map(|i| (&i.library, &i.path))
         .collect();
     for old in &previous.catalog {
+        if matches!(old.store.as_str(), "sideload" | "emulated") {
+            continue;
+        }
         let mut game = old.clone();
         game.installations.retain(|i| {
             !core.contains(&(&i.library, &i.path)) && !scan.verified.contains(&i.library)
