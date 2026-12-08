@@ -4,6 +4,22 @@ use crate::model::{LibraryGame, Os};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, path::Path};
 
+pub mod history;
+pub mod stats;
+
+pub use chrono::NaiveDate;
+pub use history::{
+    ActiveSession, CHECKPOINT_INTERVAL_SECONDS, PlaySession, SESSION_LOG_VERSION, SessionLog,
+    SessionStore, YearlyGoal,
+};
+pub use stats::{
+    GamePlaytime, GameSessionHistory, GoalProgress, Milestone, PeriodStats, StatsPeriod,
+    StreakSummary, TimeBucket, YearInReview, aggregate_period, available_years, compute_milestones,
+    compute_streaks, date_from_unix, date_year, format_duration, format_hours,
+    format_session_timestamp, game_history, period_bounds, split_session_by_day, today_utc,
+    year_in_review,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessId {
     pid: u32,

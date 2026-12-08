@@ -53,6 +53,10 @@ fn load<T: DeserializeOwned>(path: &Path, warnings: &mut Vec<String>) -> Option<
     }
 }
 
+pub fn sessions_path(dir: &Path) -> std::path::PathBuf {
+    dir.join("sessions.json")
+}
+
 pub fn cached(dir: &Path) -> Option<Report> {
     let mut report = load::<Report>(&dir.join("inventory.json"), &mut vec![])?;
     if report.catalog.is_empty() {

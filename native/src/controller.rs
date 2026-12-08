@@ -535,6 +535,7 @@ impl Launcher {
                     game: game.clone(),
                     activity: crate::game_activity::Activity::Starting(std::time::Instant::now()),
                     started_by_raesir: None,
+                    last_checkpoint: None,
                 },
             );
             self.refresh_game_activity(cx);
