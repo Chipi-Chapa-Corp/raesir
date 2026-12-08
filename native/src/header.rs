@@ -14,6 +14,7 @@ pub struct HeaderState {
     pub access: u8,
     pub verification: Option<CompatibilityBadge>,
     pub show_verification: bool,
+    pub show_drives: bool,
     pub query: String,
     pub menu: bool,
     pub syncing: bool,
@@ -33,23 +34,25 @@ const PILL_GAP: f32 = 0.6;
 const ROW_GAP: f32 = 0.5;
 const MAX_SEARCH_WIDTH: f32 = 28.;
 
-const ACCESS_CHOICES: [(&str, &str); 4] = [
+const ACCESS_CHOICES: [(&str, &str); 5] = [
     ("all", "All games"),
     ("library-symbolic", "Owned"),
-    ("tag-add-symbolic", "Available via subscription"),
-    ("shopping-cart-symbolic", "Not available to play"),
+    ("play-symbolic", "Available to play"),
+    ("shopping-cart-symbolic", "Store"),
+    ("tag-add-symbolic", "Discounts"),
 ];
 
 const STATUS_CHOICES: [(&str, &str); 3] = [
     ("all", "All games"),
     ("installed", "Installed"),
-    ("not-installed", "Available"),
+    ("not-installed", "Not installed"),
 ];
 
-const OS_CHOICES: [(&str, &str); 3] = [
-    ("all", "All operating systems"),
-    ("this", "On this OS"),
-    ("other", "On another OS"),
+const OS_CHOICES: [(&str, &str); 4] = [
+    ("all", "All drives"),
+    ("this", "Installed on this OS"),
+    ("other", "Installed on another drive"),
+    ("edit-copy-symbolic", "Duplicate installations"),
 ];
 
 fn pill_width(buttons: usize) -> f32 {
@@ -93,7 +96,13 @@ impl HeaderState {
         };
         let left_gap = if left_buttons > 0 { PILL_GAP } else { 0. };
         let access = pill_width(ACCESS_CHOICES.len());
-        let status_and_os = 2. * pill_width(3) + PILL_GAP;
+        let installation = pill_width(STATUS_CHOICES.len());
+        let drives = if self.show_drives {
+            PILL_GAP + pill_width(OS_CHOICES.len())
+        } else {
+            0.
+        };
+        let status_and_os = installation + drives;
         let verification = if self.show_verification && !verification_in_store_slot {
             pill_width(CompatibilityBadge::ALL.len() + 1) + PILL_GAP
         } else {
@@ -445,10 +454,14 @@ impl Header {
             filter_button(("access", i), icon, self.state.access == i as u8, label).on_click(
                 self.listener(move |this, _, _, cx| {
                     this.access = i as u8;
-                    if i == 3 {
+                    if matches!(i, 3 | 4) {
                         this.status = 0;
                         this.os = 0;
-                    } else if i == 1 && this.store.is_some_and(|store| STORES[store] == "xbox") {
+                        this.previous_status = None;
+                    } else if i == 1
+                        && this.os == 0
+                        && this.store.is_some_and(|store| STORES[store] == "xbox")
+                    {
                         this.status = 0;
                     }
                     this.filter(cx);
@@ -458,14 +471,32 @@ impl Header {
     }
 
     fn installation(&self) -> Div {
-        pill().children(STATUS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
-            filter_button(("status", i), icon, self.state.status == i as u8, label).on_click(
-                self.listener(move |this, _, _, cx| {
-                    this.status = i as u8;
-                    this.filter(cx);
-                }),
-            )
-        }))
+        let locked = self.state.os != 0;
+        pill()
+            .when(locked, |d| d.opacity(0.45))
+            .children(STATUS_CHOICES.into_iter().enumerate().map(|(i, (icon_name, label))| {
+                let selected = self.state.status == i as u8;
+                if locked {
+                    button_tooltip(
+                        button_shell(("status", i), selected)
+                            .w(rems(BUTTON_WIDTH))
+                            .cursor_default()
+                            .child(
+                                icon(icon_name)
+                                    .max_w(rems(BUTTON_WIDTH - 0.1))
+                                    .max_h(rems(BUTTON_WIDTH - 0.1)),
+                            ),
+                        label,
+                    )
+                } else {
+                    filter_button(("status", i), icon_name, selected, label).on_click(
+                        self.listener(move |this, _, _, cx| {
+                            this.status = i as u8;
+                            this.filter(cx);
+                        }),
+                    )
+                }
+            }))
     }
 
     fn verification(&self) -> Div {
@@ -508,8 +539,7 @@ impl Header {
         pill().children(OS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
             filter_button(("os", i), icon, self.state.os == i as u8, label).on_click(
                 self.listener(move |this, _, _, cx| {
-                    this.os = i as u8;
-                    this.filter(cx);
+                    this.select_os_filter(i as u8, cx);
                 }),
             )
         }))
@@ -628,10 +658,10 @@ impl Render for Header {
                         "search-games",
                         &self.search,
                         SearchSize::for_width(layout.search_width),
-                        if self.state.access == 3 {
-                            "Search stores"
-                        } else {
-                            "Search games"
+                        match self.state.access {
+                            3 => "Search stores",
+                            4 => "Search discounts",
+                            _ => "Search games",
                         },
                         window,
                         cx,
@@ -658,9 +688,9 @@ impl Render for Header {
                                 )
                             })
                             .when(wide, |d| {
-                                d.child(self.installation())
-                                    .when(show_verification_right, |d| d.child(self.verification()))
-                                    .child(self.os())
+                                d.when(show_verification_right, |d| d.child(self.verification()))
+                                    .child(self.installation())
+                                    .when(self.state.show_drives, |d| d.child(self.os()))
                             })
                             .child(
                                 pill()
@@ -689,9 +719,9 @@ impl Render for Header {
                 d.child(
                     lower_row()
                         .child(self.access())
-                        .child(self.installation())
                         .when(show_verification_right, |d| d.child(self.verification()))
-                        .child(self.os()),
+                        .child(self.installation())
+                        .when(self.state.show_drives, |d| d.child(self.os())),
                 )
             })
             .when(layout.rows == 3, |d| {
@@ -700,7 +730,11 @@ impl Render for Header {
                         .child(self.access())
                         .when(show_verification_right, |d| d.child(self.verification())),
                 )
-                .child(lower_row().child(self.installation()).child(self.os()))
+                .child(
+                    lower_row()
+                        .child(self.installation())
+                        .when(self.state.show_drives, |d| d.child(self.os())),
+                )
             })
     }
 }

@@ -112,6 +112,30 @@ pub(crate) fn workshop_subscribe(
     call(root, request).map(|_| ())
 }
 
+pub(crate) fn set_launch_options(
+    root: &Path,
+    appid: u32,
+    value: Option<String>,
+) -> Result<(), String> {
+    let expected = call(root, Request::Read { appid }).map_err(String::from)?;
+    let normalized = value
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if expected == normalized {
+        return Ok(());
+    }
+    call(
+        root,
+        Request::Set {
+            appid,
+            expected,
+            value: normalized,
+        },
+    )
+    .map(|_| ())
+    .map_err(String::from)
+}
+
 pub(super) fn call(root: &Path, request: Request) -> Result<Option<String>, Error> {
     let unavailable = |e: std::io::Error| Error::Unavailable(e.to_string());
     let input = tempfile::NamedTempFile::new().map_err(unavailable)?;

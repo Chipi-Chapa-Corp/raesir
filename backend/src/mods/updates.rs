@@ -37,6 +37,45 @@ pub struct UpdateIssue {
     pub message: String,
 }
 
+#[derive(Debug)]
+struct ProfileIssue {
+    package: String,
+    kind: &'static str,
+    message: String,
+}
+
+impl ProfileIssue {
+    fn manual(package: String, message: String) -> Self {
+        Self {
+            package,
+            kind: "manual",
+            message,
+        }
+    }
+}
+
+pub(super) fn unresolved_dependencies(package: &str, index: &PackageIndex) -> Vec<String> {
+    thunderstore_engine::models::DependencyGraph::new(vec![package.to_owned()])
+        .resolve_report(index)
+        .unresolved
+}
+
+pub(super) fn missing_dependencies_message(
+    action: &str,
+    package: &str,
+    unresolved: &[String],
+) -> String {
+    let (noun, verb) = if unresolved.len() == 1 {
+        ("dependency", "is")
+    } else {
+        ("dependencies", "are")
+    };
+    format!(
+        "{action} {package}: required {noun} {} {verb} unavailable in the mod catalog",
+        unresolved.join(", ")
+    )
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct State {
     profiles: HashMap<String, Checked>,
@@ -224,7 +263,7 @@ impl Manager {
                 let updated =
                     self.update_profile(&game, &profile.id, &source, &mut refreshed, cancel);
                 let (delay, issues) = match updated {
-                    Ok((packages, manual)) => {
+                    Ok((packages, profile_issues)) => {
                         result
                             .updated
                             .extend(packages.into_iter().map(|package| UpdatedMod {
@@ -234,15 +273,15 @@ impl Manager {
                             }));
                         (
                             INTERVAL,
-                            manual
+                            profile_issues
                                 .into_iter()
-                                .map(|(package, message)| UpdateIssue {
+                                .map(|issue| UpdateIssue {
                                     game: game.key.clone(),
                                     community: slug.clone(),
                                     profile: profile.id.clone(),
-                                    package: Some(package),
-                                    kind: "manual".into(),
-                                    message,
+                                    package: Some(issue.package),
+                                    kind: issue.kind.into(),
+                                    message: issue.message,
                                 })
                                 .collect::<Vec<_>>(),
                         )
@@ -387,7 +426,7 @@ impl Manager {
         source: &Path,
         refreshed: &mut HashSet<String>,
         cancel: &AtomicBool,
-    ) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+    ) -> Result<(Vec<String>, Vec<ProfileIssue>), String> {
         let slug = community(game).ok_or("Unknown mod community")?;
         let _source_lease = {
             let _guard = self
@@ -403,7 +442,12 @@ impl Manager {
         if slug == stardew::DOMAIN {
             let manual = stardew::installed(source)?
                 .into_iter()
-                .map(|m| (m.id, "Nexus imports require a browser download; import the newer archive to update".into()))
+                .map(|m| {
+                    ProfileIssue::manual(
+                        m.id,
+                        "Nexus imports require a browser download; import the newer archive to update".into(),
+                    )
+                })
                 .collect();
             return Ok((Vec::new(), manual));
         }
@@ -449,16 +493,37 @@ impl Manager {
                 )
                 .ok_or("No mod catalog available for updates")?,
             );
-            let desired = thunderstore_updates(&before, &index);
-            if desired.is_empty() {
-                return Ok((Vec::new(), Vec::new()));
+            let mut desired = Vec::new();
+            let mut skipped = Vec::new();
+            for package in thunderstore_updates(&before, &index) {
+                let unresolved = unresolved_dependencies(&package, &index);
+                if unresolved.is_empty() {
+                    desired.push(package);
+                } else {
+                    let message =
+                        missing_dependencies_message("Skipped updating", &package, &unresolved);
+                    skipped.push(ProfileIssue {
+                        package,
+                        kind: "unavailable",
+                        message,
+                    });
+                }
             }
-            Some((index, desired))
+            if desired.is_empty() {
+                return Ok((Vec::new(), skipped));
+            }
+            Some((index, desired, skipped))
         } else {
             None
         };
         if noita.as_ref().is_some_and(|p| p.is_empty()) {
-            return Ok((Vec::new(), noita.unwrap().manual));
+            let manual = noita
+                .unwrap()
+                .manual
+                .into_iter()
+                .map(|(package, message)| ProfileIssue::manual(package, message))
+                .collect();
+            return Ok((Vec::new(), manual));
         }
         if cancel.load(Ordering::Relaxed) {
             return Err("Deferred: Application is closing".into());
@@ -473,17 +538,24 @@ impl Manager {
         if tree_stamp(source)? != stamp {
             return Err("Deferred: Profile changed while preparing its update".into());
         }
-        let (changed, manual) = if let Some(plan) = noita {
-            plan.apply(self, game, pending.path(), cancel)?
+        let (changed, issues) = if let Some(plan) = noita {
+            let (changed, manual) = plan.apply(self, game, pending.path(), cancel)?;
+            (
+                changed,
+                manual
+                    .into_iter()
+                    .map(|(package, message)| ProfileIssue::manual(package, message))
+                    .collect(),
+            )
         } else {
-            let (index, desired) = thunder.unwrap();
+            let (index, desired, skipped) = thunder.unwrap();
             (
                 self.update_thunderstore_pending(slug, pending.path(), &index, &desired)?,
-                Vec::new(),
+                skipped,
             )
         };
         if changed.is_empty() {
-            return Ok((changed, manual));
+            return Ok((changed, issues));
         }
         let _guard = self
             .operation
@@ -503,7 +575,7 @@ impl Manager {
         }
         install::commit(&self.profile_root(slug, id), pending)?;
         self.prune_profile_revisions(slug, id);
-        Ok((changed, manual))
+        Ok((changed, issues))
     }
 
     fn update_thunderstore_pending(

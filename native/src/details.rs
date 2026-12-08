@@ -5,7 +5,7 @@ use crate::{
     header::{self, Tooltip, action_button, pill, spinner},
     icons::{icon, rating_image, system_icon},
     smooth_scroll::SmoothWheel,
-    views::pill_button as text_button,
+    views::{ArtworkCard, CardTilt, pill_button as text_button},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{details::Details, model::LibraryGame};
@@ -13,10 +13,14 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 mod description;
+mod extras;
 mod header_art;
 use header_art::{Format as ArtFormat, HeaderArt, Poster};
 mod mod_view;
@@ -143,7 +147,12 @@ pub struct DetailsPage {
     strip_bounds: Rc<Cell<Bounds<Pixels>>>,
     about_expanded: bool,
     compat_expanded: HashSet<usize>,
+    compat_cards: HashMap<String, Arc<RenderImage>>,
+    compat_pending: HashMap<String, Arc<AtomicBool>>,
+    compat_failed: HashSet<String>,
+    compat_tilt: CardTilt,
     review_state: reviews::State,
+    extras: extras::ExtrasState,
     filter_menu: Option<(usize, usize)>,
     filter_bounds: [Rc<Cell<Bounds<Pixels>>>; 6],
     filter_focus: FocusHandle,
@@ -216,7 +225,12 @@ impl DetailsPage {
             strip_bounds: Rc::new(Cell::new(Bounds::default())),
             about_expanded: false,
             compat_expanded: HashSet::new(),
+            compat_cards: HashMap::new(),
+            compat_pending: HashMap::new(),
+            compat_failed: HashSet::new(),
+            compat_tilt: CardTilt::default(),
             review_state: reviews::State::new(cx),
+            extras: extras::ExtrasState::new(cx),
             filter_menu: None,
             filter_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
             filter_focus: cx.focus_handle(),
@@ -276,8 +290,27 @@ impl DetailsPage {
         cx: &mut Context<Self>,
     ) {
         let backend = self.backend.clone();
-        self.loading = true;
+        let cache_key = format!(
+            "{}\n{}\n{}",
+            game.key,
+            id,
+            nexus_domain.as_deref().unwrap_or("")
+        );
         self.compat_expanded.clear();
+        self.compat_tilt.clear();
+        for cancel in self.compat_pending.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.compat_pending.clear();
+        self.compat_failed.clear();
+        if let Some(remembered) = backend.remembered_mod_details(&cache_key) {
+            self.loading = false;
+            self.apply_mod_install_blocker(&remembered, cx);
+            self.data = Some(remembered);
+            cx.notify();
+            return;
+        }
+        self.loading = true;
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -287,23 +320,14 @@ impl DetailsPage {
                 this.loading = false;
                 match result {
                     Ok(mut data) => {
-                        if let Some(context) = &this.mod_context
-                            && let Some(reason) = data
-                                .mod_metadata
-                                .as_ref()
-                                .and_then(|metadata| metadata.install_blocker.clone())
-                            && let Some(browser) = context.browser.upgrade()
-                        {
-                            browser.update(cx, |browser, cx| {
-                                browser.block_install(context.id.clone(), reason, cx);
-                            });
-                        }
                         if data.description.is_empty()
                             && let Some(previous) = &this.data
                         {
                             data.description.clone_from(&previous.description);
                         }
-                        this.data = Some(Arc::new(data));
+                        let data = this.backend.remember_mod_details(&cache_key, data);
+                        this.apply_mod_install_blocker(&data, cx);
+                        this.data = Some(data);
                     }
                     Err(e) => this.error = Some(e),
                 }
@@ -311,6 +335,20 @@ impl DetailsPage {
             })
             .ok();
         }));
+    }
+
+    fn apply_mod_install_blocker(&self, data: &Details, cx: &mut Context<Self>) {
+        if let Some(context) = &self.mod_context
+            && let Some(reason) = data
+                .mod_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.install_blocker.clone())
+            && let Some(browser) = context.browser.upgrade()
+        {
+            browser.update(cx, |browser, cx| {
+                browser.block_install(context.id.clone(), reason, cx);
+            });
+        }
     }
 }
 
@@ -596,30 +634,32 @@ fn gallery_frame() -> Div {
         .bg(rgba(0x101010b3))
 }
 
+fn gallery_skeleton() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(rems(0.9))
+        .child(gallery_frame())
+        .child(
+            div()
+                .flex()
+                .justify_center()
+                .gap(rems(0.6))
+                .h(rems(4.))
+                .overflow_hidden()
+                .children(
+                    (0..6).map(|_| skeleton_block(7., 4.).flex_none().rounded(rems(0.7))),
+                ),
+        )
+}
+
 fn content_skeleton() -> Div {
     div()
         .flex()
         .flex_col()
         .gap(rems(1.25))
         .child(about_skeleton())
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(rems(0.9))
-                .child(gallery_frame())
-                .child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .gap(rems(0.6))
-                        .h(rems(4.))
-                        .overflow_hidden()
-                        .children(
-                            (0..6).map(|_| skeleton_block(7., 4.).flex_none().rounded(rems(0.7))),
-                        ),
-                ),
-        )
+        .child(gallery_skeleton())
 }
 impl Launcher {
     pub fn dismiss_details(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -629,6 +669,9 @@ impl Launcher {
         if !page.update(cx, |page, cx| {
             if page.achievements_open {
                 page.close_achievements(window, cx);
+                true
+            } else if page.has_extra_modal_open() {
+                page.close_extra_modals(window, cx);
                 true
             } else if page.filter_menu.is_some() {
                 page.close_filter(window, cx);
@@ -711,7 +754,6 @@ impl Launcher {
             page.update_compatibility(self, cx);
             page.load(cx);
             page.load_stats(cx);
-            page.check_proton_reviews(cx);
         });
         if needs_poster {
             let page_weak = page.downgrade();
@@ -767,11 +809,13 @@ impl DetailsPage {
     }
 
     pub(crate) fn update_compatibility(&mut self, launcher: &Launcher, cx: &mut Context<Self>) {
+        let show_compat = launcher.show_linux_compatibility();
         let status = launcher
             .compatibility
-            .status(&self.game, &self.game.title, launcher.host);
+            .status(&self.game, &self.game.title, show_compat);
         let mut changed = status != self.compatibility;
         self.compatibility = status;
+        changed |= self.sync_proton_reviews(show_compat, cx);
         for offer in &mut self.store_offers {
             let tier = launcher.compatibility.steam_tier(&offer.game);
             let refined = self.backend.refine_store_eligibility(offer, tier);
@@ -875,6 +919,7 @@ impl DetailsPage {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         self.error = None;
+        self.load_extras(cx);
         let backend = self.backend.clone();
         let game = self.game.clone();
         // A page opened earlier this session renders on its first frame.
@@ -1143,6 +1188,9 @@ impl DetailsPage {
     fn scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.achievements_open {
             self.scroll_achievements(event, window, cx);
+            return;
+        }
+        if self.has_extra_modal_open() {
             return;
         }
         if self.fullscreen {
@@ -1566,6 +1614,31 @@ impl DetailsPage {
                 }),
             );
         }
+        let show_properties = self.mod_context.is_none()
+            && (show_folder || self.game.store == "steam" || self.game.in_library);
+        if show_properties {
+            actions = actions.child(
+                action_button(
+                    "details-properties",
+                    "cogged-wheel-system-symbolic",
+                    "Game properties",
+                )
+                .size(rems(3.3))
+                .on_click(cx.listener(|this, _, window, cx| this.open_properties(window, cx))),
+            );
+        }
+        let show_add_note = self.mod_context.is_none() && !self.show_notes_and_captures();
+        if show_add_note {
+            actions = actions.child(
+                action_button("details-add-note", "edit", "Add note")
+                    .size(rems(3.3))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.extras.note_editing = true;
+                        this.extras.note_status = None;
+                        cx.notify();
+                    })),
+            );
+        }
         let show_primary = installable
             || free_steam_install.is_some()
             || self.game.launch.is_some()
@@ -1692,6 +1765,9 @@ impl DetailsPage {
             {
                 facts.push(format!("Updated: {}", metadata.last_updated));
             }
+            if let Some(install_line) = self.install_fact_line() {
+                facts.push(install_line);
+            }
             if let Some(score) = data.score() {
                 let label = data.scores.join(" · ");
                 let can_jump_to_reviews = self.mod_context.is_none() || !data.reviews.is_empty();
@@ -1711,17 +1787,37 @@ impl DetailsPage {
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into()),
                 );
             }
+            if let Some(mc) = &data.metacritic {
+                badges = badges.child(self.metacritic_bubble(mc));
+            }
+            if let Some(oc) = &data.opencritic {
+                badges = badges.child(self.opencritic_bubble(oc));
+            }
+            if let Some(players) = data.current_players {
+                badges = badges.child(self.online_players_bubble(players));
+            }
             if !data.genres.is_empty() {
                 badges = badges.child(bubble().child(data.genres.join(" · ")));
             }
-            if data.score().is_some() || !data.genres.is_empty() {
+            if data.score().is_some()
+                || data.metacritic.is_some()
+                || data.opencritic.is_some()
+                || data.current_players.is_some()
+                || !data.genres.is_empty()
+            {
                 detail_badges = Some(badges);
             }
         }
         meta = meta
             .child(title)
             .when(
-                show_mods || show_folder || show_primary || show_modded || show_uninstall,
+                show_mods
+                    || show_folder
+                    || show_properties
+                    || show_add_note
+                    || show_primary
+                    || show_modded
+                    || show_uninstall,
                 |d| d.child(actions),
             )
             .when_some(action_error, |d, error| {
@@ -1781,7 +1877,6 @@ impl DetailsPage {
             poster,
             metadata: Some(meta.w_full().into_any_element()),
             format: ArtFormat::Game(2. / 3.),
-            fixed_cover: true,
         }
     }
 
@@ -2306,6 +2401,14 @@ impl DetailsPage {
     }
 }
 
+impl Drop for DetailsPage {
+    fn drop(&mut self) {
+        for cancel in self.compat_pending.values() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Render for DetailsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.cleanup_registered {
@@ -2314,15 +2417,20 @@ impl Render for DetailsPage {
                     .images
                     .drain()
                     .chain(this.image_blurs.drain())
+                    .chain(this.compat_cards.drain())
+                    .chain(this.extras.capture_images.drain())
                     .map(|(_, image)| image)
+                    .chain(this.extras.active_capture_image.take())
                     .chain(this.poster_blur.take())
                 {
                     let _ = window.drop_image(image);
                 }
+                this.compat_tilt.drop_all(window);
             })
             .detach();
             self.cleanup_registered = true;
         }
+        self.compat_tilt.release_textures(window);
         let owner = self.owner.clone();
         let mod_back = self
             .mod_context
@@ -2387,6 +2495,8 @@ impl Render for DetailsPage {
             );
         }
         if let Some(data) = &info {
+            let mod_loading =
+                self.mod_context.is_some() && self.loading && data.mod_metadata.is_none();
             let description = if data.description.is_empty() {
                 if self.mod_context.is_some() {
                     "No description supplied for this mod.".into()
@@ -2401,33 +2511,24 @@ impl Render for DetailsPage {
             } else {
                 paragraph(description)
                     .line_clamp(3)
+                    .when(mod_loading, |d| d.min_h(rems(5.25)))
                     .max_h(rems(5.25))
                     .overflow_hidden()
                     .into_any_element()
             };
-            if self.loading && data.description.is_empty() {
+            if self.loading
+                && (data.description.is_empty()
+                    || (mod_loading
+                        && matches!(data.description.as_str(), "Installed mod" | "Local mod")))
+            {
                 body = body.child(about_skeleton());
             } else {
                 body = body.child(
-                    panel().child(heading("About")).child(about).child(
-                        text_button(
-                            "about-more",
-                            if self.about_expanded { "Less" } else { "More" },
-                        )
-                        .self_start()
-                        .child(icon(if self.about_expanded {
-                            "collapse"
-                        } else {
-                            "expand"
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.about_expanded = !this.about_expanded;
-                            if !this.about_expanded {
-                                this.animations.clear();
-                            }
-                            cx.notify();
-                        })),
-                    ),
+                    panel()
+                        .child(heading("About"))
+                        .child(about)
+                        .children(self.about_metadata(data))
+                        .child(self.about_footer_actions(data, cx)),
                 );
             }
             if let Some(metadata) = data
@@ -2435,10 +2536,30 @@ impl Render for DetailsPage {
                 .as_ref()
                 .filter(|m| !m.requirements.is_empty() || !m.compatibility.is_empty())
             {
-                body = body.child(self.mod_compatibility(metadata, cx));
+                body = body.child(self.mod_compatibility(metadata, window, cx));
             }
-            if self.mod_context.is_none() || !data.media.is_empty() {
+            let has_media = !data.media.is_empty();
+            let has_notes = self.show_notes_and_captures();
+            if has_media && has_notes {
+                let gallery = self.gallery(data, window, cx);
+                let notes = self.notes_and_captures_panel(true, cx);
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(rems(1.25))
+                        .w_full()
+                        .child(div().flex_1().min_w_0().child(gallery))
+                        .child(div().w(rems(25.)).flex_none().child(notes)),
+                );
+            } else if has_media {
                 body = body.child(self.gallery(data, window, cx));
+            } else if has_notes {
+                body = body.child(self.notes_and_captures_panel(false, cx));
+            } else if mod_loading
+                && !matches!(self.game.client.as_str(), "Thunderstore" | "Hexium")
+            {
+                body = body.child(gallery_skeleton());
             }
             if let Some(metadata) = &data.mod_metadata {
                 if !metadata.changelog.is_empty() {
@@ -2449,10 +2570,13 @@ impl Render for DetailsPage {
                 }
             }
             if self.mod_context.is_none() || !data.requirements.is_empty() {
+                let pc_fit = (self.mod_context.is_none() && !data.requirements.is_empty())
+                    .then(|| raesir_backend::hardware::evaluate_fit(&data.requirements))
+                    .flatten();
                 body =
                 body.child(
                     panel()
-                        .child(heading("System requirements"))
+                        .child(self.pc_fit_header(pc_fit.as_ref()))
                         .when(data.requirements.is_empty(), |d| {
                             d.child(muted("No system requirements supplied for this edition."))
                         })
@@ -2536,6 +2660,9 @@ impl Render for DetailsPage {
         }
         let dropdown = self.review_menu(window, cx);
         let achievements = self.achievements_popup(cx);
+        let properties_modal = self.properties_popup(cx);
+        let specs_modal = self.specs_popup(cx);
+        let capture_modal = self.capture_popup(cx);
         let owner = cx.weak_entity();
         let scroll_bounds = self.scroll_bounds.clone();
         let scroll_input = canvas(
@@ -2586,6 +2713,9 @@ impl Render for DetailsPage {
             })
             .child(dropdown)
             .child(achievements)
+            .child(properties_modal)
+            .child(specs_modal)
+            .child(capture_modal)
             .when_some(
                 self.player.clone().filter(|_| self.fullscreen),
                 |d, player| {

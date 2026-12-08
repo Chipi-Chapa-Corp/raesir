@@ -162,7 +162,21 @@ fn parse_steam(data: &Value, out: &mut Details) {
         .collect();
     if let Some(score) = data["metacritic"]["score"].as_u64() {
         out.scores.push(format!("Metacritic {score}/100"));
+        let url = text(&data["metacritic"], "url");
+        out.metacritic = Some(CriticScore {
+            score: score as u32,
+            url: safe_url(&url).then_some(url),
+        });
     }
+    let (capabilities, controller_support) = extras::parse_steam_categories(data);
+    out.capabilities = capabilities;
+    out.controller_support = controller_support;
+    let raw_languages = text(data, "supported_languages");
+    if !raw_languages.is_empty() {
+        out.languages = extras::parse_steam_languages(&raw_languages);
+    }
+    out.disclosures = extras::parse_steam_disclosures(data);
+    out.steam_dlc_ids = extras::parse_steam_dlc_ids(data);
     for rating in ["esrb", "pegi", "usk"] {
         let r = text(&data["ratings"][rating], "rating");
         if !r.is_empty() {
@@ -361,6 +375,7 @@ fn parse_xbox(product: &Value, out: &mut Details) {
     }
     let properties = &product["Properties"];
     out.genres = strings(properties, "Categories");
+    extras::parse_xbox_attributes(product, out);
     for market in array(product, "MarketProperties") {
         if out.released.is_empty() {
             out.released = text(market, "OriginalReleaseDate")
@@ -679,21 +694,7 @@ pub(super) fn epic(client: &Client, game: &LibraryGame, out: &mut Details) -> Re
             namespace
         }
     };
-    if !namespace.is_empty() {
-        let query = format!(
-            "query {{ RatingsPolls {{ getProductResult(sandboxId:{},locale:\"en-US\") {{ averageRating }} }} }}",
-            json!(namespace)
-        );
-        if let Ok(v) = post_json(
-            client,
-            "https://store.epicgames.com/graphql",
-            json!({"query":query}),
-        ) && let Some(score) =
-            v["data"]["RatingsPolls"]["getProductResult"]["averageRating"].as_f64()
-        {
-            out.scores.push(format!("Epic players {score:.1}/5"));
-        }
-    }
+    extras::fetch_epic_polls_and_opencritic(client, &namespace, out);
     out.sources.push("Epic Games Store".into());
     Ok(())
 }

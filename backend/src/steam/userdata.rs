@@ -54,6 +54,58 @@ pub(crate) fn account_configs(report: &Report) -> Vec<(String, PathBuf)> {
     configs
 }
 
+pub(crate) fn userdata_dirs(report: &Report) -> Vec<(String, PathBuf)> {
+    account_configs(report)
+        .into_iter()
+        .filter_map(|(id, config)| Some((id, config.parent()?.to_path_buf())))
+        .collect()
+}
+
+pub(crate) fn launch_options(report: &Report, appid: &str) -> Option<String> {
+    for (_, config) in account_configs(report) {
+        if let Some(value) = read_localconfig(&config)
+            && let Some(app) = apps(&value).and_then(|apps| apps.get(appid))
+            && let Some(options) = app.field("LaunchOptions")
+        {
+            return Some(options.to_owned());
+        }
+    }
+    None
+}
+
+pub(crate) fn friends(report: &Report) -> Vec<(String, String)> {
+    let mut found = BTreeMap::<String, String>::new();
+    for (self_id, config) in account_configs(report) {
+        let Some(value) = read_localconfig(&config) else {
+            continue;
+        };
+        let Some(entries) = value
+            .get("UserLocalConfigStore")
+            .and_then(|store| store.get("friends"))
+            .and_then(vdf::Value::entries)
+        else {
+            continue;
+        };
+        for (key, entry) in entries {
+            let Ok(account_id) = key.parse::<u64>() else {
+                continue;
+            };
+            let steam_id = (account_id + 76561197960265728).to_string();
+            if steam_id == self_id {
+                continue;
+            }
+            let name = entry
+                .field("name")
+                .or_else(|| entry.field("Name"))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            found.entry(steam_id).or_insert(name);
+        }
+    }
+    found.into_iter().collect()
+}
+
 fn read_vdf(path: &Path) -> Option<vdf::Value> {
     vdf::parse(&read_text(path).ok()?).ok()
 }

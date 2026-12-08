@@ -47,6 +47,7 @@ pub fn assets() -> AssetRegistry {
         asset!("star", "adwaita/starred-symbolic.svg"),
         asset!("star-empty", "adwaita/non-starred-symbolic.svg"),
         asset!("age", "adwaita/security-high-symbolic.svg"),
+        asset!("cloud", "adwaita/cloud-deploy-symbolic.svg"),
         asset!("warning", "adwaita/dialog-warning-symbolic.svg"),
         asset!("expand", "adwaita/go-down-symbolic.svg"),
         asset!("collapse", "adwaita/go-up-symbolic.svg"),
@@ -68,12 +69,14 @@ pub fn assets() -> AssetRegistry {
         asset!("all", "adwaita/view-grid-symbolic.svg"),
         asset!("app-grid", "adwaita/view-app-grid-symbolic.svg"),
         asset!("library-symbolic", "adwaita/library-symbolic.svg"),
+        asset!("play-symbolic", "adwaita/media-playback-start-symbolic.svg"),
         asset!("tag-add-symbolic", "adwaita/tag-add-symbolic.svg"),
         asset!("shopping-cart-symbolic", "adwaita/shopping-cart-symbolic.svg"),
         asset!("wallet", "adwaita/wallet-symbolic.svg"),
         asset!("game-pass", "game-pass.svg"),
         asset!("installed", "adwaita/document-save-symbolic.svg"),
-        asset!("not-installed", "adwaita/cloud-deploy-symbolic.svg"),
+        asset!("not-installed", "adwaita/document-save-crossed-symbolic.svg"),
+        asset!("edit-copy-symbolic", "adwaita/edit-copy-symbolic.svg"),
         asset!(
             "cogged-wheel-system-symbolic",
             "adwaita/cogged-wheel-system-symbolic.svg"

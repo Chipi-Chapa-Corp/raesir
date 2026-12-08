@@ -20,6 +20,8 @@ pub struct PlayerStats {
     pub account: String,
     pub source: String,
     pub playtime_seconds: Option<u64>,
+    #[serde(default)]
+    pub last_played: Option<u64>,
     pub achievements: Vec<Achievement>,
     pub total: Option<usize>,
     pub unlocked_count: Option<usize>,
@@ -66,7 +68,9 @@ impl Achievement {
 
 impl PlayerStats {
     pub fn has_data(&self) -> bool {
-        self.playtime_seconds.is_some() || !self.achievements.is_empty()
+        self.playtime_seconds.is_some()
+            || self.last_played.is_some()
+            || !self.achievements.is_empty()
     }
     pub fn by_progress(&self) -> Vec<usize> {
         let mut indices: Vec<_> = (0..self.achievements.len()).collect();
@@ -226,6 +230,7 @@ pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
             stats.partial = saved.partial;
         }
         stats.playtime_seconds = stats.playtime_seconds.or(saved.playtime_seconds);
+        stats.last_played = stats.last_played.max(saved.last_played);
         stats.updated = if legacy { 0 } else { saved.updated };
     }
     if game.store == "steam" {

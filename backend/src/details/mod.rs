@@ -12,11 +12,73 @@ use std::{
     time::Duration,
 };
 pub mod comments;
+mod extras;
 pub mod media;
 mod providers;
 pub(crate) use providers::{ea_cover, epic_cover, steam_parent, steam_product};
 pub mod reviews;
 pub mod rich;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CriticScore {
+    pub score: u32,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenCritic {
+    pub score: u32,
+    #[serde(default)]
+    pub tier: String,
+    #[serde(default)]
+    pub percent_recommended: Option<u32>,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LanguageSupport {
+    pub name: String,
+    pub interface: bool,
+    pub audio: bool,
+    pub subtitles: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disclosure {
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewsItem {
+    pub title: String,
+    pub date: String,
+    pub source: String,
+    pub summary: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DlcItem {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub price: Option<String>,
+    #[serde(default)]
+    pub owned: bool,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityItem {
+    pub kind: String,
+    pub title: String,
+    pub meta: String,
+    pub url: String,
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Details {
@@ -35,6 +97,36 @@ pub struct Details {
     pub released: String,
     pub age_rating: String,
     pub scores: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metacritic: Option<CriticScore>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencritic: Option<OpenCritic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_players: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poll_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_support: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub languages: Vec<LanguageSupport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accessibility: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disclosures: Vec<Disclosure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub news: Vec<NewsItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dlcs: Vec<DlcItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub community: Vec<CommunityItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub friend_reviews: Vec<Review>,
+    #[serde(skip)]
+    pub steam_dlc_ids: Vec<u32>,
     pub media: Vec<Media>,
     pub requirements: Vec<Requirement>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,8 +175,6 @@ pub enum ModCompatibilityKind {
 pub struct ModCompatibilityGroup {
     pub kind: ModCompatibilityKind,
     pub title: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub note: String,
     pub items: Vec<ModCompatibilityItem>,
 }
 
@@ -101,6 +191,8 @@ pub struct ModCompatibilityItem {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mod_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -448,6 +540,31 @@ impl Details {
         fill!(released);
         fill!(age_rating);
         fill!(scores);
+        if self.metacritic.is_none() {
+            self.metacritic = other.metacritic;
+        }
+        if self.opencritic.is_none() {
+            self.opencritic = other.opencritic;
+        }
+        if self.current_players.is_none() {
+            self.current_players = other.current_players;
+        }
+        fill!(tags);
+        fill!(poll_tags);
+        fill!(capabilities);
+        if self.controller_support.is_none() {
+            self.controller_support = other.controller_support;
+        }
+        fill!(languages);
+        fill!(accessibility);
+        fill!(disclosures);
+        fill!(news);
+        fill!(dlcs);
+        fill!(community);
+        fill!(friend_reviews);
+        if self.steam_dlc_ids.is_empty() {
+            self.steam_dlc_ids = other.steam_dlc_ids;
+        }
         if original_edition {
             let screenshot_missing = self.first_screenshot().is_none();
             let video_missing = !self.media.iter().any(|media| media.video);
@@ -557,15 +674,43 @@ pub fn fetch_core(game: &LibraryGame, root: &Path) -> Result<(Details, Option<St
             .cloned()
             .unwrap_or_else(|| "No game details were found for this edition.".into()));
     }
-    // Keep any previously cached reviews visible while Phase 2 refreshes them.
-    if details.reviews.is_empty()
-        && let Some(previous) = cached(game, root)
-        && !previous.reviews.is_empty()
-    {
-        details.reviews = previous.reviews;
-        details.review_summary = previous.review_summary;
-        details.review_source = previous.review_source;
-        details.steam_reviews = previous.steam_reviews;
+    if let Some(previous) = cached(game, root) {
+        if details.reviews.is_empty() && !previous.reviews.is_empty() {
+            details.reviews = previous.reviews;
+            details.review_summary = previous.review_summary;
+            details.review_source = previous.review_source;
+            details.steam_reviews = previous.steam_reviews;
+        }
+        if details.opencritic.is_none() {
+            details.opencritic = previous.opencritic;
+        }
+        if details.current_players.is_none() {
+            details.current_players = previous.current_players;
+        }
+        if details.tags.is_empty() {
+            details.tags = previous.tags;
+        }
+        if details.poll_tags.is_empty() {
+            details.poll_tags = previous.poll_tags;
+        }
+        if details.accessibility.is_empty() {
+            details.accessibility = previous.accessibility;
+        }
+        if details.disclosures.is_empty() {
+            details.disclosures = previous.disclosures;
+        }
+        if details.news.is_empty() {
+            details.news = previous.news;
+        }
+        if details.dlcs.is_empty() {
+            details.dlcs = previous.dlcs;
+        }
+        if details.community.is_empty() {
+            details.community = previous.community;
+        }
+        if details.friend_reviews.is_empty() {
+            details.friend_reviews = previous.friend_reviews;
+        }
     }
     finalize_media_and_reviews(&mut details);
     details.normalize();
@@ -576,30 +721,55 @@ pub fn fetch_core(game: &LibraryGame, root: &Path) -> Result<(Details, Option<St
 /// then persist the completed details record to disk.
 pub fn enrich(
     game: &LibraryGame,
+    details: Details,
+    parent: Option<String>,
+    root: &Path,
+) -> Result<Details, String> {
+    enrich_with_report(game, details, parent, root, None)
+}
+
+pub fn enrich_with_report(
+    game: &LibraryGame,
     mut details: Details,
     mut parent: Option<String>,
     root: &Path,
+    report: Option<&crate::model::Report>,
 ) -> Result<Details, String> {
     if crate::http::network_disabled() {
         return Err("Game details are offline. Cached information is still available.".into());
     }
     let client = http()?;
+    let mut resolved_steam_id: Option<String> = None;
     if game.store == "steam" {
+        resolved_steam_id = Some(game.id.clone());
         providers::steam_reviews(client, &game.id, &mut details);
     } else if game.store == "wargaming"
         && let Some(id) = crate::adapters::wargaming_steam_app(&game.id)
     {
+        resolved_steam_id = Some(id.to_owned());
         providers::steam_reviews(client, id, &mut details);
     }
-    if game.store != "steam" && details.has_metadata_gaps() {
+    if game.store != "steam" && (details.has_metadata_gaps() || resolved_steam_id.is_none()) {
         parent = matching_steam_app(client, &game.title);
     }
-    if let Some(id) = parent.filter(|_| details.has_metadata_gaps()) {
+    if let Some(id) = parent.clone().filter(|_| details.has_metadata_gaps()) {
         let mut original = Details::default();
         if providers::steam(client, &id, &mut original, details.reviews.is_empty()).is_ok() {
             details.inherit_missing(original, game.store == "steam");
         }
     }
+    if resolved_steam_id.is_none() {
+        resolved_steam_id = parent;
+    }
+    let dlc_ids = details.steam_dlc_ids.clone();
+    extras::enrich_extras(
+        client,
+        game,
+        &mut details,
+        resolved_steam_id.as_deref(),
+        &dlc_ids,
+        report,
+    );
     if details.reviews.is_empty() && game.store != "xbox" && game.store != "steam" {
         providers::xbox_reviews_by_title(client, &game.title, &mut details);
     }

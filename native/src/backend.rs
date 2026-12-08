@@ -209,6 +209,7 @@ impl Backend {
 
     fn set_cached(&self, mut report: Report) -> Arc<Report> {
         report.catalog.retain(raesir_backend::catalog::visible);
+        report.volumes.retain(Volume::is_mounted);
         let mut current = self.report.write().unwrap_or_else(|e| e.into_inner());
         let report = Arc::new(report);
         *current = Some(report.clone());
@@ -1055,6 +1056,41 @@ impl Backend {
             .insert("exit_with_game".into(), serde_json::json!(enabled));
     }
 
+    pub fn always_show_drive_filter(&self) -> bool {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("always_show_drive_filter")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_always_show_drive_filter(&self, enabled: bool) {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("always_show_drive_filter".into(), serde_json::json!(enabled));
+    }
+
+    pub fn always_show_linux_compatibility(&self) -> bool {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("always_show_linux_compatibility")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_always_show_linux_compatibility(&self, enabled: bool) {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                "always_show_linux_compatibility".into(),
+                serde_json::json!(enabled),
+            );
+    }
+
     pub fn check_game_updates(&self, force: bool) -> (HashMap<String, Progress>, Vec<String>) {
         if self.fixture.is_some()
             || self.closing.load(Ordering::SeqCst)
@@ -1596,6 +1632,23 @@ impl Backend {
         details
     }
 
+    pub fn remembered_mod_details(
+        &self,
+        key: &str,
+    ) -> Option<Arc<raesir_backend::details::Details>> {
+        lock(&self.details_pages).get(&format!("mod\n{key}"))
+    }
+
+    pub fn remember_mod_details(
+        &self,
+        key: &str,
+        details: raesir_backend::details::Details,
+    ) -> Arc<raesir_backend::details::Details> {
+        let details = Arc::new(details);
+        lock(&self.details_pages).insert(format!("mod\n{key}"), details.clone(), 1);
+        details
+    }
+
     pub fn remembered_stats(
         &self,
         game: &LibraryGame,
@@ -1697,7 +1750,52 @@ impl Backend {
         if self.fixture.is_some() {
             return Ok(details);
         }
-        raesir_backend::details::enrich(game, details, parent, &self.cache.join("details"))
+        let report = self.latest_report();
+        raesir_backend::details::enrich_with_report(
+            game,
+            details,
+            parent,
+            &self.cache.join("details"),
+            report.as_deref(),
+        )
+    }
+
+    pub fn game_properties(
+        &self,
+        game: &LibraryGame,
+    ) -> raesir_backend::game_props::GameProperties {
+        let Some(report) = self.latest_report() else {
+            return Default::default();
+        };
+        raesir_backend::game_props::load_properties(game, &report)
+    }
+
+    pub fn save_launch_options(&self, game: &LibraryGame, options: &str) -> Result<(), String> {
+        let report = self
+            .latest_report()
+            .ok_or_else(|| "Game library is not loaded yet.".to_owned())?;
+        raesir_backend::game_props::save_launch_options(game, &report, options)
+    }
+
+    pub fn game_notes(&self, game: &LibraryGame) -> raesir_backend::game_props::GameNotes {
+        let Some(report) = self.latest_report() else {
+            return Default::default();
+        };
+        raesir_backend::game_props::load_notes(game, &report, &self.data.join("notes"))
+    }
+
+    pub fn save_game_note(&self, game: &LibraryGame, text: &str) -> Result<(), String> {
+        raesir_backend::game_props::save_note(game, text, &self.data.join("notes"))
+    }
+
+    pub fn game_captures(
+        &self,
+        game: &LibraryGame,
+    ) -> Vec<raesir_backend::game_props::GameCapture> {
+        let Some(report) = self.latest_report() else {
+            return Vec::new();
+        };
+        raesir_backend::game_props::scan_captures(game, &report)
     }
 
     pub fn review_page(
@@ -1877,9 +1975,9 @@ impl Backend {
         });
         LibraryFilters {
             status: selection("status", 2, 1),
-            os: selection("os", 2, 0),
+            os: selection("os", 3, 0),
             store,
-            access: selection("access", 3, 1),
+            access: selection("access", 4, 2),
             verification,
         }
     }
@@ -2212,6 +2310,24 @@ impl Backend {
         ))
     }
 
+    pub fn search_discounts(
+        &self,
+        query: &str,
+        stores: &[String],
+    ) -> Result<raesir_backend::store_search::SearchResponse, String> {
+        self.ready()?;
+        let report = self.latest_report();
+        let providers = self.provider_statuses();
+        Ok(raesir_backend::store_search::search_discounts(
+            query,
+            stores,
+            Os::host(),
+            report.as_deref(),
+            &providers,
+            &self.cache,
+        ))
+    }
+
     pub fn refine_store_eligibility(
         &self,
         item: &raesir_backend::store_search::StoreItem,
@@ -2412,22 +2528,28 @@ mod tests {
             status: 1,
             os: 0,
             store: None,
-            access: 1,
+            access: 2,
             verification: None,
         };
         assert_eq!(backend.filters(), defaults);
+        assert!(!backend.always_show_drive_filter());
+        assert!(!backend.always_show_linux_compatibility());
+        backend.set_always_show_drive_filter(true);
+        backend.set_always_show_linux_compatibility(true);
         backend.set_zoom(19.);
         let selected = LibraryFilters {
             status: 2,
-            os: 1,
+            os: 3,
             store: Some(3),
-            access: 3,
+            access: 4,
             verification: Some(CompatibilityBadge::Sick),
         };
         backend.set_filters(selected);
         backend.save_ui();
         let restored = fixture(dir.path());
         assert_eq!(restored.filters(), selected);
+        assert!(restored.always_show_drive_filter());
+        assert!(restored.always_show_linux_compatibility());
         assert_eq!(restored.zoom(), 19.);
         restored.set_zoom(20.);
         restored.save_ui();
@@ -2602,5 +2724,77 @@ mod tests {
         assert!(!image.as_bytes(0).unwrap().is_empty());
         let again = crate::artwork::load(&backend, &game).unwrap();
         assert_eq!(ready.card.as_bytes(0), again.card.as_bytes(0));
+    }
+
+    #[test]
+    fn cached_snapshot_omits_unmounted_volumes_until_live_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = fixture(dir.path());
+        backend.fixture = None;
+        let report = Report {
+            host_os: Os::Linux,
+            games: Vec::new(),
+            libraries: Vec::new(),
+            volumes: vec![
+                Volume {
+                    id: "stale-unmounted".into(),
+                    device: "/dev/sdb1".into(),
+                    filesystem: "ntfs".into(),
+                    ..Volume::default()
+                },
+                Volume {
+                    id: "host-mounted".into(),
+                    device: "/dev/nvme0n1p2".into(),
+                    filesystem: "btrfs".into(),
+                    mounted: true,
+                    ..Volume::default()
+                },
+                Volume {
+                    id: "visible-mount".into(),
+                    device: "/dev/nvme0n1p3".into(),
+                    filesystem: "ext4".into(),
+                    mountpoints: vec!["/mnt/games".into()],
+                    ..Volume::default()
+                },
+            ],
+            linux_systems: Vec::new(),
+            warnings: Vec::new(),
+            owned_account: None,
+            owned_source: String::new(),
+            epic: Default::default(),
+            ea: Default::default(),
+            catalog: Vec::new(),
+            scanned_at: 0,
+        };
+        storage::write_json(&backend.data.join("inventory.json"), &report).unwrap();
+        let cached = backend.cached().unwrap().unwrap();
+        let ids: Vec<&str> = cached.volumes.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["host-mounted", "visible-mount"]);
+    }
+
+    #[test]
+    fn remembered_mod_details_caches_entries_separately_from_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fixture(dir.path());
+        let game = raesir_backend::catalog::entry("steam", "42", "Sample", vec![], "fixture");
+        let game_details = raesir_backend::details::Details {
+            key: game.key.clone(),
+            title: "Game title".into(),
+            ..Default::default()
+        };
+        let mod_details = raesir_backend::details::Details {
+            key: format!("{}:author-mod", game.key),
+            title: "Mod title".into(),
+            ..Default::default()
+        };
+        let mod_key = page_key(&game);
+        let stored_game = backend.remember_details(&game, game_details);
+        let stored_mod = backend.remember_mod_details(&mod_key, mod_details);
+        let recalled_game = backend.remembered_details(&game).unwrap();
+        let recalled_mod = backend.remembered_mod_details(&mod_key).unwrap();
+        assert!(Arc::ptr_eq(&stored_game, &recalled_game));
+        assert!(Arc::ptr_eq(&stored_mod, &recalled_mod));
+        assert_eq!(recalled_game.title, "Game title");
+        assert_eq!(recalled_mod.title, "Mod title");
     }
 }

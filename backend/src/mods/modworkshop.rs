@@ -467,6 +467,15 @@ fn modworkshop_compatibility(
             .filter(|u| safe_url(u))
             .map(str::to_owned)
             .or_else(|| dep_id.map(|id| format!("https://modworkshop.net/mod/{id}")));
+        let cover = dep_mod["thumbnail"]["file"]
+            .as_str()
+            .filter(|file| {
+                !file.is_empty()
+                    && file
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            .map(|file| format!("https://storage.modworkshop.net/mods/images/{file}"));
         let item = ModCompatibilityItem {
             name: name.trim().into(),
             author: dep_mod["user"]["name"]
@@ -484,6 +493,7 @@ fn modworkshop_compatibility(
             notes: String::new(),
             url,
             mod_id: dep_id.map(|id| format!("modworkshop:{id}")),
+            cover,
         };
         if dep["optional"].as_bool() == Some(true) {
             optional.push(item);
@@ -496,7 +506,6 @@ fn modworkshop_compatibility(
         groups.push(ModCompatibilityGroup {
             kind: ModCompatibilityKind::Required,
             title: "Required".into(),
-            note: String::new(),
             items: required,
         });
     }
@@ -504,7 +513,6 @@ fn modworkshop_compatibility(
         groups.push(ModCompatibilityGroup {
             kind: ModCompatibilityKind::Optional,
             title: "Optional".into(),
-            note: String::new(),
             items: optional,
         });
     }

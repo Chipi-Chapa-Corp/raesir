@@ -146,6 +146,12 @@ impl Launcher {
             .collect();
         self.artwork_attempted
             .retain(|key| unchanged_covers.contains(key.as_str()));
+        if !self.show_drive_filter() && self.os != 0 {
+            self.os = 0;
+            if let Some(previous) = self.previous_status.take() {
+                self.status = previous;
+            }
+        }
         self.filter(cx);
         if top.item_ix > 0
             && let Some(anchor) = anchor
@@ -759,7 +765,7 @@ impl Launcher {
                                 let issue = result
                                     .issues
                                     .iter()
-                                    .find(|i| i.kind != "deferred")
+                                    .find(|i| !matches!(i.kind.as_str(), "deferred" | "unavailable"))
                                     .map(|i| i.message.clone());
                                 if changed {
                                     this.notice(
@@ -845,6 +851,7 @@ impl Launcher {
         !self.closing
             && (self.download_operations.iter().any(|(key, progress)| {
                 progress.active()
+                    || progress.phase == Phase::Complete
                     || self.downloads_open
                         && key.starts_with("steam:")
                         && progress.phase == Phase::Available

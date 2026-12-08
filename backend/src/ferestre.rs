@@ -12,6 +12,7 @@ use std::{
 const CLI: &str = "usr/bin/ferestre";
 const XODUS: &str = "usr/lib/ferestre/client/xodus-cli";
 const XODUS_SERVICE: &str = "usr/lib/ferestre/client/xodus-service";
+const HOST_COMMAND: &str = "/app/bin/host-command";
 
 pub const fn setup_supported() -> bool {
     cfg!(all(target_os = "linux", target_arch = "x86_64"))
@@ -161,13 +162,64 @@ impl Client {
         }
     }
 
-    pub fn action(&self, mut args: Vec<String>) -> GameAction {
-        if self.managed && in_flatpak() {
+    pub fn action(&self, args: Vec<String>) -> GameAction {
+        self.action_for(args, in_flatpak(), Path::new(HOST_COMMAND))
+    }
+
+    fn action_for(&self, mut args: Vec<String>, flatpak: bool, host_helper: &Path) -> GameAction {
+        if self.managed && flatpak {
+            if host_helper.is_file() {
+                args.insert(0, self.program.clone());
+                return catalog::command(
+                    "Ferestre",
+                    host_helper.to_string_lossy().into_owned(),
+                    args,
+                );
+            }
             args.splice(0..0, ["--host".into(), self.program.clone()]);
             return catalog::command("Ferestre", "flatpak-spawn".into(), args);
         }
         catalog::command("Ferestre", self.program.clone(), args)
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn managed_flatpak_actions_use_host_command_wrapper_when_available() {
+    use crate::model::ActionTarget;
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let helper = temp.path().join("host-command");
+    let client = Client {
+        program: "/home/user/.local/share/com.chipichapa.raesir/ferestre/cli/usr/bin/ferestre"
+            .into(),
+        managed: true,
+    };
+
+    let fallback = client.action_for(vec!["run".into(), "9P77PG7DK0W2".into()], true, &helper);
+    assert!(matches!(
+        fallback.target,
+        ActionTarget::Command { ref program, ref args, .. }
+            if program == "flatpak-spawn"
+                && args == &["--host", &client.program, "run", "9P77PG7DK0W2"]
+    ));
+
+    fs::write(&helper, "#!/bin/sh\n").unwrap();
+    let wrapped = client.action_for(vec!["run".into(), "9P77PG7DK0W2".into()], true, &helper);
+    assert!(matches!(
+        wrapped.target,
+        ActionTarget::Command { ref program, ref args, .. }
+            if program == helper.to_str().unwrap()
+                && args == &[&client.program, "run", "9P77PG7DK0W2"]
+    ));
+
+    let native = client.action_for(vec!["run".into(), "9P77PG7DK0W2".into()], false, &helper);
+    assert!(matches!(
+        native.target,
+        ActionTarget::Command { ref program, ref args, .. }
+            if program == &client.program && args == &["run", "9P77PG7DK0W2"]
+    ));
 }
 
 fn host_command(program: &Path) -> Command {

@@ -364,21 +364,41 @@ impl DetailsPage {
         }
         let stats = self.stats.clone()?;
         if stats.achievements.is_empty() {
-            return stats.playtime_seconds.map(|seconds| {
-                bubble()
-                    .self_start()
-                    .child(hours(seconds))
-                    .into_any_element()
-            });
+            if stats.playtime_seconds.is_none() && stats.last_played.is_none() {
+                return None;
+            }
+            let mut parts = Vec::new();
+            if let Some(seconds) = stats.playtime_seconds {
+                parts.push(hours(seconds));
+            }
+            if let Some(last) = stats.last_played {
+                let label = super::extras::format_last_played(last);
+                if !label.is_empty() {
+                    parts.push(label);
+                }
+            }
+            return Some(bubble().self_start().child(parts.join(" · ")).into_any_element());
         }
         let mut block = stats_panel();
-        if let Some(seconds) = stats.playtime_seconds {
+        if stats.playtime_seconds.is_some() || stats.last_played.is_some() {
+            let last_label = stats
+                .last_played
+                .map(super::extras::format_last_played)
+                .filter(|s| !s.is_empty());
             block = block.child(
                 div()
                     .w_full()
-                    .text_left()
-                    .whitespace_nowrap()
-                    .child(hours(seconds)),
+                    .flex()
+                    .flex_wrap()
+                    .items_baseline()
+                    .justify_between()
+                    .gap(rems(0.5))
+                    .when_some(stats.playtime_seconds, |d, seconds| {
+                        d.child(div().whitespace_nowrap().child(hours(seconds)))
+                    })
+                    .when_some(last_label, |d, label| {
+                        d.child(muted(label).text_size(rems(0.95)))
+                    }),
             );
         }
         let featured = stats.featured();

@@ -59,7 +59,86 @@ impl Manager {
         let extra = self
             .nexus_detail_metadata(&data.game_id, id)
             .unwrap_or_default();
-        Ok(decode_details(data, &extra, domain, id))
+        let mut details = decode_details(data, &extra, domain, id);
+        if let Some(meta) = details.mod_metadata.as_mut() {
+            self.enrich_compatibility(&extra["modRequirements"], &mut meta.compatibility);
+        }
+        Ok(details)
+    }
+
+    fn enrich_compatibility(
+        &self,
+        requirements: &Value,
+        groups: &mut [ModCompatibilityGroup],
+    ) {
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for node in requirements["nexusRequirements"]["nodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let (Some(game_id), Some(mod_id)) = (
+                node["gameId"].as_str().and_then(|s| s.parse::<u64>().ok()),
+                node["modId"].as_str().and_then(|s| s.parse::<u64>().ok()),
+            ) && game_id > 0
+                && mod_id > 0
+                && seen.insert((game_id, mod_id))
+            {
+                ids.push((game_id, mod_id));
+            }
+        }
+        if !ids.is_empty()
+            && let Ok(nodes) = self.nexus_legacy_mods(&ids)
+        {
+            apply_legacy_mod_metadata(groups, requirements, &nodes);
+        }
+        for group in groups {
+            for item in &mut group.items {
+                if item.cover.is_none()
+                    && let Some(url) = item.url.as_deref()
+                    && let Some((owner, name)) = thunderstore_package_from_url(url)
+                {
+                    item.cover = self.thunderstore_package_icon(&owner, &name);
+                }
+            }
+        }
+    }
+
+    fn nexus_legacy_mods(&self, ids: &[(u64, u64)]) -> Result<Vec<Value>, String> {
+        let vars: Vec<Value> = ids
+            .iter()
+            .map(|&(game_id, mod_id)| json!({"gameId": game_id, "modId": mod_id}))
+            .collect();
+        let body = json!({
+            "query": "query Related($ids: [CompositeIdInput!]!, $count: Int!) { legacyMods(ids: $ids, count: $count) { nodes { gameId modId author version thumbnailLargeUrl thumbnailUrl pictureUrl } } }",
+            "variables": {"ids": vars, "count": ids.len()}
+        });
+        let response =
+            self.provider_json_inner(&format!("{}\n{body}", nexus::GRAPHQL), false, true, || {
+                providers::read_json(|| Ok(nexus::graphql(&body)?.timeout(Duration::from_secs(6))))
+            })?;
+        Ok(response["data"]["legacyMods"]["nodes"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn thunderstore_package_icon(&self, owner: &str, name: &str) -> Option<String> {
+        let url = format!(
+            "https://thunderstore.io/api/experimental/package/{}/{}/",
+            crate::catalog::encode(owner),
+            crate::catalog::encode(name)
+        );
+        let value = self
+            .provider_json_inner(&url, false, true, || {
+                providers::read_json(|| Ok(providers::http()?.get(&url).timeout(Duration::from_secs(6))))
+            })
+            .ok()?;
+        value["latest"]["icon"]
+            .as_str()
+            .filter(|icon| safe_url(icon))
+            .map(str::to_owned)
     }
 
     fn nexus_detail_metadata(&self, game: &str, id: u64) -> Result<Value, String> {
@@ -179,6 +258,7 @@ fn mod_compatibility(
             notes: node["notes"].as_str().unwrap_or_default().trim().into(),
             url,
             mod_id: same_game_id.map(|id| format!("nexus:{id}")),
+            cover: None,
         });
     }
     let mut dlc_items = Vec::new();
@@ -194,6 +274,7 @@ fn mod_compatibility(
                 notes: node["notes"].as_str().unwrap_or_default().trim().into(),
                 url: None,
                 mod_id: None,
+                cover: None,
             });
         }
     }
@@ -202,7 +283,6 @@ fn mod_compatibility(
         groups.push(ModCompatibilityGroup {
             kind: ModCompatibilityKind::Required,
             title: "Required mods".into(),
-            note: String::new(),
             items: mod_items,
         });
     }
@@ -210,11 +290,88 @@ fn mod_compatibility(
         groups.push(ModCompatibilityGroup {
             kind: ModCompatibilityKind::Required,
             title: "Required DLC".into(),
-            note: String::new(),
             items: dlc_items,
         });
     }
     groups
+}
+
+fn apply_legacy_mod_metadata(
+    groups: &mut [ModCompatibilityGroup],
+    requirements: &Value,
+    nodes: &[Value],
+) {
+    let meta_by_key: std::collections::HashMap<(u64, u64), (Option<String>, String, String)> =
+        nodes
+            .iter()
+            .filter_map(|node| {
+                let game_id = node["gameId"].as_u64()?;
+                let mod_id = node["modId"].as_u64()?;
+                let cover = nexus::image_url(node["thumbnailLargeUrl"].as_str().map(str::to_owned))
+                    .or_else(|| nexus::image_url(node["thumbnailUrl"].as_str().map(str::to_owned)))
+                    .or_else(|| nexus::image_url(node["pictureUrl"].as_str().map(str::to_owned)));
+                let author = node["author"].as_str().unwrap_or_default().trim().into();
+                let version = node["version"].as_str().unwrap_or_default().trim().into();
+                Some(((game_id, mod_id), (cover, author, version)))
+            })
+            .collect();
+    let Some(mod_group) = groups
+        .iter_mut()
+        .find(|group| group.title == "Required mods")
+    else {
+        return;
+    };
+    let req_nodes = requirements["nexusRequirements"]["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| {
+            node["modName"]
+                .as_str()
+                .is_some_and(|name| !name.trim().is_empty())
+        });
+    for (item, req) in mod_group.items.iter_mut().zip(req_nodes) {
+        let Some(game_id) = req["gameId"].as_str().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        let Some(mod_id) = req["modId"].as_str().and_then(|s| s.parse::<u64>().ok()) else {
+            continue;
+        };
+        if let Some((cover, author, version)) = meta_by_key.get(&(game_id, mod_id)) {
+            if item.cover.is_none() {
+                item.cover = cover.clone();
+            }
+            if item.author.is_empty() {
+                item.author = author.clone();
+            }
+            if item.version.is_empty() {
+                item.version = version.clone();
+            }
+        }
+    }
+}
+
+pub fn thunderstore_package_from_url(url: &str) -> Option<(String, String)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if host != "thunderstore.io" && !host.ends_with(".thunderstore.io") {
+        return None;
+    }
+    let segments: Vec<&str> = parsed.path_segments()?.filter(|s| !s.is_empty()).collect();
+    let (owner, name) = match segments.as_slice() {
+        ["c", _, "p", owner, name, ..] => (*owner, *name),
+        ["package", owner, name, ..] => (*owner, *name),
+        _ => return None,
+    };
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    };
+    (valid(owner) && valid(name)).then(|| (owner.to_owned(), name.to_owned()))
 }
 
 fn mod_changelogs(value: &Value) -> Vec<ModPost> {
@@ -390,6 +547,56 @@ mod tests {
         );
         assert!(
             matches!(&blocks[1], rich::Block::Image { url, .. } if url == "https://images.nexusmods.com/screenshot.png")
+        );
+    }
+
+    #[test]
+    fn legacy_mod_metadata_populates_requirement_covers_and_parses_thunderstore_urls() {
+        let extra = json!({
+            "modRequirements": {
+                "nexusRequirements": {"nodes": [
+                    {"gameId": "3667", "modId": "1138", "modName": "Jotunn", "url": "", "notes": "Required"},
+                    {"gameId": "0", "modId": "0", "modName": "BepInEx", "url": "https://valheim.thunderstore.io/package/denikson/BepInExPack_Valheim/", "notes": ""}
+                ]}
+            }
+        });
+        let mut groups = mod_compatibility(&extra["modRequirements"], "valheim", "3667");
+        let legacy_nodes = vec![json!({
+            "gameId": 3667,
+            "modId": 1138,
+            "author": "Valheim Modding",
+            "version": "2.30.3",
+            "thumbnailLargeUrl": "https://images.nexusmods.com/mod-images/3667/t/large/11/1138/jotunn.png",
+            "thumbnailUrl": "https://staticdelivery.nexusmods.com/mods/3667/images/thumbnails/1138/jotunn.png"
+        })];
+        apply_legacy_mod_metadata(&mut groups, &extra["modRequirements"], &legacy_nodes);
+        assert_eq!(
+            groups[0].items[0].cover.as_deref(),
+            Some("https://images.nexusmods.com/mod-images/3667/t/large/11/1138/jotunn.png")
+        );
+        assert_eq!(groups[0].items[0].author, "Valheim Modding");
+        assert_eq!(groups[0].items[0].version, "2.30.3");
+        assert_eq!(groups[0].items[1].cover, None);
+
+        assert_eq!(
+            thunderstore_package_from_url(
+                "https://valheim.thunderstore.io/package/denikson/BepInExPack_Valheim/"
+            ),
+            Some(("denikson".into(), "BepInExPack_Valheim".into()))
+        );
+        assert_eq!(
+            thunderstore_package_from_url(
+                "https://thunderstore.io/c/valheim/p/ValheimModding/Jotunn/"
+            ),
+            Some(("ValheimModding".into(), "Jotunn".into()))
+        );
+        assert_eq!(
+            thunderstore_package_from_url("http://valheim.thunderstore.io/package/a/b/"),
+            None
+        );
+        assert_eq!(
+            thunderstore_package_from_url("https://example.com/package/a/b/"),
+            None
         );
     }
 }

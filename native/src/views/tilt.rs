@@ -59,6 +59,7 @@ pub(crate) struct WarpedCard {
     pub pad_x: f32,
     pub pad_y: f32,
     pub top_left: Point<f32>,
+    pub bottom_left: Point<f32>,
     pub bottom_right: Point<f32>,
     pub center: Point<f32>,
 }
@@ -66,7 +67,11 @@ pub(crate) struct WarpedCard {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CachedSource {
     None,
-    Image(ImageId),
+    Image {
+        id: ImageId,
+        art_height: u32,
+        bg_rgb: Option<u32>,
+    },
     Solid(u32),
 }
 
@@ -84,6 +89,7 @@ struct Entry {
     cached_key: (i16, i16, i16, u8, u32, u32),
     warped: Option<Arc<RenderImage>>,
     top_left: Point<f32>,
+    bottom_left: Point<f32>,
     bottom_right: Point<f32>,
     center: Point<f32>,
 }
@@ -136,6 +142,7 @@ impl CardTilt {
                 cached_key: (0, 0, 0, 0, 0, 0),
                 warped: None,
                 top_left: point(0., 0.),
+                bottom_left: point(0., 0.),
                 bottom_right: point(0., 0.),
                 center: point(0., 0.),
             });
@@ -191,6 +198,45 @@ impl CardTilt {
         corner_radius: f32,
         dimmed: bool,
     ) -> Option<WarpedCard> {
+        self.warped_image(id, source, width, height, height, corner_radius, None, dimmed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn warped_titled_cover(
+        &mut self,
+        id: u64,
+        source: &RenderImage,
+        width: f32,
+        art_height: f32,
+        total_height: f32,
+        corner_radius: f32,
+        bg_rgb: u32,
+        dimmed: bool,
+    ) -> Option<WarpedCard> {
+        self.warped_image(
+            id,
+            source,
+            width,
+            art_height,
+            total_height,
+            corner_radius,
+            Some(bg_rgb),
+            dimmed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn warped_image(
+        &mut self,
+        id: u64,
+        source: &RenderImage,
+        width: f32,
+        art_height: f32,
+        total_height: f32,
+        corner_radius: f32,
+        bg_rgb: Option<u32>,
+        dimmed: bool,
+    ) -> Option<WarpedCard> {
         let index = self.entries.iter().position(|e| e.id == id)?;
         let saturation = if dimmed {
             smoothstep(self.entries[index].cur_color)
@@ -199,11 +245,20 @@ impl CardTilt {
         };
         self.warped_with(
             index,
-            CachedSource::Image(source.id),
-            TiltFill::Image { source, saturation },
+            CachedSource::Image {
+                id: source.id,
+                art_height: art_height.round().max(1.) as u32,
+                bg_rgb,
+            },
+            TiltFill::Image {
+                source,
+                saturation,
+                art_height,
+                bg_rgb,
+            },
             saturation,
             width,
-            height,
+            total_height,
             corner_radius,
         )
     }
@@ -261,7 +316,7 @@ impl CardTilt {
             || self.entries[index].cached_key != cache_key;
 
         if needs_rebuild {
-            let (image, top_left, bottom_right, center) =
+            let (image, top_left, bottom_left, bottom_right, center) =
                 render_tilted(fill, width, height, pad_x, pad_y, corner_radius, sample)?;
             if let Some(old) = self.entries[index].warped.replace(image) {
                 self.retired.push(old);
@@ -269,6 +324,7 @@ impl CardTilt {
             self.entries[index].source = source_key;
             self.entries[index].cached_key = cache_key;
             self.entries[index].top_left = top_left;
+            self.entries[index].bottom_left = bottom_left;
             self.entries[index].bottom_right = bottom_right;
             self.entries[index].center = center;
         }
@@ -279,6 +335,7 @@ impl CardTilt {
             pad_x,
             pad_y,
             top_left: entry.top_left,
+            bottom_left: entry.bottom_left,
             bottom_right: entry.bottom_right,
             center: entry.center,
         })
@@ -414,7 +471,7 @@ fn homography(
     let rx = sample.y * MAX_TILT_RAD * sample.hover;
     let (sy, cy) = ry.sin_cos();
     let (sx, cx) = rx.sin_cos();
-    let d = height * CAMERA_DISTANCE_RATIO;
+    let d = width.max(height) * CAMERA_DISTANCE_RATIO;
     let sd = sample.scale() * d;
     let (pull_x, pull_y) = sample.pull();
     let tx = ox + pull_x;
@@ -432,10 +489,21 @@ enum TiltFill<'a> {
     Image {
         source: &'a RenderImage,
         saturation: f32,
+        art_height: f32,
+        bg_rgb: Option<u32>,
     },
     Solid(u32),
 }
 
+fn rgb_to_bgr(rgb: u32) -> (f32, f32, f32) {
+    (
+        (rgb & 0xff) as f32,
+        ((rgb >> 8) & 0xff) as f32,
+        ((rgb >> 16) & 0xff) as f32,
+    )
+}
+
+#[allow(clippy::type_complexity)]
 fn render_tilted(
     fill: TiltFill<'_>,
     width: f32,
@@ -444,9 +512,20 @@ fn render_tilted(
     pad_y: f32,
     corner_radius: f32,
     sample: TiltSample,
-) -> Option<(Arc<RenderImage>, Point<f32>, Point<f32>, Point<f32>)> {
+) -> Option<(
+    Arc<RenderImage>,
+    Point<f32>,
+    Point<f32>,
+    Point<f32>,
+    Point<f32>,
+)> {
     let image_src = match fill {
-        TiltFill::Image { source, saturation } => {
+        TiltFill::Image {
+            source,
+            saturation,
+            art_height,
+            bg_rgb,
+        } => {
             let src_size = source.size(0);
             let src_w = usize::try_from(src_size.width.0).ok()?;
             let src_h = usize::try_from(src_size.height.0).ok()?;
@@ -454,16 +533,13 @@ fn render_tilted(
             if src_w < 2 || src_h < 2 || src.len() < src_w * src_h * 4 {
                 return None;
             }
-            Some((src, src_w, src_h, saturation))
+            let art_fraction = (art_height / height.max(1.)).clamp(0., 1.);
+            Some((src, src_w, src_h, saturation, art_fraction, bg_rgb.map(rgb_to_bgr)))
         }
         TiltFill::Solid(_) => None,
     };
     let solid_bgr = match fill {
-        TiltFill::Solid(rgb) => (
-            (rgb & 0xff) as f32,
-            ((rgb >> 8) & 0xff) as f32,
-            ((rgb >> 16) & 0xff) as f32,
-        ),
+        TiltFill::Solid(rgb) => rgb_to_bgr(rgb),
         TiltFill::Image { .. } => (0., 0., 0.),
     };
 
@@ -523,63 +599,82 @@ fn render_tilted(
             }
             let edge_alpha = ((0.6 - dist) / 1.2).clamp(0., 1.);
 
-            let (mut b, mut g, mut red, a) = if let Some((src, src_w, src_h, saturation)) =
-                image_src
-            {
-                let max_sx = (src_w - 1) as f32;
-                let max_sy = (src_h - 1) as f32;
-                let sx = ((u * 0.5 + 0.5) * max_sx).clamp(0., max_sx);
-                let sy = ((v * 0.5 + 0.5) * max_sy).clamp(0., max_sy);
-                let ix = (sx as usize).min(src_w - 2);
-                let iy = (sy as usize).min(src_h - 2);
-                let fx = sx - ix as f32;
-                let fy = sy - iy as f32;
-                let w00 = (1. - fx) * (1. - fy);
-                let w10 = fx * (1. - fy);
-                let w01 = (1. - fx) * fy;
-                let w11 = fx * fy;
-                let p00 = (iy * src_w + ix) * 4;
-                let p10 = p00 + 4;
-                let p01 = p00 + src_w * 4;
-                let p11 = p01 + 4;
-
-                let mut b = src[p00] as f32 * w00
-                    + src[p10] as f32 * w10
-                    + src[p01] as f32 * w01
-                    + src[p11] as f32 * w11;
-                let mut g = src[p00 + 1] as f32 * w00
-                    + src[p10 + 1] as f32 * w10
-                    + src[p01 + 1] as f32 * w01
-                    + src[p11 + 1] as f32 * w11;
-                let mut red = src[p00 + 2] as f32 * w00
-                    + src[p10 + 2] as f32 * w10
-                    + src[p01 + 2] as f32 * w01
-                    + src[p11 + 2] as f32 * w11;
-                let a = src[p00 + 3] as f32 * w00
-                    + src[p10 + 3] as f32 * w10
-                    + src[p01 + 3] as f32 * w01
-                    + src[p11 + 3] as f32 * w11;
-
-                if saturation < 1. {
-                    let gray = 0.2126 * red + 0.7152 * g + 0.0722 * b;
-                    red = gray + (red - gray) * saturation;
-                    g = gray + (g - gray) * saturation;
-                    b = gray + (b - gray) * saturation;
-                    let t_y = v * 0.5 + 0.5;
-                    let grad = if t_y <= 0.75 {
-                        1.
+            let (mut b, mut g, mut red, a) =
+                if let Some((src, src_w, src_h, saturation, art_fraction, bg_bgr)) = image_src {
+                    let ty = v * 0.5 + 0.5;
+                    if let Some((bg_b, bg_g, bg_r)) = bg_bgr
+                        && ty >= art_fraction
+                    {
+                        (bg_b, bg_g, bg_r, 255.)
                     } else {
-                        ((1. - t_y) / 0.25).clamp(0., 1.)
-                    };
-                    let dim_alpha = (1. - saturation) * (85. / 255.) * grad;
-                    red = red * (1. - dim_alpha) + 2. * dim_alpha;
-                    g = g * (1. - dim_alpha) + 11. * dim_alpha;
-                    b = b * (1. - dim_alpha) + 7. * dim_alpha;
-                }
-                (b, g, red, a)
-            } else {
-                (solid_bgr.0, solid_bgr.1, solid_bgr.2, 255.)
-            };
+                        let art_v = if bg_bgr.is_some() {
+                            (ty / art_fraction.max(1e-4)).clamp(0., 1.)
+                        } else {
+                            ty.clamp(0., 1.)
+                        };
+                        let max_sx = (src_w - 1) as f32;
+                        let max_sy = (src_h - 1) as f32;
+                        let sx = ((u * 0.5 + 0.5) * max_sx).clamp(0., max_sx);
+                        let sy = (art_v * max_sy).clamp(0., max_sy);
+                        let ix = (sx as usize).min(src_w - 2);
+                        let iy = (sy as usize).min(src_h - 2);
+                        let fx = sx - ix as f32;
+                        let fy = sy - iy as f32;
+                        let w00 = (1. - fx) * (1. - fy);
+                        let w10 = fx * (1. - fy);
+                        let w01 = (1. - fx) * fy;
+                        let w11 = fx * fy;
+                        let p00 = (iy * src_w + ix) * 4;
+                        let p10 = p00 + 4;
+                        let p01 = p00 + src_w * 4;
+                        let p11 = p01 + 4;
+
+                        let mut b = src[p00] as f32 * w00
+                            + src[p10] as f32 * w10
+                            + src[p01] as f32 * w01
+                            + src[p11] as f32 * w11;
+                        let mut g = src[p00 + 1] as f32 * w00
+                            + src[p10 + 1] as f32 * w10
+                            + src[p01 + 1] as f32 * w01
+                            + src[p11 + 1] as f32 * w11;
+                        let mut red = src[p00 + 2] as f32 * w00
+                            + src[p10 + 2] as f32 * w10
+                            + src[p01 + 2] as f32 * w01
+                            + src[p11 + 2] as f32 * w11;
+                        let mut a = src[p00 + 3] as f32 * w00
+                            + src[p10 + 3] as f32 * w10
+                            + src[p01 + 3] as f32 * w01
+                            + src[p11 + 3] as f32 * w11;
+
+                        if let Some((bg_b, bg_g, bg_r)) = bg_bgr {
+                            let alpha = a / 255.;
+                            let inv = 1. - alpha;
+                            b = b * alpha + bg_b * inv;
+                            g = g * alpha + bg_g * inv;
+                            red = red * alpha + bg_r * inv;
+                            a = 255.;
+                        }
+
+                        if saturation < 1. {
+                            let gray = 0.2126 * red + 0.7152 * g + 0.0722 * b;
+                            red = gray + (red - gray) * saturation;
+                            g = gray + (g - gray) * saturation;
+                            b = gray + (b - gray) * saturation;
+                            let grad = if art_v <= 0.75 {
+                                1.
+                            } else {
+                                ((1. - art_v) / 0.25).clamp(0., 1.)
+                            };
+                            let dim_alpha = (1. - saturation) * (85. / 255.) * grad;
+                            red = red * (1. - dim_alpha) + 2. * dim_alpha;
+                            g = g * (1. - dim_alpha) + 11. * dim_alpha;
+                            b = b * (1. - dim_alpha) + 7. * dim_alpha;
+                        }
+                        (b, g, red, a)
+                    }
+                } else {
+                    (solid_bgr.0, solid_bgr.1, solid_bgr.2, 255.)
+                };
 
             let du = u - spec_u;
             let dv = v - spec_v;
@@ -600,9 +695,10 @@ fn render_tilted(
     let image = image_codec::RgbaImage::from_raw(out_w as u32, out_h as u32, out)?;
     let render = Arc::new(RenderImage::new(vec![image_codec::Frame::new(image)]));
     let top_left = point(tl.0 - pad_x, tl.1 - pad_y);
+    let bottom_left = point(bl.0 - pad_x, bl.1 - pad_y);
     let bottom_right = point(br.0 - pad_x, br.1 - pad_y);
     let center = point(ctr.0 - pad_x, ctr.1 - pad_y);
-    Some((render, top_left, bottom_right, center))
+    Some((render, top_left, bottom_left, bottom_right, center))
 }
 
 #[cfg(test)]
@@ -643,10 +739,12 @@ mod tests {
         let source = RenderImage::new(vec![image_codec::Frame::new(
             image_codec::RgbaImage::from_pixel(64, 96, image_codec::Rgba([200, 120, 40, 255])),
         )]);
-        let (warped, tl, br, ctr) = render_tilted(
+        let (warped, tl, bl, br, ctr) = render_tilted(
             TiltFill::Image {
                 source: &source,
                 saturation: 1.,
+                art_height: 150.,
+                bg_rgb: None,
             },
             100.,
             150.,
@@ -669,12 +767,15 @@ mod tests {
         let center_idx = ((h / 2) * w + (w / 2)) * 4;
         assert_eq!(bytes[center_idx + 3], 255);
         assert!(tl.x < 4. && br.x > 96.);
+        assert!(bl.x < 6. && bl.y > 144.);
         assert!((ctr.x - 50.).abs() < 6. && (ctr.y - 75.).abs() < 6.);
 
-        let (gray, _, _, _) = render_tilted(
+        let (gray, _, _, _, _) = render_tilted(
             TiltFill::Image {
                 source: &source,
                 saturation: 0.,
+                art_height: 150.,
+                bg_rgb: None,
             },
             100.,
             150.,
@@ -694,7 +795,7 @@ mod tests {
         let spread_gray = (gbytes[center_idx] as i32 - gbytes[center_idx + 2] as i32).abs();
         assert!(spread_full > 100 && spread_gray < 10);
 
-        let (solid, _, _, _) = render_tilted(
+        let (solid, _, _, _, _) = render_tilted(
             TiltFill::Solid(0x181818),
             100.,
             150.,
@@ -715,6 +816,50 @@ mod tests {
     }
 
     #[test]
+    fn render_tilted_composites_titled_mod_cover_over_solid_band() {
+        let mut pixels =
+            image_codec::RgbaImage::from_pixel(64, 64, image_codec::Rgba([220, 100, 30, 255]));
+        for x in 0..64 {
+            for y in 48..64 {
+                pixels.put_pixel(x, y, image_codec::Rgba([220, 100, 30, 0]));
+            }
+        }
+        let source = RenderImage::new(vec![image_codec::Frame::new(pixels)]);
+        let (warped, tl, bl, br, _) = render_tilted(
+            TiltFill::Image {
+                source: &source,
+                saturation: 1.,
+                art_height: 100.,
+                bg_rgb: Some(0x141414),
+            },
+            160.,
+            150.,
+            16.,
+            15.,
+            10.,
+            TiltSample {
+                x: 0.4,
+                y: -0.3,
+                hover: 1.,
+                color: 1.,
+            },
+        )
+        .expect("titled warped");
+        let size = warped.size(0);
+        let w = size.width.0 as usize;
+        let h = size.height.0 as usize;
+        let bytes = warped.as_bytes(0).unwrap();
+        assert_eq!(bytes[3], 0);
+        let art_idx = ((h / 4) * w + (w / 2)) * 4;
+        assert_eq!(bytes[art_idx + 3], 255);
+        assert!(bytes[art_idx] > 150 && bytes[art_idx + 2] < 80);
+        let band_idx = ((h * 4 / 5) * w + (w / 2)) * 4;
+        assert_eq!(bytes[band_idx + 3], 255);
+        assert!((bytes[band_idx] as i32 - bytes[band_idx + 2] as i32).abs() <= 2);
+        assert!(tl.x < 10. && bl.x < 10. && br.x > 150.);
+    }
+
+    #[test]
     fn spring_settles_and_evicts_after_leave() {
         let mut tilt = CardTilt::default();
         let t0 = Instant::now();
@@ -732,6 +877,7 @@ mod tests {
             cached_key: (0, 0, 0, 0, 0, 0),
             warped: None,
             top_left: point(0., 0.),
+            bottom_left: point(0., 0.),
             bottom_right: point(0., 0.),
             center: point(0., 0.),
         });

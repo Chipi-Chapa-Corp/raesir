@@ -524,6 +524,7 @@ impl Manager {
                 HOST,
                 page.clone(),
                 &package,
+                Some(&index),
             );
             (details, compat.join().unwrap_or_default())
         });
@@ -549,9 +550,32 @@ impl Manager {
                 providers::html(page).map(Value::String)
             })
         {
-            return parse_compatibility(&html, page, slug, qualify_community);
+            let mut groups = parse_compatibility(&html, page, slug, qualify_community);
+            fill_index_covers(&mut groups, index);
+            return groups;
         }
         fallback_compatibility(slug, qualify_community, index, package)
+    }
+}
+
+fn fill_index_covers(groups: &mut [ModCompatibilityGroup], index: &PackageIndex) {
+    for group in groups {
+        for item in &mut group.items {
+            if item.cover.is_some() {
+                continue;
+            }
+            let Some(mod_id) = item.mod_id.as_deref() else {
+                continue;
+            };
+            let full_name = mod_id
+                .strip_prefix("hexium:")
+                .map(|rest| rest.split_once(':').map_or(rest, |(_, name)| name))
+                .unwrap_or(mod_id);
+            item.cover = index
+                .get_package_by_full_name(full_name)
+                .and_then(|pkg| pkg.latest_version().and_then(|ver| ver.icon.clone()))
+                .filter(|url| safe_url(url));
+        }
     }
 }
 
@@ -625,14 +649,6 @@ fn hexium_mod_id_from_url(url: &str, slug: &str, qualify_community: bool) -> Opt
     }
 }
 
-fn required_note(qualify_community: bool) -> String {
-    if qualify_community {
-        "Required for this mod to work.".into()
-    } else {
-        "Installed automatically when installing this mod.".into()
-    }
-}
-
 fn parse_compatibility(
     html: &str,
     page: &str,
@@ -642,7 +658,6 @@ fn parse_compatibility(
     let doc = Html::parse_document(html);
     let group_sel = selector("#fn-compat details.rr-group");
     let heading_sel = selector("summary .rr-h");
-    let note_sel = selector("summary .rr-note");
     let row_sel = selector("li.rr-row");
     let link_sel = selector(".rr-name a");
     let name_sel = selector(".rr-name");
@@ -673,14 +688,6 @@ fn parse_compatibility(
                 ModCompatibilityKind::Other => "Related",
             }
             .into();
-        }
-        let mut note = group
-            .select(&note_sel)
-            .next()
-            .map(element_text)
-            .unwrap_or_default();
-        if kind == ModCompatibilityKind::Required && note.to_ascii_lowercase().contains("gale") {
-            note = required_note(qualify_community);
         }
 
         let mut items = Vec::new();
@@ -725,8 +732,8 @@ fn parse_compatibility(
                     if part.is_empty() {
                         continue;
                     }
-                    if part.eq_ignore_ascii_case("not on hexium") {
-                        notes_parts.push(part);
+                    if part.to_ascii_lowercase().starts_with("not on ") {
+                        continue;
                     } else if !author.is_empty() && version.is_empty() && looks_like_version(&part)
                     {
                         version = part;
@@ -756,13 +763,13 @@ fn parse_compatibility(
                 notes: notes_parts.join(" · "),
                 url,
                 mod_id,
+                cover: None,
             });
         }
         if !items.is_empty() {
             groups.push(ModCompatibilityGroup {
                 kind,
                 title,
-                note,
                 items,
             });
         }
@@ -807,17 +814,19 @@ fn fallback_compatibility(
         } else {
             (!qualify_community).then(|| full_name.clone())
         };
+        let cover = listed
+            .as_ref()
+            .and_then(|pkg| pkg.latest_version())
+            .and_then(|ver| ver.icon.clone())
+            .filter(|url| safe_url(url));
         items.push(ModCompatibilityItem {
             name: name.replace('_', " "),
             author: owner.into(),
             version: dep_ver.into(),
-            notes: if listed.is_none() {
-                "Not on Hexium".into()
-            } else {
-                String::new()
-            },
+            notes: String::new(),
             url,
             mod_id,
+            cover,
         });
     }
     if items.is_empty() {
@@ -826,7 +835,6 @@ fn fallback_compatibility(
     vec![ModCompatibilityGroup {
         kind: ModCompatibilityKind::Required,
         title: "Required".into(),
-        note: required_note(qualify_community),
         items,
     }]
 }
@@ -1035,7 +1043,6 @@ mod tests {
 
         assert_eq!(groups[0].kind, ModCompatibilityKind::Required);
         assert_eq!(groups[0].title, "Required");
-        assert!(!groups[0].note.contains("Gale"));
         assert_eq!(groups[0].items.len(), 2);
         assert_eq!(groups[0].items[0].name, "Jotunn");
         assert_eq!(groups[0].items[0].author, "ValheimModding");
@@ -1051,7 +1058,7 @@ mod tests {
         assert_eq!(groups[0].items[1].name, "REPOLib");
         assert_eq!(groups[0].items[1].author, "Zehs");
         assert_eq!(groups[0].items[1].version, "4.4.0");
-        assert_eq!(groups[0].items[1].notes, "Not on Hexium");
+        assert_eq!(groups[0].items[1].notes, "");
         assert_eq!(groups[0].items[1].url, None);
         assert_eq!(groups[0].items[1].mod_id.as_deref(), Some("Zehs-REPOLib"));
 
@@ -1067,7 +1074,7 @@ mod tests {
         assert_eq!(groups[2].title, "Incompatible with");
         assert_eq!(groups[2].items[0].name, "aedenthorn.CraftFromContainers");
         assert_eq!(groups[2].items[0].author, "");
-        assert_eq!(groups[2].items[0].notes, "Not on Hexium");
+        assert_eq!(groups[2].items[0].notes, "");
         assert_eq!(groups[2].items[0].mod_id, None);
         assert_eq!(groups[2].items[1].name, "Craft From Containers Redux");
         assert_eq!(groups[2].items[1].author, "HauseMeister");
@@ -1111,7 +1118,7 @@ mod tests {
         );
         assert_eq!(groups[0].items[0].notes, "");
         assert_eq!(groups[0].items[1].name, "Lib");
-        assert_eq!(groups[0].items[1].notes, "Not on Hexium");
+        assert_eq!(groups[0].items[1].notes, "");
         assert_eq!(groups[0].items[1].mod_id.as_deref(), Some("External-Lib"));
     }
 }

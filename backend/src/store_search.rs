@@ -20,6 +20,8 @@ use std::{
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const RESPONSE_LIMIT: u64 = 8 * 1024 * 1024;
 const PER_STORE_LIMIT: usize = 16;
+const DISCOUNTS_PER_STORE_LIMIT: usize = 36;
+const GENRE_CACHE_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
 static UBISOFT_ALGOLIA: LazyLock<Mutex<Option<(String, String)>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -86,6 +88,7 @@ struct RawCandidate {
     epic_namespace: Option<String>,
     popularity: Option<u64>,
     store_rank: usize,
+    genres: Vec<String>,
 }
 
 struct EligibilityContext<'a> {
@@ -183,6 +186,29 @@ pub fn search(
     providers: &[ProviderStatus],
     cache_dir: &Path,
 ) -> SearchResponse {
+    search_with_mode(query, stores, host_os, report, providers, cache_dir, false)
+}
+
+pub fn search_discounts(
+    query: &str,
+    stores: &[String],
+    host_os: Os,
+    report: Option<&Report>,
+    providers: &[ProviderStatus],
+    cache_dir: &Path,
+) -> SearchResponse {
+    search_with_mode(query, stores, host_os, report, providers, cache_dir, true)
+}
+
+fn search_with_mode(
+    query: &str,
+    stores: &[String],
+    host_os: Os,
+    report: Option<&Report>,
+    providers: &[ProviderStatus],
+    cache_dir: &Path,
+    discounts_only: bool,
+) -> SearchResponse {
     let trimmed = query.trim();
     if stores.is_empty() {
         return SearchResponse {
@@ -195,41 +221,72 @@ pub fn search(
     let targets = deduplicate_store_targets(stores);
     let mut all_candidates = Vec::new();
     let mut warnings = Vec::new();
+    let mut genre_minutes: HashMap<String, u64> = HashMap::new();
 
     if http::network_disabled() {
-        for store in &targets {
-            if store == "wargaming" {
-                all_candidates.extend(search_wargaming(trimmed));
-            } else if store == "xbox" {
-                all_candidates.extend(search_xbox_cached(trimmed, report));
+        if !discounts_only {
+            for store in &targets {
+                if store == "wargaming" {
+                    all_candidates.extend(search_wargaming(trimmed));
+                } else if store == "xbox" {
+                    all_candidates.extend(search_xbox_cached(trimmed, report));
+                }
             }
         }
     } else if let Ok(client) = http::client() {
-        let per_store: Vec<(String, Result<Vec<RawCandidate>, String>)> =
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = targets
-                    .iter()
-                    .map(|store| {
-                        let store = store.clone();
-                        scope.spawn(move || {
-                            let res = match store.as_str() {
+        let steam_tags = discounts_only.then(|| load_steam_tag_map(client, cache_dir));
+        let tag_map_ref = steam_tags.as_ref();
+        let (per_store, computed_genres) = std::thread::scope(|scope| {
+            let genre_handle = discounts_only.then(|| {
+                scope.spawn(move || {
+                    user_genre_minutes(client, report, cache_dir, tag_map_ref.unwrap())
+                })
+            });
+            let handles: Vec<_> = targets
+                .iter()
+                .map(|store| {
+                    let store = store.clone();
+                    scope.spawn(move || {
+                        let res = if discounts_only {
+                            match store.as_str() {
+                                "steam" => {
+                                    search_steam_discounts(client, trimmed, tag_map_ref.unwrap())
+                                }
+                                "xbox" => search_xbox_discounts(client, trimmed, report),
+                                "epic" | "epic_v2" => {
+                                    search_epic_with_sale(client, trimmed, &store, true)
+                                }
+                                "ea" if !trimmed.is_empty() => search_ea(client, trimmed),
+                                "ubisoft" if !trimmed.is_empty() => search_ubisoft(client, trimmed),
+                                _ => Ok(Vec::new()),
+                            }
+                        } else {
+                            match store.as_str() {
                                 "steam" => search_steam(client, trimmed),
                                 "xbox" => search_xbox(client, trimmed, report),
-                                "epic" | "epic_v2" => search_epic(client, trimmed, &store),
+                                "epic" | "epic_v2" => {
+                                    search_epic_with_sale(client, trimmed, &store, false)
+                                }
                                 "ea" => search_ea(client, trimmed),
                                 "ubisoft" => search_ubisoft(client, trimmed),
                                 "wargaming" => Ok(search_wargaming(trimmed)),
                                 _ => Ok(Vec::new()),
-                            };
-                            (store, res)
-                        })
+                            }
+                        };
+                        (store, res)
                     })
-                    .collect();
-                handles
-                    .into_iter()
-                    .filter_map(|handle| handle.join().ok())
-                    .collect()
-            });
+                })
+                .collect();
+            let stores_out: Vec<(String, Result<Vec<RawCandidate>, String>)> = handles
+                .into_iter()
+                .filter_map(|handle| handle.join().ok())
+                .collect();
+            let genres_out = genre_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            (stores_out, genres_out)
+        });
+        genre_minutes = computed_genres;
 
         for (store, result) in per_store {
             match result {
@@ -243,6 +300,15 @@ pub fn search(
         }
     }
 
+    if discounts_only {
+        all_candidates.retain(|c| {
+            c.price
+                .as_ref()
+                .and_then(|p| p.discount_percent)
+                .is_some_and(|pct| pct > 0)
+        });
+    }
+
     let mut games_for_ferestre: Vec<LibraryGame> =
         all_candidates.iter().map(|c| c.game.clone()).collect();
     ferestre::mark_tested_games(host_os, &mut games_for_ferestre);
@@ -254,9 +320,11 @@ pub fn search(
     let mut items = Vec::with_capacity(all_candidates.len());
     let mut signals: HashMap<(String, String), (Option<u64>, usize)> =
         HashMap::with_capacity(all_candidates.len());
+    let mut candidate_genres: HashMap<(String, String), Vec<String>> = HashMap::new();
     for mut candidate in all_candidates {
         let candidate_popularity = candidate.popularity;
         let candidate_rank = candidate.store_rank;
+        let genres = std::mem::take(&mut candidate.genres);
         if let Some(report) = report {
             merge_library_state(&mut candidate.game, report);
         }
@@ -271,10 +339,18 @@ pub fn search(
             candidate.game.store.clone(),
             candidate.game.id.to_ascii_uppercase(),
         );
+        if !genres.is_empty() {
+            candidate_genres
+                .entry(exact_key.clone())
+                .or_default()
+                .extend(genres);
+        }
         signals
             .entry(exact_key.clone())
             .and_modify(|(pop, rank)| {
-                if candidate_popularity.is_some() && (*pop).is_none_or(|p| candidate_popularity > Some(p)) {
+                if candidate_popularity.is_some()
+                    && (*pop).is_none_or(|p| candidate_popularity > Some(p))
+                {
                     *pop = candidate_popularity;
                 }
                 *rank = (*rank).min(candidate_rank);
@@ -311,7 +387,7 @@ pub fn search(
         });
     }
 
-    if let Some(report) = report {
+    if !discounts_only && let Some(report) = report {
         append_matching_owned_entries(&mut items, report, &context);
         if !http::network_disabled()
             && let Ok(client) = http::client()
@@ -321,7 +397,20 @@ pub fn search(
     }
 
     let mut listings = group_store_items(items, host_os);
-    rank_listings(&mut listings, &signals, trimmed);
+    if discounts_only {
+        listings.retain(|listing| {
+            listing.offers.iter().any(|offer| {
+                offer
+                    .price
+                    .as_ref()
+                    .and_then(|p| p.discount_percent)
+                    .is_some_and(|pct| pct > 0)
+            })
+        });
+        rank_discount_listings(&mut listings, &candidate_genres, &genre_minutes, &signals);
+    } else {
+        rank_listings(&mut listings, &signals, trimmed);
+    }
 
     SearchResponse {
         query: trimmed.to_owned(),
@@ -954,6 +1043,260 @@ fn rank_listings(
     listings.sort_by_key(|listing| std::cmp::Reverse(listing_rank_score(listing, signals, query)));
 }
 
+fn canonical_genre_keys(raw: &str) -> Vec<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    let mut push = |key: &str| {
+        if !out.iter().any(|existing| existing == key) {
+            out.push(key.to_owned());
+        }
+    };
+    match lower.as_str() {
+        "action" | "beat 'em up" | "hack and slash" | "spectacle fighter"
+        | "character action game" => push("action"),
+        "action-adventure" | "action & adventure" => {
+            push("action");
+            push("adventure");
+        }
+        "adventure" | "point & click" | "visual novel" | "interactive fiction" | "exploration"
+        | "narrative" => push("adventure"),
+        "rpg" | "role playing" | "role-playing" | "jrpg" | "crpg" | "tactical rpg"
+        | "turn-based rpg" | "souls-like" | "soulslike" | "dungeon crawler" => push("rpg"),
+        "action rpg" => {
+            push("action");
+            push("rpg");
+        }
+        "strategy" | "rts" | "turn-based strategy" | "grand strategy" | "4x" | "tower defense"
+        | "city builder" | "tactical" | "wargame" | "real time tactics" | "auto battler" => {
+            push("strategy")
+        }
+        "simulation" | "sim" | "life sim" | "farming sim" | "management" | "colony sim"
+        | "driving" | "flight" | "immersive sim" | "building" => push("simulation"),
+        "shooter" | "fps" | "first-person shooter" | "third-person shooter" | "hero shooter"
+        | "looter shooter" | "arena shooter" | "boomer shooter" | "bullet hell"
+        | "shoot 'em up" | "extraction shooter" | "tactical shooter" | "top-down shooter" => {
+            push("shooter")
+        }
+        "survival" | "crafting" => push("survival"),
+        "open world survival craft" => {
+            push("sandbox");
+            push("survival");
+        }
+        "horror" | "psychological horror" => push("horror"),
+        "survival horror" => {
+            push("horror");
+            push("survival");
+        }
+        "roguelike" | "roguelite" | "traditional roguelike" => push("roguelike"),
+        "action roguelike" => {
+            push("action");
+            push("roguelike");
+        }
+        "roguelike deckbuilder" => {
+            push("roguelike");
+            push("card");
+        }
+        "sandbox" | "open world" => push("sandbox"),
+        "platformer" | "2d platformer" | "3d platformer" | "precision platformer"
+        | "metroidvania" => push("platformer"),
+        "puzzle" | "hidden object" | "logic" => push("puzzle"),
+        "puzzle platformer" => {
+            push("puzzle");
+            push("platformer");
+        }
+        "card game" | "card battler" | "deckbuilding" | "board game" | "tabletop"
+        | "card & board" => push("card"),
+        "fighting" | "2d fighter" | "3d fighter" | "martial arts" => push("fighting"),
+        "racing" | "racing & flying" | "automobile sim" | "combat racing" => push("racing"),
+        "sports" | "football" | "soccer" | "basketball" | "golf" | "baseball"
+        | "skateboarding" => push("sports"),
+        "massively multiplayer" | "mmo" => push("mmo"),
+        "mmorpg" => {
+            push("mmo");
+            push("rpg");
+        }
+        "casual" | "cozy" | "family" | "party" | "rhythm" | "music" => push("casual"),
+        _ => {}
+    }
+    out
+}
+
+fn collect_canonical_genres<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in names {
+        for key in canonical_genre_keys(name) {
+            if seen.insert(key.clone()) {
+                out.push(key);
+            }
+        }
+    }
+    out
+}
+
+fn extract_steam_tagids(meta: &Value) -> Vec<u64> {
+    if let Some(tagids) = meta["tagids"].as_array() {
+        return tagids.iter().filter_map(Value::as_u64).collect();
+    }
+    meta["tags"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag["tagid"].as_u64())
+        .collect()
+}
+
+fn steam_genres_from_meta(meta: &Value, tag_map: &HashMap<u64, String>) -> Vec<String> {
+    let tagids = extract_steam_tagids(meta);
+    collect_canonical_genres(tagids.iter().filter_map(|id| tag_map.get(id).map(String::as_str)))
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SteamTagMapCache {
+    updated: u64,
+    tags: HashMap<u64, String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct SteamAppGenreCache {
+    updated: u64,
+    apps: HashMap<u64, Vec<String>>,
+}
+
+fn load_steam_tag_map(client: &Client, cache_dir: &Path) -> HashMap<u64, String> {
+    let path = cache_dir.join("steam-tags-v1.json");
+    let now = util::unix_now();
+    if let Ok(bytes) = std::fs::read(&path)
+        && let Ok(cached) = serde_json::from_slice::<SteamTagMapCache>(&bytes)
+        && !cached.tags.is_empty()
+        && now.saturating_sub(cached.updated) < GENRE_CACHE_TTL_SECS
+    {
+        return cached.tags;
+    }
+    let mut tags = HashMap::new();
+    if let Ok(value) = get_json(client, "https://store.steampowered.com/tagdata/populartags/english")
+        && let Some(items) = value.as_array()
+    {
+        for item in items {
+            if let (Some(id), Some(name)) = (item["tagid"].as_u64(), item["name"].as_str()) {
+                tags.insert(id, name.to_owned());
+            }
+        }
+    }
+    if !tags.is_empty() {
+        let _ = crate::storage::write_json(
+            &path,
+            &SteamTagMapCache {
+                updated: now,
+                tags: tags.clone(),
+            },
+        );
+    }
+    tags
+}
+
+fn user_genre_minutes(
+    client: &Client,
+    report: Option<&Report>,
+    cache_dir: &Path,
+    tag_map: &HashMap<u64, String>,
+) -> HashMap<String, u64> {
+    let Some(report) = report else {
+        return HashMap::new();
+    };
+    let mut played: Vec<(u64, u64)> = report
+        .catalog
+        .iter()
+        .filter(|game| game.store == "steam")
+        .filter_map(|game| {
+            let minutes = game.steam_play_history?.minutes_played?;
+            let appid = game.id.parse::<u64>().ok().filter(|id| *id > 0)?;
+            (minutes > 0).then_some((appid, minutes))
+        })
+        .collect();
+    if played.is_empty() {
+        return HashMap::new();
+    }
+    played.sort_by_key(|&(_, minutes)| std::cmp::Reverse(minutes));
+    played.truncate(60);
+
+    let path = cache_dir.join("store-genre-cache-v1.json");
+    let now = util::unix_now();
+    let mut cache = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<SteamAppGenreCache>(&bytes).ok())
+        .filter(|c| now.saturating_sub(c.updated) < GENRE_CACHE_TTL_SECS)
+        .unwrap_or(SteamAppGenreCache {
+            updated: now,
+            apps: HashMap::new(),
+        });
+
+    let missing: Vec<u64> = played
+        .iter()
+        .map(|&(appid, _)| appid)
+        .filter(|appid| !cache.apps.contains_key(appid))
+        .collect();
+    if !missing.is_empty()
+        && let Some(value) = fetch_steam_browse_items(client, &missing)
+        && let Some(store_items) = value["response"]["store_items"].as_array()
+    {
+        for item in store_items {
+            if let Some(appid) = item["appid"].as_u64().or_else(|| item["id"].as_u64()) {
+                cache
+                    .apps
+                    .insert(appid, steam_genres_from_meta(item, tag_map));
+            }
+        }
+        cache.updated = now;
+        let _ = crate::storage::write_json(&path, &cache);
+    }
+
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    for (appid, minutes) in played {
+        if let Some(genres) = cache.apps.get(&appid) {
+            for genre in genres {
+                *totals.entry(genre.clone()).or_insert(0) += minutes;
+            }
+        }
+    }
+    totals
+}
+
+fn rank_discount_listings(
+    listings: &mut [StoreListing],
+    candidate_genres: &HashMap<(String, String), Vec<String>>,
+    genre_minutes: &HashMap<String, u64>,
+    signals: &HashMap<(String, String), (Option<u64>, usize)>,
+) {
+    listings.sort_by_cached_key(|listing| {
+        let mut best_genre_minutes = 0_u64;
+        let mut best_discount = 0_u8;
+        let mut best_popularity = 0_u64;
+        for offer in &listing.offers {
+            let key = (offer.game.store.clone(), offer.game.id.to_ascii_uppercase());
+            if let Some(genres) = candidate_genres.get(&key) {
+                for genre in genres {
+                    if let Some(&minutes) = genre_minutes.get(genre) {
+                        best_genre_minutes = best_genre_minutes.max(minutes);
+                    }
+                }
+            }
+            if let Some(pct) = offer.price.as_ref().and_then(|p| p.discount_percent) {
+                best_discount = best_discount.max(pct);
+            }
+            if let Some((Some(pop), _)) = signals.get(&key) {
+                best_popularity = best_popularity.max(*pop);
+            }
+        }
+        (
+            std::cmp::Reverse(best_genre_minutes),
+            std::cmp::Reverse(best_discount),
+            std::cmp::Reverse(best_popularity),
+            listing.primary.title.to_lowercase(),
+        )
+    });
+}
+
 fn get_json(client: &Client, url: &str) -> Result<Value, String> {
     let response = client
         .get(url)
@@ -1021,6 +1364,131 @@ fn search_steam(client: &Client, query: &str) -> Result<Vec<RawCandidate>, Strin
     Ok(items)
 }
 
+fn search_steam_discounts(
+    client: &Client,
+    query: &str,
+    tag_map: &HashMap<u64, String>,
+) -> Result<Vec<RawCandidate>, String> {
+    if !query.is_empty() {
+        let mut items = search_steam(client, query)?;
+        let appids: Vec<u64> = items
+            .iter()
+            .filter_map(|c| c.game.id.parse::<u64>().ok())
+            .collect();
+        if let Some(value) = fetch_steam_browse_items(client, &appids) {
+            apply_steam_browse_metadata_with_tags(&mut items, &value, Some(tag_map));
+        }
+        return Ok(items);
+    }
+
+    let mut seen = HashSet::new();
+    let mut appids = Vec::new();
+    if let Ok(value) = get_json(
+        client,
+        "https://store.steampowered.com/search/results/?specials=1&category1=998&json=1&cc=US&l=english&count=40",
+    ) && let Some(items) = value["items"].as_array()
+    {
+        for item in items {
+            if let Some(logo) = item["logo"].as_str()
+                && let Some(id) = extract_steam_appid_from_url(logo)
+                && seen.insert(id)
+            {
+                appids.push(id);
+                if appids.len() >= DISCOUNTS_PER_STORE_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    if appids.len() < DISCOUNTS_PER_STORE_LIMIT
+        && let Ok(value) = get_json(
+            client,
+            "https://store.steampowered.com/api/featuredcategories/?cc=US&l=english",
+        )
+        && let Some(items) = value["specials"]["items"].as_array()
+    {
+        for item in items {
+            if item["type"].as_u64().is_some_and(|t| t != 0) {
+                continue;
+            }
+            if let Some(id) = item["id"].as_u64().filter(|id| *id > 0)
+                && seen.insert(id)
+            {
+                appids.push(id);
+                if appids.len() >= DISCOUNTS_PER_STORE_LIMIT {
+                    break;
+                }
+            }
+        }
+    }
+    if appids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(value) = fetch_steam_browse_items(client, &appids) else {
+        return Ok(Vec::new());
+    };
+    let Some(store_items) = value["response"]["store_items"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let by_id: HashMap<u64, &Value> = store_items
+        .iter()
+        .filter_map(|item| {
+            let id = item["appid"].as_u64().or_else(|| item["id"].as_u64())?;
+            Some((id, item))
+        })
+        .collect();
+    let mut out = Vec::new();
+    for id in appids {
+        let Some(meta) = by_id.get(&id) else {
+            continue;
+        };
+        let Some(title) = meta["name"].as_str().map(str::trim).filter(|t| !t.is_empty()) else {
+            continue;
+        };
+        let coming_soon = meta["release"]["is_coming_soon"].as_bool().unwrap_or(false);
+        let price = steam_browse_price(meta, coming_soon);
+        if !price
+            .as_ref()
+            .and_then(|p| p.discount_percent)
+            .is_some_and(|pct| pct > 0)
+        {
+            continue;
+        }
+        let id_str = id.to_string();
+        let mut game = catalog::entry("steam", &id_str, title, vec![], "store:steam");
+        game.in_library = false;
+        game.is_game = Some(true);
+        game.client = "Steam".into();
+        game.cover = Some(format!(
+            "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900_2x.jpg"
+        ));
+        game.store_page = Some(catalog::url(
+            "Steam",
+            format!("https://store.steampowered.com/app/{id}/"),
+        ));
+        let store_rank = out.len();
+        let platforms = &meta["platforms"];
+        out.push(RawCandidate {
+            game,
+            price,
+            coming_soon,
+            windows_supported: platforms["windows"].as_bool().unwrap_or(true),
+            linux_native: platforms["steamos_linux"].as_bool().unwrap_or(false),
+            epic_namespace: None,
+            popularity: meta["reviews"]["summary_filtered"]["review_count"].as_u64(),
+            store_rank,
+            genres: steam_genres_from_meta(meta, tag_map),
+        });
+    }
+    Ok(out)
+}
+
+fn extract_steam_appid_from_url(url: &str) -> Option<u64> {
+    let after = url.split("/apps/").nth(1)?;
+    let digits = after.split('/').next()?;
+    digits.parse::<u64>().ok().filter(|id| *id > 0)
+}
+
 fn fetch_steam_browse_items(client: &Client, appids: &[u64]) -> Option<Value> {
     if appids.is_empty() {
         return None;
@@ -1028,7 +1496,7 @@ fn fetch_steam_browse_items(client: &Client, appids: &[u64]) -> Option<Value> {
     let input = json!({
         "ids": appids.iter().map(|&appid| json!({ "appid": appid })).collect::<Vec<_>>(),
         "context": { "language": "english", "country_code": "US" },
-        "data_request": { "include_release": true, "include_reviews": true }
+        "data_request": { "include_release": true, "include_reviews": true, "include_tag_count": 10 }
     });
     let encoded = serde_json::to_string(&input).ok()?;
     let url = format!(
@@ -1042,9 +1510,19 @@ fn steam_browse_price(meta: &Value, coming_soon: bool) -> Option<StorePrice> {
     if coming_soon {
         return None;
     }
-    let is_free = meta["is_free"].as_bool().unwrap_or(false)
-        || meta["is_free_temporarily"].as_bool().unwrap_or(false);
-    if is_free {
+    let is_free_temp = meta["is_free_temporarily"].as_bool().unwrap_or(false);
+    if is_free_temp {
+        return Some(StorePrice {
+            formatted: "Free".into(),
+            original: meta["best_purchase_option"]["formatted_original_price"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            discount_percent: Some(100),
+            is_free: true,
+        });
+    }
+    if meta["is_free"].as_bool().unwrap_or(false) {
         return Some(StorePrice {
             formatted: "Free".into(),
             original: None,
@@ -1065,7 +1543,7 @@ fn steam_browse_price(meta: &Value, coming_soon: bool) -> Option<StorePrice> {
     let discount_percent = opt["discount_pct"]
         .as_u64()
         .filter(|d| *d > 0)
-        .map(|d| d.min(99) as u8);
+        .map(|d| d.min(100) as u8);
     let original = discount_percent.and_then(|_| {
         opt["formatted_original_price"]
             .as_str()
@@ -1126,6 +1604,14 @@ fn enrich_steam_item_prices(client: &Client, items: &mut [StoreItem]) {
 }
 
 fn apply_steam_browse_metadata(items: &mut [RawCandidate], value: &Value) {
+    apply_steam_browse_metadata_with_tags(items, value, None);
+}
+
+fn apply_steam_browse_metadata_with_tags(
+    items: &mut [RawCandidate],
+    value: &Value,
+    tag_map: Option<&HashMap<u64, String>>,
+) {
     let Some(store_items) = value["response"]["store_items"].as_array() else {
         return;
     };
@@ -1152,6 +1638,12 @@ fn apply_steam_browse_metadata(items: &mut [RawCandidate], value: &Value) {
         }
         if let Some(reviews) = meta["reviews"]["summary_filtered"]["review_count"].as_u64() {
             candidate.popularity = Some(reviews);
+        }
+        if let Some(tag_map) = tag_map {
+            let genres = steam_genres_from_meta(meta, tag_map);
+            if !genres.is_empty() {
+                candidate.genres = genres;
+            }
         }
     }
 }
@@ -1210,6 +1702,7 @@ fn parse_steam_search(value: &Value) -> Vec<RawCandidate> {
             epic_namespace: None,
             popularity: None,
             store_rank,
+            genres: Vec::new(),
         });
     }
     out
@@ -1287,6 +1780,7 @@ fn parse_steam_featured(value: &Value) -> Vec<RawCandidate> {
                 epic_namespace: None,
                 popularity: None,
                 store_rank,
+                genres: Vec::new(),
             });
         }
     }
@@ -1314,8 +1808,41 @@ fn search_xbox_cached(query: &str, report: Option<&Report>) -> Vec<RawCandidate>
             epic_namespace: None,
             popularity: None,
             store_rank,
+            genres: Vec::new(),
         })
         .collect()
+}
+
+fn search_xbox_discounts(
+    client: &Client,
+    query: &str,
+    report: Option<&Report>,
+) -> Result<Vec<RawCandidate>, String> {
+    if !query.is_empty() {
+        return search_xbox(client, query, report);
+    }
+    let browse = get_json(
+        client,
+        "https://displaycatalog.mp.microsoft.com/v7.0/productFamilies/Games/products?market=US&languages=en-US&catalogIds=1&actionFilter=Browse",
+    )?;
+    let ids: Vec<String> = browse["ProductIds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| crate::xbox_store::product_id(id))
+        .take(24)
+        .map(str::to_ascii_uppercase)
+        .collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let catalog_url = format!(
+        "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={}&market=US&languages=en-US",
+        ids.join(",")
+    );
+    let data = get_json(client, &catalog_url)?;
+    Ok(parse_xbox_products(&data, &ids))
 }
 
 fn search_xbox(
@@ -1535,6 +2062,15 @@ fn parse_xbox_products(value: &Value, order: &[String]) -> Vec<RawCandidate> {
             })
             .and_then(|u| u["RatingCount"].as_u64());
 
+        let genres = collect_canonical_genres(
+            product["Properties"]["Categories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .chain(product["Properties"]["Category"].as_str()),
+        );
+
         by_id.insert(
             id.to_ascii_uppercase(),
             RawCandidate {
@@ -1546,6 +2082,7 @@ fn parse_xbox_products(value: &Value, order: &[String]) -> Vec<RawCandidate> {
                 epic_namespace: None,
                 popularity,
                 store_rank: 0,
+                genres,
             },
         );
     }
@@ -1564,22 +2101,29 @@ fn parse_xbox_products(value: &Value, order: &[String]) -> Vec<RawCandidate> {
     out
 }
 
-fn search_epic(
+fn search_epic_with_sale(
     client: &Client,
     query: &str,
     store_key: &str,
+    on_sale: bool,
 ) -> Result<Vec<RawCandidate>, String> {
-    let sort_by = if query.is_empty() {
-        "effectiveDate"
-    } else {
+    let sort_by = if on_sale || !query.is_empty() {
         "relevancy"
+    } else {
+        "effectiveDate"
     };
-    let gql = r#"query searchStoreQuery($keywords: String, $count: Int, $country: String!, $locale: String, $sortBy: String) {
+    let count = if on_sale && query.is_empty() {
+        DISCOUNTS_PER_STORE_LIMIT
+    } else {
+        PER_STORE_LIMIT
+    };
+    let gql = r#"query searchStoreQuery($keywords: String, $count: Int, $country: String!, $locale: String, $sortBy: String, $onSale: Boolean) {
       Catalog {
-        searchStore(keywords: $keywords, count: $count, country: $country, locale: $locale, category: "games/edition/base", sortBy: $sortBy, sortDir: "DESC") {
+        searchStore(keywords: $keywords, count: $count, country: $country, locale: $locale, category: "games/edition/base", sortBy: $sortBy, sortDir: "DESC", onSale: $onSale) {
           elements {
             title id namespace productSlug urlSlug prePurchase effectiveDate
             catalogNs { mappings(pageType: "productHome") { pageSlug } }
+            tags { name groupName }
             keyImages { type url }
             price(country: $country) {
               totalPrice {
@@ -1595,10 +2139,11 @@ fn search_epic(
         "query": gql,
         "variables": {
             "keywords": query,
-            "count": PER_STORE_LIMIT,
+            "count": count,
             "country": "US",
             "locale": "en-US",
             "sortBy": sort_by,
+            "onSale": on_sale.then_some(true),
         }
     });
     let response = client
@@ -1626,7 +2171,7 @@ fn parse_epic_search(value: &Value, store_key: &str) -> Vec<RawCandidate> {
         "Epic"
     };
     let mut out = Vec::new();
-    for el in elements.iter().take(PER_STORE_LIMIT) {
+    for el in elements.iter().take(DISCOUNTS_PER_STORE_LIMIT) {
         let Some(id) = el["id"].as_str().filter(|s| !s.is_empty()) else {
             continue;
         };
@@ -1714,6 +2259,15 @@ fn parse_epic_search(value: &Value, store_key: &str) -> Vec<RawCandidate> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let genres = collect_canonical_genres(
+            el["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| t["groupName"].as_str() == Some("genre"))
+                .filter_map(|t| t["name"].as_str()),
+        );
+
         let store_rank = out.len();
         out.push(RawCandidate {
             game,
@@ -1724,6 +2278,7 @@ fn parse_epic_search(value: &Value, store_key: &str) -> Vec<RawCandidate> {
             epic_namespace,
             popularity: None,
             store_rank,
+            genres,
         });
     }
     out
@@ -1834,6 +2389,7 @@ fn parse_ea_search(value: &Value) -> Vec<RawCandidate> {
             epic_namespace: None,
             popularity: None,
             store_rank: 0,
+            genres: Vec::new(),
         };
         if is_addon {
             extras.push(candidate);
@@ -1997,6 +2553,7 @@ fn parse_ubisoft_search(value: &Value) -> Vec<RawCandidate> {
             epic_namespace: None,
             popularity: None,
             store_rank,
+            genres: Vec::new(),
         });
     }
     out
@@ -2057,6 +2614,7 @@ fn search_wargaming(query: &str) -> Vec<RawCandidate> {
                 epic_namespace: None,
                 popularity: None,
                 store_rank,
+                genres: Vec::new(),
             }
         })
         .collect()
@@ -2472,5 +3030,78 @@ mod tests {
         );
         assert_eq!(xbox.len(), 1);
         assert_eq!(xbox[0].popularity, Some(87_645));
+    }
+
+    #[test]
+    fn discount_ranking_prioritizes_played_genre_hours_then_discount_amount() {
+        let ctx = empty_context(Os::Linux);
+        let mk_discount = |store: &str, id: &str, title: &str, pct: u8| {
+            let mut game = catalog::entry(store, id, title, vec![], &format!("store:{store}"));
+            game.in_library = false;
+            StoreItem {
+                eligibility: evaluate_eligibility(&game, false, true, false, false, None, &ctx),
+                game,
+                price: Some(StorePrice {
+                    formatted: "$9.99".into(),
+                    original: Some("$19.99".into()),
+                    discount_percent: Some(pct),
+                    is_free: false,
+                }),
+                coming_soon: false,
+                windows_supported: true,
+                linux_native: false,
+                owned_on_store: false,
+                epic_namespace: None,
+            }
+        };
+
+        assert_eq!(
+            collect_canonical_genres(["Action RPG", "Singleplayer", "Co-op"]),
+            vec!["action", "rpg"]
+        );
+        assert_eq!(
+            collect_canonical_genres(["Role Playing", "Role-Playing"]),
+            vec!["rpg"]
+        );
+        assert_eq!(
+            collect_canonical_genres(["First-Person Shooter"]),
+            vec!["shooter"]
+        );
+
+        let items = vec![
+            mk_discount("steam", "1", "Huge Sale Racing", 90),
+            mk_discount("steam", "2", "Small Sale RPG", 20),
+            mk_discount("epic_v2", "3", "Big Sale RPG", 75),
+            mk_discount("xbox", "4", "Medium Sale Strategy", 60),
+        ];
+        let signals = HashMap::from([
+            (("steam".into(), "1".into()), (Some(50_000), 0)),
+            (("steam".into(), "2".into()), (Some(10_000), 1)),
+            (("epic_v2".into(), "3".into()), (Some(10_000), 0)),
+            (("xbox".into(), "4".into()), (Some(20_000), 0)),
+        ]);
+        let genres = HashMap::from([
+            (("steam".into(), "1".into()), vec!["racing".into()]),
+            (("steam".into(), "2".into()), vec!["rpg".into()]),
+            (("epic_v2".into(), "3".into()), vec!["rpg".into()]),
+            (("xbox".into(), "4".into()), vec!["strategy".into()]),
+        ]);
+        let user_genres = HashMap::from([
+            ("rpg".into(), 6000_u64),
+            ("strategy".into(), 1200_u64),
+        ]);
+
+        let mut listings = group_store_items(items, Os::Linux);
+        rank_discount_listings(&mut listings, &genres, &user_genres, &signals);
+        let titles: Vec<&str> = listings.iter().map(|l| l.primary.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Big Sale RPG",
+                "Small Sale RPG",
+                "Medium Sale Strategy",
+                "Huge Sale Racing",
+            ]
+        );
     }
 }

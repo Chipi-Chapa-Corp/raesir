@@ -1,8 +1,7 @@
 Additional filter icons:
 
-- `adwaita/document-save-symbolic.svg` and `adwaita/input-gaming-symbolic.svg`:
-  GNOME Adwaita Icon Theme, used for the Installed filter and the game artwork
-  placeholder, respectively. See `adwaita/COPYING` for license and attribution.
+- `adwaita/document-save-symbolic.svg`, `adwaita/document-save-crossed-symbolic.svg`, `adwaita/edit-copy-symbolic.svg`, and `adwaita/input-gaming-symbolic.svg`:
+  GNOME Adwaita Icon Theme (with a crossed-out variant derived from `document-save-symbolic.svg`), used for the Installed, Not installed, Duplicate installations filters, and the game artwork placeholder, respectively. See `adwaita/COPYING` for license and attribution.
 - `adwaita/document-open-symbolic.svg` comes from the GNOME Adwaita Icon Theme
   and opens the local installation folder. See `adwaita/COPYING` for license and attribution.
 - `adwaita/view-app-grid-symbolic.svg` comes from the GNOME Adwaita Icon Theme

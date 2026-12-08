@@ -602,3 +602,96 @@ fn automatic_dependency_updates_cannot_overwrite_a_local_mod() {
     assert_eq!(m.own_path("peak").unwrap(), original);
     assert!(!modlist::read(&original).unwrap()[1].online_source);
 }
+
+#[test]
+fn updates_with_missing_catalog_dependencies_are_skipped_without_blocking_other_updates() {
+    let temp = tempfile::tempdir().unwrap();
+    let m = manager(temp.path());
+    let game = crate::catalog::entry("steam", "3527290", "Peak", vec![], "fixture");
+    let original = source(
+        &m,
+        "peak",
+        "raesir",
+        &[entry("Broken", "1.0.0"), entry("Healthy", "1.0.0")],
+    );
+    let only_broken = index(&[
+        ("Broken", "2.0.0", vec!["Owner-UnlistedDep-2.0.0"]),
+        ("Healthy", "1.0.0", vec![]),
+    ]);
+    m.catalogs.lock().unwrap().insert(
+        "peak".into(),
+        Catalog {
+            updated: Instant::now(),
+            index: only_broken,
+            packages: Arc::new(Vec::new()),
+        },
+    );
+    let (updated, issues) = m
+        .update_profile(
+            &game,
+            "raesir",
+            &original,
+            &mut HashSet::from(["thunderstore:peak".into()]),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(updated.is_empty());
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].kind, "unavailable");
+    assert_eq!(issues[0].package, "Owner-Broken");
+    assert!(issues[0].message.contains("Owner-UnlistedDep"));
+    assert!(!issues[0].message.contains("Profile error"));
+    assert_eq!(fs::read_dir(original.parent().unwrap()).unwrap().count(), 1);
+
+    let install_err = m.install(&game, "Owner-Broken").unwrap_err();
+    assert!(install_err.contains("Owner-UnlistedDep"), "{install_err}");
+    assert!(!install_err.contains("Profile error"), "{install_err}");
+    assert_eq!(m.own_path("peak").unwrap(), original);
+
+    let mixed = index(&[
+        ("Broken", "2.0.0", vec!["Owner-UnlistedDep-2.0.0"]),
+        ("Healthy", "2.0.0", vec![]),
+    ]);
+    m.catalogs.lock().unwrap().insert(
+        "peak".into(),
+        Catalog {
+            updated: Instant::now(),
+            index: mixed,
+            packages: Arc::new(Vec::new()),
+        },
+    );
+    cache_archive(&m, "Healthy", "2.0.0", b"updated healthy");
+    let (updated, issues) = m
+        .update_profile(
+            &game,
+            "raesir",
+            &original,
+            &mut HashSet::from(["thunderstore:peak".into()]),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert_eq!(updated, ["Owner-Healthy"]);
+    assert_eq!(issues.len(), 1);
+    assert_eq!(issues[0].kind, "unavailable");
+    let current = m.own_path("peak").unwrap();
+    assert_ne!(current, original);
+    let records = modlist::read(&current).unwrap();
+    assert_eq!(
+        records
+            .iter()
+            .find(|r| r.name == "Owner-Healthy")
+            .unwrap()
+            .version_number
+            .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        records
+            .iter()
+            .find(|r| r.name == "Owner-Broken")
+            .unwrap()
+            .version_number
+            .to_string(),
+        "1.0.0"
+    );
+}

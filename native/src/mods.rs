@@ -21,7 +21,7 @@ mod discovery;
 mod nexus_ui;
 mod options_ui;
 mod profile_ui;
-mod thumbnails;
+pub(crate) mod thumbnails;
 
 #[derive(Clone)]
 struct Row {
@@ -304,6 +304,41 @@ impl ModBrowser {
             .find(|r| r.id == id)
             .and_then(|r| self.thumbnails.cache.peek(r.artwork_key()))
             .map(|r| r.poster.unwrap_or(r.card))
+    }
+
+    pub(crate) fn mod_card(
+        &self,
+        id: &str,
+        shape: crate::artwork::CardShape,
+    ) -> Option<Arc<RenderImage>> {
+        let browser_shape = if self.landscape_cards() {
+            crate::artwork::CardShape::Landscape
+        } else {
+            crate::artwork::CardShape::Portrait
+        };
+        if browser_shape != shape {
+            return None;
+        }
+        self.all_rows
+            .iter()
+            .find(|r| r.id == id)
+            .and_then(|r| self.thumbnails.cache.peek(r.artwork_key()))
+            .map(|r| r.card)
+    }
+
+    pub(crate) fn mod_icon_url(&self, id: &str) -> Option<String> {
+        self.all_rows
+            .iter()
+            .find(|r| r.id == id && !r.icon.is_empty())
+            .map(|r| r.icon.clone())
+    }
+
+    pub(crate) fn mod_installing(&self, id: &str) -> bool {
+        self.installing.as_deref() == Some(id)
+    }
+
+    pub(crate) fn nexus_domain(&self) -> Option<String> {
+        self.discovery.nexus().map(|s| s.community.clone())
     }
 
     pub(crate) fn mod_version(&self, id: &str) -> Option<String> {
@@ -1006,6 +1041,7 @@ impl ModBrowser {
             matched
         };
         self.rows = filter_by_kind(&self.all_rows, deduped, self.kind_filter);
+        self.card_tilt.clear();
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -1263,17 +1299,29 @@ impl ModBrowser {
                 )
         });
         let ratio = self.card_ratio();
+        let dimmed = !installed && (available || busy);
+        let total_height = ArtworkCard::height(width, ratio, self.zoom, true);
         let tilt_id = i as u64;
         let tilt = self.card_tilt.sample(tilt_id);
-        let warped = cover.is_none().then(|| {
-            self.card_tilt.warped_surface(
+        let warped = match cover.as_deref() {
+            Some(poster) => self.card_tilt.warped_titled_cover(
+                tilt_id,
+                poster,
+                width,
+                width * ratio,
+                total_height,
+                self.zoom * 0.8,
+                0x141414,
+                dimmed,
+            ),
+            None => self.card_tilt.warped_surface(
                 tilt_id,
                 width,
-                ArtworkCard::height(width, ratio, self.zoom, true),
+                total_height,
                 self.zoom * 0.8,
                 0x181818,
-            )
-        }).flatten();
+            ),
+        };
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let move_bounds = bounds.clone();
         ArtworkCard {
@@ -1281,7 +1329,7 @@ impl ModBrowser {
             ratio,
             title,
             cover,
-            dimmed: !installed && (available || busy),
+            dimmed,
             show_title: true,
             tilt,
             warped,
@@ -1657,6 +1705,9 @@ impl Render for ModBrowser {
             })
             .detach();
             self.cleanup_registered = true;
+        }
+        if self.details.is_some() || self.dialog.is_some() || self.profiles_open {
+            self.card_tilt.clear();
         }
         self.card_tilt.release_textures(window);
         if let Some(page) = self.details.clone() {

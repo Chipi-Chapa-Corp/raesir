@@ -96,6 +96,14 @@ impl Manager {
             }
             (ts, None)
         };
+        let unresolved = updates::unresolved_dependencies(canonical, &index);
+        if !unresolved.is_empty() {
+            return Err(updates::missing_dependencies_message(
+                "Could not install",
+                canonical,
+                &unresolved,
+            ));
+        }
         let profiles = self.profiles(slug);
         let selected = self.selected(slug, &profiles);
         let root = self.profile_root(slug, &self.selected_id(slug));

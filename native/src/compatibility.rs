@@ -4,7 +4,7 @@ use crate::{
 };
 use gpui::Context;
 use raesir_backend::{
-    model::{LibraryGame, Os},
+    model::LibraryGame,
     protondb::{self, SteamEdition, Tier},
 };
 use std::collections::{HashMap, HashSet};
@@ -28,18 +28,18 @@ pub(crate) fn app_id(game: &LibraryGame) -> Option<u32> {
 }
 
 impl Ratings {
-    pub fn card_badge(&self, game: &Game, host: Os) -> Option<(CompatibilityBadge, &'static str)> {
-        let status = self.status(&game.source, &game.title, host)?;
+    pub fn card_badge(&self, game: &Game, enabled: bool) -> Option<(CompatibilityBadge, &'static str)> {
+        let status = self.status(&game.source, &game.title, enabled)?;
         Some((status.badge?, status.label))
     }
 
-    pub fn status(&self, game: &LibraryGame, title: &str, host: Os) -> Option<CompatibilityStatus> {
+    pub fn status(&self, game: &LibraryGame, title: &str, enabled: bool) -> Option<CompatibilityStatus> {
         use CompatibilityBadge::*;
-        if host != Os::Linux {
+        if !enabled {
             return None;
         }
         if game.store == "xbox" {
-            return self.xbox_status(game, title, host);
+            return self.xbox_status(game, title, enabled);
         }
         let id = app_id(game)?;
         let tier = self
@@ -69,8 +69,8 @@ impl Ratings {
             .unwrap_or_else(|| self.cached_by_app.get(&id).copied())
     }
 
-    pub fn matches_badge(&self, game: &Game, host: Os, selected: CompatibilityBadge) -> bool {
-        self.card_badge(game, host)
+    pub fn matches_badge(&self, game: &Game, enabled: bool, selected: CompatibilityBadge) -> bool {
+        self.card_badge(game, enabled)
             .is_some_and(|(badge, _)| badge == selected)
     }
 
@@ -82,14 +82,14 @@ impl Ratings {
         &self,
         game: &LibraryGame,
         title: &str,
-        host: Os,
+        enabled: bool,
     ) -> Option<CompatibilityStatus> {
         let edition = self
             .xbox_editions
             .get(title)
             .copied()
             .unwrap_or_else(|| self.cached_xbox_editions.get(title).copied());
-        library::xbox_compatibility(game, host, edition)
+        library::xbox_compatibility_enabled(game, enabled, edition)
     }
 
     fn can_request(&self) -> bool {
@@ -114,7 +114,7 @@ pub(crate) fn should_resort_visible(
 }
 
 pub fn load_cached(this: &Launcher, cx: &mut Context<Launcher>) {
-    if this.host != Os::Linux {
+    if !this.show_linux_compatibility() {
         return;
     }
     let backend = this.backend.clone();
@@ -166,7 +166,7 @@ pub fn request_filtered(this: &mut Launcher, cx: &mut Context<Launcher>) {
 }
 
 pub fn request(this: &mut Launcher, index: usize, cx: &mut Context<Launcher>) {
-    if this.host != Os::Linux || this.closing || !this.compatibility.can_request() {
+    if !this.show_linux_compatibility() || this.closing || !this.compatibility.can_request() {
         return;
     }
     let Some(game) = this.active_games().get(index) else {
@@ -183,7 +183,7 @@ pub fn request_game(
     title: &str,
     cx: &mut Context<Launcher>,
 ) {
-    if this.host != Os::Linux || this.closing || !this.compatibility.can_request() {
+    if !this.show_linux_compatibility() || this.closing || !this.compatibility.can_request() {
         return;
     }
     if this.compatibility.needs_xbox_edition(game, title) {
@@ -256,7 +256,7 @@ fn request_steam(this: &mut Launcher, id: u32, cx: &mut Context<Launcher>) {
 }
 
 pub fn request_details(this: &mut Launcher, cx: &mut Context<Launcher>) {
-    if this.host != Os::Linux || this.closing || !this.compatibility.can_request() {
+    if !this.show_linux_compatibility() || this.closing || !this.compatibility.can_request() {
         return;
     }
     let Some(game) = this.details.as_ref().map(|page| page.read(cx).game()) else {

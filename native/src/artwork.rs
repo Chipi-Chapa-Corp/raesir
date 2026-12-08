@@ -22,7 +22,7 @@ const DISK_LOADS: usize = 8;
 const HOT_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const LANDSCAPE_CARD_SIZE: (u32, u32) = (256, 144);
 
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub(crate) enum CardShape {
     Source,
     Portrait,

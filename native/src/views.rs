@@ -532,6 +532,20 @@ impl Launcher {
                     cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
                     cx.notify();
                 })))
+            .child(setting_switch("always-show-drive-filter-setting", "Always show drive filter", self.backend.always_show_drive_filter())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let backend = this.backend.clone();
+                    backend.set_always_show_drive_filter(!backend.always_show_drive_filter());
+                    cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
+                    this.sync_drive_filter_visibility(cx);
+                })))
+            .child(setting_switch("always-show-linux-compatibility-setting", "Always show Linux compatibility", self.backend.always_show_linux_compatibility())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let backend = this.backend.clone();
+                    backend.set_always_show_linux_compatibility(!backend.always_show_linux_compatibility());
+                    cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
+                    this.sync_linux_compatibility_visibility(cx);
+                })))
             .child(
                 div()
                     .flex()

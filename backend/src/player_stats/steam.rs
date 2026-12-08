@@ -10,14 +10,19 @@ pub(super) fn cached(game: &LibraryGame, report: &Report) -> PlayerStats {
         stats.source = "Steam".into();
         if let Some(value) = userdata::read_localconfig(&config)
             && let Some(app) = userdata::apps(&value).and_then(|apps| apps.get(&game.id))
-            && let Some(minutes) = userdata::play_history(app).minutes_played
         {
-            stats.playtime_seconds = Some(
-                stats
-                    .playtime_seconds
-                    .unwrap_or(0)
-                    .max(minutes.saturating_mul(60)),
-            );
+            let history = userdata::play_history(app);
+            if let Some(minutes) = history.minutes_played {
+                stats.playtime_seconds = Some(
+                    stats
+                        .playtime_seconds
+                        .unwrap_or(0)
+                        .max(minutes.saturating_mul(60)),
+                );
+            }
+            if let Some(last) = history.last_played {
+                stats.last_played = Some(stats.last_played.unwrap_or(0).max(last));
+            }
         }
         if let Some(v) = json(&config.join(format!("librarycache/{}.json", game.id))) {
             let found = parse_cache(&v);

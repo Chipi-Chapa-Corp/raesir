@@ -62,13 +62,22 @@ pub fn xbox_needs_steam_match(game: &LibraryGame) -> bool {
             .is_none_or(|test| test.state == FerestreState::Untested)
 }
 
+#[cfg(test)]
 pub fn xbox_compatibility(
     game: &LibraryGame,
     host: Os,
     steam: Option<SteamEdition>,
 ) -> Option<CompatibilityStatus> {
+    xbox_compatibility_enabled(game, host == Os::Linux, steam)
+}
+
+pub fn xbox_compatibility_enabled(
+    game: &LibraryGame,
+    enabled: bool,
+    steam: Option<SteamEdition>,
+) -> Option<CompatibilityStatus> {
     use CompatibilityBadge::*;
-    if game.store != "xbox" || game.xbox_console_only || host != Os::Linux {
+    if game.store != "xbox" || game.xbox_console_only || !enabled {
         return None;
     }
     let (badge, label) = if game.ferestre_unsupported_package {
@@ -237,6 +246,29 @@ impl Game {
             .collect()
     }
 
+    pub fn has_duplicate_install(&self, host: Os) -> bool {
+        if !self.duplicate_systems(host).is_empty() {
+            return true;
+        }
+        let mut seen = Vec::new();
+        for install in &self.source.installations {
+            if matches!(install.state.as_str(), "installed" | "external") {
+                let key = if !install.path.is_empty() {
+                    install.path.as_str()
+                } else {
+                    install.library.as_str()
+                };
+                if !key.is_empty() && !seen.contains(&(install.os, key)) {
+                    seen.push((install.os, key));
+                    if seen.len() > 1 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn matches_access(&self, access: u8) -> bool {
         match access {
             0 => true,
@@ -246,8 +278,8 @@ impl Game {
                     && !self.source.is_demo
                     && !raesir_backend::catalog::demo_title(&self.title)
             }
-            2 => self.source.game_pass,
-            3 => false,
+            2 => self.matches_access(1) || self.source.game_pass,
+            3 | 4 => false,
             _ => false,
         }
     }
@@ -274,6 +306,9 @@ impl Game {
         if !query.is_empty() {
             return true;
         }
+        if scope == 3 {
+            return self.has_duplicate_install(host);
+        }
         let systems = &self.source.client_os;
         if scope == 1 && !self.available_on_host(host) {
             return false;
@@ -288,17 +323,24 @@ impl Game {
     }
 }
 
+pub fn has_other_drive_games(games: &[Game], host: Os) -> bool {
+    games
+        .iter()
+        .any(|game| game.installed(2, host) != 0 || game.has_duplicate_install(host))
+}
+
 pub(crate) fn sort_matches(
     matches: &mut [usize],
     games: &[Game],
+    scope: u8,
     host: Os,
     verified: impl Fn(&Game) -> bool,
 ) {
     matches.sort_by_cached_key(|&index| {
         let game = &games[index];
         (
+            game.installed(scope, host) == 0,
             !game.matches_access(1),
-            game.installed(0, host) == 0,
             !verified(game),
             !game.available_on_host(host),
         )
@@ -315,7 +357,7 @@ pub(crate) fn sort_matches(
         let game = &games[index];
         let history = game.source.steam_play_history.unwrap_or_default();
         (
-            game.installed(0, host) == 0,
+            game.installed(scope, host) == 0,
             Reverse(history.last_played.unwrap_or_default()),
             Reverse(history.minutes_played.unwrap_or_default()),
         )
@@ -332,20 +374,27 @@ pub(crate) fn sort_matches(
 pub(crate) fn merge_visible_preserving_order(
     current: &[usize],
     updated_matches: &[usize],
+    is_installed: impl Fn(usize) -> bool,
 ) -> Vec<usize> {
     let allowed: std::collections::HashSet<usize> = updated_matches.iter().copied().collect();
     let mut kept = std::collections::HashSet::with_capacity(updated_matches.len());
-    let mut merged: Vec<usize> = current
+    let mut installed = Vec::new();
+    let mut uninstalled = Vec::new();
+    for &index in current
         .iter()
-        .copied()
-        .filter(|index| allowed.contains(index) && kept.insert(*index))
-        .collect();
-    for &index in updated_matches {
+        .filter(|index| allowed.contains(index))
+        .chain(updated_matches.iter())
+    {
         if kept.insert(index) {
-            merged.push(index);
+            if is_installed(index) {
+                installed.push(index);
+            } else {
+                uninstalled.push(index);
+            }
         }
     }
-    merged
+    installed.extend(uninstalled);
+    installed
 }
 
 pub fn matching_games(
@@ -364,7 +413,7 @@ pub fn matching_games(
         .map(|(index, _)| index)
         .collect();
     let scope = if query.is_empty() { filters.os } else { 0 };
-    if filters.store.is_some() || scope == 2 {
+    if filters.store.is_some() || matches!(scope, 2 | 3) {
         return matches;
     }
 
@@ -581,8 +630,113 @@ mod tests {
             games[index].title = "Verified".into();
         }
         let mut indices = [0, 1, 2, 3, 4, 5];
-        sort_matches(&mut indices, &games, local, |game| game.title == "Verified");
+        sort_matches(&mut indices, &games, 0, local, |game| game.title == "Verified");
         assert_eq!(indices, [4, 5, 3, 2, 0, 1]);
+    }
+
+    #[test]
+    fn installed_games_always_sort_before_uninstalled_across_stores_access_and_session_installs() {
+        let local = Os::Linux;
+        let foreign = Os::Windows;
+        let make = |store: &str, id: &str, title: &str, installed: Vec<(Os, &str)>| {
+            let mut source = catalog::entry(
+                store,
+                id,
+                title,
+                installed
+                    .into_iter()
+                    .map(|(os, state)| Installation {
+                        os,
+                        state: state.into(),
+                        library: "fixture".into(),
+                        path: "fixture".into(),
+                        last_seen: 0,
+                    })
+                    .collect(),
+                "fixture",
+            );
+            source.client_os = vec![local];
+            source.in_library = true;
+            Game::new(source).unwrap()
+        };
+
+        let mut steam_installed = make("steam", "1", "Owned Steam", vec![(local, "installed")]);
+        steam_installed.source.steam_play_history = Some(SteamPlayHistory {
+            last_played: Some(100),
+            minutes_played: Some(60),
+        });
+        let mut steam_uninstalled = make("steam", "2", "Uninstalled Steam", vec![]);
+        steam_uninstalled.source.steam_play_history = Some(SteamPlayHistory {
+            last_played: Some(999),
+            minutes_played: Some(9999),
+        });
+        let epic_uninstalled = make("epic", "3", "Verified Epic", vec![]);
+        let mut xbox_gp_installed = make("xbox", "4", "Hogwarts Legacy", vec![(local, "installed")]);
+        xbox_gp_installed.source.game_pass = true;
+        xbox_gp_installed.source.game_pass_only = true;
+        let mut xbox_gp_session = make("xbox", "5", "Grounded 2", vec![]);
+        xbox_gp_session.source.game_pass = true;
+        xbox_gp_session.source.game_pass_only = true;
+        let mut steam_demo_installed = make("steam", "6", "Demo", vec![(local, "installed")]);
+        steam_demo_installed.source.is_demo = true;
+        let mut epic_unowned_installed = make("epic", "7", "External Epic", vec![(local, "external")]);
+        epic_unowned_installed.source.in_library = false;
+        let mut foreign_only = make("steam", "8", "Windows Only", vec![(foreign, "installed")]);
+        foreign_only.source.client_os = vec![local, foreign];
+
+        let mut games = vec![
+            steam_uninstalled,
+            epic_uninstalled,
+            xbox_gp_installed,
+            xbox_gp_session,
+            steam_installed,
+            steam_demo_installed,
+            epic_unowned_installed,
+            foreign_only,
+        ];
+
+        let assert_installed_prefix = |games: &[Game], scope: u8| {
+            let mut indices: Vec<usize> = (0..games.len()).collect();
+            sort_matches(&mut indices, games, scope, local, |game| {
+                game.title.contains("Verified") || game.title.contains("Uninstalled")
+            });
+            let first_uninstalled = indices
+                .iter()
+                .position(|&i| games[i].installed(scope, local) == 0)
+                .unwrap_or(indices.len());
+            assert!(
+                indices[..first_uninstalled]
+                    .iter()
+                    .all(|&i| games[i].installed(scope, local) != 0)
+            );
+            assert!(
+                indices[first_uninstalled..]
+                    .iter()
+                    .all(|&i| games[i].installed(scope, local) == 0)
+            );
+            indices
+        };
+
+        let before = assert_installed_prefix(&games, 0);
+        assert!(before.iter().position(|&i| i == 2).unwrap() < before.iter().position(|&i| i == 0).unwrap());
+        assert!(before.iter().position(|&i| i == 2).unwrap() < before.iter().position(|&i| i == 1).unwrap());
+
+        games[3].source.installations.push(Installation {
+            os: local,
+            state: "installed".into(),
+            library: "fixture".into(),
+            path: "fixture".into(),
+            last_seen: 1,
+        });
+        let after = assert_installed_prefix(&games, 0);
+        assert!(after.iter().position(|&i| i == 3).unwrap() < after.iter().position(|&i| i == 0).unwrap());
+        assert!(after.iter().position(|&i| i == 3).unwrap() < after.iter().position(|&i| i == 1).unwrap());
+
+        let local_only = assert_installed_prefix(&games, 1);
+        assert!(
+            local_only.iter().position(|&i| i == 3).unwrap()
+                < local_only.iter().position(|&i| i == 7).unwrap()
+        );
     }
 
     #[test]
@@ -619,17 +773,21 @@ mod tests {
             });
         }
         let mut indices = [0, 1, 2, 3, 4, 5, 6];
-        sort_matches(&mut indices, &games, local, |game| {
+        sort_matches(&mut indices, &games, 0, local, |game| {
             std::ptr::eq(game, &games[0])
         });
         assert_eq!(indices, [3, 2, 0, 6, 5, 4, 1]);
     }
 
     #[test]
-    fn merge_visible_preserving_order_keeps_existing_positions_and_appends_new() {
+    fn merge_visible_preserving_order_keeps_existing_positions_and_installed_first() {
         assert_eq!(
-            merge_visible_preserving_order(&[4, 2, 5, 1], &[1, 2, 3, 5, 6]),
+            merge_visible_preserving_order(&[4, 2, 5, 1], &[1, 2, 3, 5, 6], |_| false),
             vec![2, 5, 1, 3, 6]
+        );
+        assert_eq!(
+            merge_visible_preserving_order(&[4, 2, 5, 1], &[1, 2, 3, 5, 6], |i| matches!(i, 5 | 6)),
+            vec![5, 6, 2, 1, 3]
         );
     }
 
@@ -698,13 +856,23 @@ mod tests {
                     ..filters
                 }
             ),
-            [1]
+            [0]
         );
         assert_eq!(
             matching(
                 &games,
                 crate::backend::LibraryFilters {
                     access: 3,
+                    ..filters
+                }
+            ),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            matching(
+                &games,
+                crate::backend::LibraryFilters {
+                    access: 4,
                     ..filters
                 }
             ),
@@ -737,18 +905,20 @@ mod tests {
     }
 
     #[test]
-    fn access_filter_separates_subscription_games_and_keeps_purchases_also_on_game_pass() {
+    fn access_filter_matches_playable_owned_and_subscription_games() {
         let mut game = game(vec![Os::Windows], vec![]);
         assert!(game.matches_access(0));
         assert!(game.matches_access(1));
-        assert!(!game.matches_access(2));
+        assert!(game.matches_access(2));
         assert!(!game.matches_access(3));
+        assert!(!game.matches_access(4));
         game.source.game_pass = true;
         game.source.game_pass_only = true;
         assert!(game.matches_access(0));
         assert!(!game.matches_access(1));
         assert!(game.matches_access(2));
         assert!(!game.matches_access(3));
+        assert!(!game.matches_access(4));
         assert!(game.matches("test", None, 1, 1, Os::Linux));
         assert!(
             !game.matches_access(1),
@@ -758,6 +928,9 @@ mod tests {
         assert!(game.matches_access(1) && game.matches_access(2) && !game.matches_access(3));
         game.source.is_demo = true;
         assert!(!game.matches_access(1));
+        assert!(!game.matches_access(2) || game.source.game_pass);
+        game.source.game_pass = false;
+        assert!(!game.matches_access(2));
         assert!(game.matches_access(0));
         game.source.is_demo = false;
         game.title = "Half-Life 2: Demo".into();
@@ -765,12 +938,40 @@ mod tests {
             !game.matches_access(1),
             "old inventories exclude demos before metadata refresh"
         );
+        assert!(!game.matches_access(2));
         game.title = "Test game".into();
         game.source.in_library = false;
         assert!(
             !game.matches_access(1),
             "an installation does not prove ownership"
         );
+        assert!(!game.matches_access(2));
+    }
+
+    #[test]
+    fn duplicate_scope_and_other_drive_detection() {
+        let local_only = game(vec![Os::Linux], vec![(Os::Linux, "installed")]);
+        let other_drive = game(vec![Os::Linux, Os::Windows], vec![(Os::Windows, "installed")]);
+        let dual_os = game(
+            vec![Os::Linux, Os::Windows],
+            vec![(Os::Linux, "installed"), (Os::Windows, "installed")],
+        );
+        let mut two_linux_paths = game(
+            vec![Os::Linux],
+            vec![(Os::Linux, "installed"), (Os::Linux, "installed")],
+        );
+        two_linux_paths.source.installations[0].path = "/mnt/drive-a/Game".into();
+        two_linux_paths.source.installations[1].path = "/mnt/drive-b/Game".into();
+
+        assert!(!has_other_drive_games(std::slice::from_ref(&local_only), Os::Linux));
+        assert!(has_other_drive_games(std::slice::from_ref(&other_drive), Os::Linux));
+        assert!(has_other_drive_games(std::slice::from_ref(&dual_os), Os::Linux));
+        assert!(has_other_drive_games(std::slice::from_ref(&two_linux_paths), Os::Linux));
+
+        assert!(!local_only.matches("", None, 1, 3, Os::Linux));
+        assert!(!other_drive.matches("", None, 1, 3, Os::Linux));
+        assert!(dual_os.matches("", None, 1, 3, Os::Linux));
+        assert!(two_linux_paths.matches("", None, 1, 3, Os::Linux));
     }
 
     #[test]

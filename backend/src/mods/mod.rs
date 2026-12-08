@@ -43,6 +43,7 @@ pub use launch::LaunchTask;
 pub use launch::direct::available as modded_launch_available;
 pub use modde::can_install as can_install_modde;
 pub use modde::check_install as check_modde_install;
+pub use nexus_details::thunderstore_package_from_url;
 pub use nexus::has_managed_nexus;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub use nexus_install::NexusInstall;

@@ -166,6 +166,21 @@ impl DetailsPage {
         self.review_state.proton_available
     }
 
+    pub(super) fn sync_proton_reviews(&mut self, enabled: bool, cx: &mut Context<Self>) -> bool {
+        if enabled {
+            if !self.review_state.proton_available && self.review_state.proton_check.is_none() {
+                self.check_proton_reviews(cx);
+            }
+            false
+        } else {
+            let changed = self.review_state.show_proton || self.review_state.proton_available;
+            self.review_state.show_proton = false;
+            self.review_state.proton_available = false;
+            self.review_state.proton_check = None;
+            changed
+        }
+    }
+
     pub(super) fn check_proton_reviews(&mut self, cx: &mut Context<Self>) {
         let Some(id) = crate::compatibility::app_id(&self.game) else {
             return;
@@ -699,7 +714,8 @@ impl DetailsPage {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let proton = self.review_state.show_proton;
+        let active_tab = self.active_lower_tab(data);
+        let proton = active_tab == super::extras::LowerTab::Proton;
         let mut content = div()
             .flex()
             .flex_col()
@@ -709,7 +725,63 @@ impl DetailsPage {
             .when(proton && !self.review_state.proton.loaded, |d| {
                 d.min_h(window.viewport_size().height)
             })
-            .child(self.review_heading(cx))
+            .child(self.review_heading(data, cx));
+
+        match active_tab {
+            super::extras::LowerTab::News => {
+                if let Some(items) = data.map(|d| d.news.as_slice()).filter(|s| !s.is_empty()) {
+                    return content.child(self.news_section(items));
+                }
+            }
+            super::extras::LowerTab::Dlc => {
+                if let Some(items) = data.map(|d| d.dlcs.as_slice()).filter(|s| !s.is_empty()) {
+                    return content.child(self.dlc_section(items));
+                }
+            }
+            super::extras::LowerTab::Community => {
+                if let Some(items) = data
+                    .map(|d| d.community.as_slice())
+                    .filter(|s| !s.is_empty())
+                {
+                    return content.child(self.community_section(items));
+                }
+            }
+            super::extras::LowerTab::Reviews | super::extras::LowerTab::Proton => {}
+        }
+
+        if active_tab == super::extras::LowerTab::Reviews
+            && let Some(friends) = data
+                .map(|d| d.friend_reviews.as_slice())
+                .filter(|s| !s.is_empty())
+        {
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.65))
+                    .child(muted("From your friends").font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(rems(0.9))
+                            .children(friends.iter().enumerate().map(|(i, review)| {
+                                div()
+                                    .flex_1()
+                                    .min_w(rems(22.))
+                                    .child(self.review_card(
+                                        review,
+                                        format!("friend-{i}"),
+                                        false,
+                                        None,
+                                        cx,
+                                    ))
+                            })),
+                    ),
+            );
+        }
+
+        content = content
             .child(self.review_controls(cx))
             .when_some(
                 proton
@@ -812,36 +884,74 @@ impl DetailsPage {
         content
     }
 
-    fn review_heading(&self, cx: &mut Context<Self>) -> Div {
-        if !self.review_state.proton_available {
+    fn active_lower_tab(&self, data: Option<&Details>) -> super::extras::LowerTab {
+        use super::extras::LowerTab;
+        match self.extras.tab {
+            LowerTab::Proton if self.review_state.proton_available => LowerTab::Proton,
+            LowerTab::News if data.is_some_and(|d| !d.news.is_empty()) => LowerTab::News,
+            LowerTab::Dlc if data.is_some_and(|d| !d.dlcs.is_empty()) => LowerTab::Dlc,
+            LowerTab::Community if data.is_some_and(|d| !d.community.is_empty()) => {
+                LowerTab::Community
+            }
+            _ if self.review_state.show_proton && self.review_state.proton_available => {
+                LowerTab::Proton
+            }
+            _ => LowerTab::Reviews,
+        }
+    }
+
+    fn review_heading(&self, data: Option<&Details>, cx: &mut Context<Self>) -> Div {
+        use super::extras::LowerTab;
+        let mut tabs: Vec<(LowerTab, String)> = vec![(LowerTab::Reviews, "Player Reviews".into())];
+        if self.review_state.proton_available {
+            tabs.push((LowerTab::Proton, "ProtonDB reviews".into()));
+        }
+        if let Some(d) = data {
+            if !d.news.is_empty() {
+                tabs.push((LowerTab::News, format!("News ({})", d.news.len())));
+            }
+            if !d.dlcs.is_empty() {
+                let owned = d.dlcs.iter().filter(|item| item.owned).count();
+                let label = if owned > 0 {
+                    format!("DLC ({owned}/{})", d.dlcs.len())
+                } else {
+                    format!("DLC ({})", d.dlcs.len())
+                };
+                tabs.push((LowerTab::Dlc, label));
+            }
+            if !d.community.is_empty() {
+                tabs.push((LowerTab::Community, "Community".into()));
+            }
+        }
+        if tabs.len() == 1 {
             return heading("Player Reviews");
         }
+        let active = self.active_lower_tab(data);
         pill().self_start().p(rems(0.25)).gap(rems(0.25)).children(
-            [(false, "Player Reviews"), (true, "ProtonDB reviews")]
-                .into_iter()
-                .map(|(proton, label)| {
-                    let selected = proton == self.review_state.show_proton;
-                    text_button(("review-source", usize::from(proton)), label)
-                        .rounded_full()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .role(Role::Button)
-                        .tab_index(0)
-                        .focus_visible(|button| button.bg(rgba(0xffffff30)))
-                        .aria_toggled(Toggled::from(selected))
-                        .when(selected, |button| button.bg(rgba(0xffffff26)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if this.review_state.show_proton != proton {
-                                this.review_state.show_proton = proton;
-                                if this.filter_menu.is_some() {
-                                    this.close_filter(window, cx);
-                                }
-                                if proton && !this.review_state.proton.loaded {
-                                    this.request_proton_reviews(false, false, cx);
-                                }
-                                cx.notify();
+            tabs.into_iter().enumerate().map(|(idx, (tab, label))| {
+                let selected = tab == active;
+                text_button(("details-lower-tab", idx), label)
+                    .rounded_full()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .role(Role::Button)
+                    .tab_index(0)
+                    .focus_visible(|button| button.bg(rgba(0xffffff30)))
+                    .aria_toggled(Toggled::from(selected))
+                    .when(selected, |button| button.bg(rgba(0xffffff26)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.extras.tab != tab {
+                            this.extras.tab = tab;
+                            this.review_state.show_proton = tab == LowerTab::Proton;
+                            if this.filter_menu.is_some() {
+                                this.close_filter(window, cx);
                             }
-                        }))
-                }),
+                            if tab == LowerTab::Proton && !this.review_state.proton.loaded {
+                                this.request_proton_reviews(false, false, cx);
+                            }
+                            cx.notify();
+                        }
+                    }))
+            }),
         )
     }
 

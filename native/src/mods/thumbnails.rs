@@ -135,7 +135,7 @@ impl ModBrowser {
     }
 }
 
-fn load(
+pub(crate) fn load_card(
     backend: &Backend,
     url: &str,
     shape: artwork::CardShape,
@@ -144,4 +144,13 @@ fn load(
     let mut game = raesir_backend::catalog::entry("media", url, "", vec![], "thunderstore");
     game.cover = Some(url.into());
     artwork::load_cancelable(backend, &game, shape, cancel)
+}
+
+fn load(
+    backend: &Backend,
+    url: &str,
+    shape: artwork::CardShape,
+    cancel: &AtomicBool,
+) -> Result<artwork::Ready, String> {
+    load_card(backend, url, shape, cancel)
 }

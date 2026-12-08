@@ -327,7 +327,76 @@ impl Manager {
                 details.mod_metadata.as_mut().unwrap().changelog = workshop_changelog(html);
             }
         }
+        if let Some(meta) = details.mod_metadata.as_mut() {
+            self.fill_workshop_covers(&mut meta.compatibility);
+        }
         Ok(details)
+    }
+
+    fn fill_workshop_covers(&self, groups: &mut [crate::details::ModCompatibilityGroup]) {
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for group in groups.iter() {
+            for item in &group.items {
+                if item.cover.is_none()
+                    && let Some(wid) = item
+                        .mod_id
+                        .as_deref()
+                        .and_then(|id| id.strip_prefix("workshop:"))
+                        .and_then(|id| id.parse::<u64>().ok())
+                    && seen.insert(wid)
+                {
+                    ids.push(wid);
+                }
+            }
+        }
+        if ids.is_empty() {
+            return;
+        }
+        ids.sort_unstable();
+        let cache_key = format!(
+            "workshop-covers:{}",
+            ids.iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let Ok(value) = self.provider_json_inner(&cache_key, false, true, || {
+            let mut params = Vec::with_capacity(ids.len() + 1);
+            params.push(("itemcount".to_owned(), ids.len().to_string()));
+            for (idx, id) in ids.iter().enumerate() {
+                params.push((format!("publishedfileids[{idx}]"), id.to_string()));
+            }
+            providers::read_json(|| {
+                Ok(providers::http()?
+                    .post("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
+                    .form(&params)
+                    .timeout(Duration::from_secs(6)))
+            })
+        }) else {
+            return;
+        };
+        let covers: std::collections::HashMap<String, String> = value["response"]
+            ["publishedfiledetails"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let id = entry["publishedfileid"].as_str()?;
+                let cover = item_image(entry["preview_url"].as_str()?)?;
+                Some((format!("workshop:{id}"), cover))
+            })
+            .collect();
+        for group in groups {
+            for item in &mut group.items {
+                if item.cover.is_none()
+                    && let Some(mod_id) = item.mod_id.as_deref()
+                    && let Some(cover) = covers.get(mod_id)
+                {
+                    item.cover = Some(cover.clone());
+                }
+            }
+        }
     }
 }
 
@@ -548,6 +617,7 @@ fn workshop_required_items(doc: &Html) -> Vec<crate::details::ModCompatibilityGr
             notes: String::new(),
             url: Some(canonical_url),
             mod_id: req_id.map(|id| format!("workshop:{id}")),
+            cover: None,
         });
     }
     if items.is_empty() {
@@ -556,7 +626,6 @@ fn workshop_required_items(doc: &Html) -> Vec<crate::details::ModCompatibilityGr
         vec![ModCompatibilityGroup {
             kind: ModCompatibilityKind::Required,
             title: "Required items".into(),
-            note: "Subscribe to these Workshop items so this mod works.".into(),
             items,
         }]
     }

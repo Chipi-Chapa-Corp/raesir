@@ -127,7 +127,7 @@ struct Launcher {
     store_loading: bool,
     store_error: Option<String>,
     store_search_task: Option<Task<()>>,
-    store_search_key: Option<(String, Vec<String>)>,
+    store_search_key: Option<(u8, String, Vec<String>)>,
     store_claim_task: Option<(String, Task<()>)>,
     steam_claim_available: bool,
     epic_v2_checkout_available: bool,
@@ -141,6 +141,7 @@ struct Launcher {
     columns: usize,
     store: Option<usize>,
     status: u8,
+    previous_status: Option<u8>,
     os: u8,
     access: u8,
     verification: Option<CompatibilityBadge>,
@@ -167,15 +168,23 @@ impl Launcher {
         #[cfg(feature = "benchmark")]
         benchmark::start(window, cx);
         let zoom = backend.zoom();
-        let saved_filters = backend.filters();
+        let mut saved_filters = backend.filters();
+        saved_filters.access = 2;
         let backend::LibraryFilters {
-            status,
+            status: restored_status,
             os,
             store,
             access,
             verification,
         } = saved_filters;
+        let (status, previous_status) = if os != 0 {
+            (1, (restored_status != 1).then_some(restored_status))
+        } else {
+            (restored_status, None)
+        };
         let host = Os::host();
+        let show_verification = host == Os::Linux || backend.always_show_linux_compatibility();
+        let show_drives = backend.always_show_drive_filter();
         window.set_rem_size(px(zoom));
         eprintln!("GPU: {:?}", window.gpu_specs());
         cx.on_release_in(window, |this, window, _| {
@@ -203,7 +212,8 @@ impl Launcher {
             os,
             access,
             verification,
-            show_verification: host == Os::Linux,
+            show_verification,
+            show_drives,
             query: String::new(),
             menu: false,
             syncing: false,
@@ -300,6 +310,7 @@ impl Launcher {
             columns: 8,
             store,
             status,
+            previous_status,
             os,
             access,
             verification,
@@ -327,7 +338,55 @@ impl Launcher {
     }
 
     pub(crate) fn in_store_mode(&self) -> bool {
-        self.access == 3
+        matches!(self.access, 3 | 4)
+    }
+
+    pub(crate) fn in_discounts_mode(&self) -> bool {
+        self.access == 4
+    }
+
+    pub(crate) fn show_linux_compatibility(&self) -> bool {
+        self.host == Os::Linux || self.backend.always_show_linux_compatibility()
+    }
+
+    pub(crate) fn show_drive_filter(&self) -> bool {
+        self.backend.always_show_drive_filter()
+            || library::has_other_drive_games(&self.games, self.host)
+    }
+
+    pub(crate) fn select_os_filter(&mut self, next: u8, cx: &mut Context<Self>) {
+        if next != 0 {
+            if self.os == 0 {
+                self.previous_status = Some(self.status);
+            }
+            self.status = 1;
+        } else if self.os != 0 {
+            if let Some(previous) = self.previous_status.take() {
+                self.status = previous;
+            }
+        }
+        self.os = next;
+        self.filter(cx);
+    }
+
+    pub(crate) fn sync_drive_filter_visibility(&mut self, cx: &mut Context<Self>) {
+        if !self.show_drive_filter() && self.os != 0 {
+            self.select_os_filter(0, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_linux_compatibility_visibility(&mut self, cx: &mut Context<Self>) {
+        if self.show_linux_compatibility() {
+            compatibility::load_cached(self, cx);
+        } else if self.verification.is_some() {
+            self.verification = None;
+        }
+        if let Some(page) = &self.details {
+            page.update(cx, |page, cx| page.update_compatibility(self, cx));
+        }
+        self.filter(cx);
     }
 
     pub(crate) fn active_games(&self) -> &[Game] {
@@ -377,11 +436,18 @@ impl Launcher {
             cx.notify();
             return;
         }
-        let request_key = (query.clone(), targets.clone());
+        let mode = self.access;
+        let request_key = (mode, query.clone(), targets.clone());
         if self.store_search_key.as_ref() == Some(&request_key)
             && (self.store_loading || !self.store_games.is_empty() || self.store_error.is_some())
         {
             return;
+        }
+        if self.store_search_key.as_ref().is_some_and(|(m, _, _)| *m != mode) {
+            self.store_games.clear();
+            self.store_listings.clear();
+            self.matching_games.clear();
+            self.visible.clear();
         }
         self.store_search_key = Some(request_key.clone());
         self.store_loading = true;
@@ -395,7 +461,13 @@ impl Launcher {
             let search_targets = targets.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { backend.search_stores(&search_query, &search_targets) })
+                .spawn(async move {
+                    if mode == 4 {
+                        backend.search_discounts(&search_query, &search_targets)
+                    } else {
+                        backend.search_stores(&search_query, &search_targets)
+                    }
+                })
                 .await;
             this.update(cx, |this, cx| {
                 if this.store_search_key.as_ref() != Some(&request_key) {
@@ -496,7 +568,13 @@ impl Launcher {
             self.host,
         );
         if self.active_verification().is_some() {
-            library::sort_matches(&mut matches, &self.games, self.host, |_| false);
+            library::sort_matches(
+                &mut matches,
+                &self.games,
+                self.library_scope(),
+                self.host,
+                |_| false,
+            );
         }
         matches
     }
@@ -513,8 +591,12 @@ impl Launcher {
             if self.active_verification().is_none()
                 && self.rows.logical_scroll_top().item_ix > 0
             {
-                let visible =
-                    library::merge_visible_preserving_order(&self.visible, &self.matching_games);
+                let scope = self.library_scope();
+                let visible = library::merge_visible_preserving_order(
+                    &self.visible,
+                    &self.matching_games,
+                    |index| self.games[index].installed(scope, self.host) != 0,
+                );
                 self.apply_visible_matches(visible);
             } else {
                 self.update_visible_matches();
@@ -524,11 +606,13 @@ impl Launcher {
     }
 
     fn active_verification(&self) -> Option<CompatibilityBadge> {
-        self.verification.filter(|_| self.host == Os::Linux)
+        self.verification
+            .filter(|_| self.show_linux_compatibility())
     }
 
     fn sorted_matches(&self) -> Vec<usize> {
         let selected = self.active_verification();
+        let show_compat = self.show_linux_compatibility();
         if self.in_store_mode() {
             return self
                 .matching_games
@@ -538,7 +622,7 @@ impl Launcher {
                     selected.is_none_or(|badge| {
                         self.store_games
                             .get(i)
-                            .is_some_and(|g| self.compatibility.matches_badge(g, self.host, badge))
+                            .is_some_and(|g| self.compatibility.matches_badge(g, show_compat, badge))
                     })
                 })
                 .collect();
@@ -549,13 +633,20 @@ impl Launcher {
             .copied()
             .filter(|&i| {
                 selected.is_none_or(|badge| {
-                    self.compatibility.matches_badge(&self.games[i], self.host, badge)
+                    self.compatibility.matches_badge(&self.games[i], show_compat, badge)
                 })
             })
             .collect();
-        library::sort_matches(&mut visible, &self.games, self.host, |game| {
-            self.compatibility.matches_badge(game, self.host, CompatibilityBadge::Tick)
-        });
+        library::sort_matches(
+            &mut visible,
+            &self.games,
+            self.library_scope(),
+            self.host,
+            |game| {
+                self.compatibility
+                    .matches_badge(game, show_compat, CompatibilityBadge::Tick)
+            },
+        );
         visible
     }
 
@@ -732,7 +823,8 @@ impl Launcher {
                 }
             });
         let duplicate_systems = g.duplicate_systems(self.host);
-        let compatibility_icon = self.compatibility.card_badge(g, self.host);
+        let show_compat = self.show_linux_compatibility();
+        let compatibility_icon = self.compatibility.card_badge(g, show_compat);
         let key = g.key.clone();
         let uninstall_key = key.clone();
         let modded_key = key.clone();
@@ -851,7 +943,7 @@ impl Launcher {
                         .unwrap_or(STORES[g.store]);
                     let compat = self
                         .compatibility
-                        .status(&offer.game, &offer.game.title, self.host)
+                        .status(&offer.game, &offer.game.title, show_compat)
                         .and_then(|status| Some((status.badge?, status.label)));
                     let discount = offer
                         .price
@@ -1407,7 +1499,8 @@ impl Render for Launcher {
             os: self.os,
             access: self.access,
             verification: self.verification,
-            show_verification: self.host == Os::Linux,
+            show_verification: self.show_linux_compatibility(),
+            show_drives: self.show_drive_filter(),
             query: self.query.clone(),
             menu: self.menu,
             syncing: self.syncing,
@@ -1681,11 +1774,16 @@ impl Render for Launcher {
                 |d| {
                     let xbox = self.store.is_some_and(|index| STORES[index] == "xbox");
                     let store_mode = self.in_store_mode();
+                    let discounts_mode = self.in_discounts_mode();
                     let no_enabled_stores = store_mode && self.store_search_targets().is_empty();
                     let title = if checking_verification {
                         "Checking game compatibility…"
                     } else if no_enabled_stores {
                         "No platforms enabled"
+                    } else if discounts_mode && self.store_error.is_some() {
+                        "Could not load discounts"
+                    } else if discounts_mode {
+                        "No discounts found"
                     } else if store_mode && self.store_error.is_some() {
                         "Could not search stores"
                     } else if store_mode {
@@ -1705,6 +1803,8 @@ impl Render for Launcher {
                         Some("Enable at least one platform in Settings → Providers.")
                     } else if store_mode && self.store_error.is_some() {
                         Some("Check your network connection or try a different search.")
+                    } else if discounts_mode {
+                        Some("Try a different search term or check back later.")
                     } else if store_mode {
                         Some("Try a different search term or enable more providers.")
                     } else if self.load_error.is_some() {

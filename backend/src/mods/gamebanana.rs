@@ -559,6 +559,7 @@ fn gamebanana_compatibility(value: &Value) -> Vec<crate::details::ModCompatibili
             notes: String::new(),
             url,
             mod_id,
+            cover: None,
         });
     }
     if items.is_empty() {
@@ -567,7 +568,6 @@ fn gamebanana_compatibility(value: &Value) -> Vec<crate::details::ModCompatibili
         vec![ModCompatibilityGroup {
             kind: ModCompatibilityKind::Required,
             title: "Required".into(),
-            note: String::new(),
             items,
         }]
     }

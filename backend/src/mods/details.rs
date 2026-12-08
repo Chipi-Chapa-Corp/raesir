@@ -34,9 +34,19 @@ impl Manager {
             .ok_or("This mod is no longer listed on Thunderstore")?;
         let (owner, name) = id.split_once('-').ok_or("Invalid mod identifier")?;
         let page = format!("https://thunderstore.io/c/{slug}/p/{owner}/{name}/");
-        self.thunderstore_like_details(game, slug, id, id, "https://thunderstore.io", page, &package)
+        self.thunderstore_like_details(
+            game,
+            slug,
+            id,
+            id,
+            "https://thunderstore.io",
+            page,
+            &package,
+            Some(&index),
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn thunderstore_like_details(
         &self,
         game: &LibraryGame,
@@ -46,6 +56,7 @@ impl Manager {
         host: &str,
         page: String,
         package: &thunderstore_engine::models::Package,
+        index: Option<&PackageIndex>,
     ) -> Result<Details, String> {
         let version = package
             .latest_version()
@@ -128,7 +139,7 @@ impl Manager {
             .iter()
             .filter_map(|version| version.downloads.map(u64::from))
             .reduce(|total, count| total.saturating_add(count));
-        let compatibility = thunderstore_compatibility(slug, host, package);
+        let compatibility = thunderstore_compatibility(slug, host, package, index);
         Ok(Details {
             key: format!("{}:{key_id}", game.key),
             title: name.replace('_', " "),
@@ -158,6 +169,7 @@ fn thunderstore_compatibility(
     slug: &str,
     host: &str,
     package: &thunderstore_engine::models::Package,
+    index: Option<&PackageIndex>,
 ) -> Vec<crate::details::ModCompatibilityGroup> {
     use crate::details::{ModCompatibilityGroup, ModCompatibilityItem, ModCompatibilityKind};
     let Some(version) = package.latest_version() else {
@@ -184,6 +196,10 @@ fn thunderstore_compatibility(
                 crate::catalog::encode(name)
             ))
         };
+        let cover = index
+            .and_then(|idx| idx.get_package_by_full_name(&full_name))
+            .and_then(|pkg| pkg.latest_version().and_then(|ver| ver.icon.clone()))
+            .filter(|url| crate::details::safe_url(url));
         items.push(ModCompatibilityItem {
             name: name.replace('_', " "),
             author: owner.into(),
@@ -191,6 +207,7 @@ fn thunderstore_compatibility(
             notes: String::new(),
             url,
             mod_id: Some(full_name),
+            cover,
         });
     }
     if items.is_empty() {
@@ -199,7 +216,6 @@ fn thunderstore_compatibility(
         vec![ModCompatibilityGroup {
             kind: ModCompatibilityKind::Required,
             title: "Required".into(),
-            note: "Installed automatically when installing this mod.".into(),
             items,
         }]
     }
@@ -230,7 +246,7 @@ mod tests {
             }]
         }))
         .unwrap();
-        let groups = thunderstore_compatibility("valheim", "https://thunderstore.io", &pkg);
+        let groups = thunderstore_compatibility("valheim", "https://thunderstore.io", &pkg, None);
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].items.len(), 2);
         assert_eq!(

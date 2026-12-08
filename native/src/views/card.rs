@@ -153,6 +153,28 @@ fn placeholder_content(
         )
 }
 
+fn title_text(title: &str, dimmed: bool, color_t: Option<f32>) -> Div {
+    let color = match (dimmed, color_t) {
+        (true, Some(t)) => lerp_rgb(0xa9b5b0, 0xe0eae4, t),
+        (true, None) => rgb(0xa9b5b0),
+        (false, _) => rgb(0xe0eae4),
+    };
+    div()
+        .w_full()
+        .min_w_0()
+        .text_center()
+        .whitespace_normal()
+        .line_clamp(2)
+        .text_ellipsis()
+        .line_height(rems(1.45))
+        .text_size(rems(CARD_TITLE_FONT_SIZE))
+        .text_color(color)
+        .when(dimmed && color_t.is_none(), |d| {
+            d.group_hover(HOVER_GROUP, |s| s.text_color(rgb(0xe0eae4)))
+        })
+        .child(title_breaks(title))
+}
+
 impl ArtworkCard {
     pub fn height(width: f32, ratio: f32, zoom: f32, show_title: bool) -> f32 {
         card_height(width, ratio, zoom, show_title)
@@ -192,15 +214,23 @@ impl ArtworkCard {
             "game-buttons-symbolic"
         };
 
-        if !show_title_band && let Some(warped) = self.warped {
+        if let Some(warped) = self.warped {
             let tl = warped.top_left;
+            let bl = warped.bottom_left;
             let br = warped.bottom_right;
             let scale = self.tilt.map_or(1., |t| t.scale());
             let color_t = self.tilt.map_or(1., |t| t.color);
             let content_w = self.width * scale;
             let content_h = art_height * scale;
             let action_right = (self.width - br.x + zoom * 0.55).max(-warped.pad_x);
-            let action_bottom = (art_height - br.y + zoom * 0.55).max(-warped.pad_y);
+            let action_bottom = (total_height - br.y
+                + zoom * 0.55
+                + if show_title_band {
+                    zoom * CARD_TITLE_HEIGHT * scale
+                } else {
+                    0.
+                })
+            .max(-warped.pad_y);
             return div()
                 .relative()
                 .w(px(self.width))
@@ -215,7 +245,7 @@ impl ArtworkCard {
                         .left(px(-warped.pad_x))
                         .top(px(-warped.pad_y))
                         .w(px(self.width + warped.pad_x * 2.))
-                        .h(px(art_height + warped.pad_y * 2.))
+                        .h(px(total_height + warped.pad_y * 2.))
                         .child(img(warped.image).size_full()),
                 )
                 .when(!has_cover, |d| {
@@ -232,6 +262,28 @@ impl ArtworkCard {
                                 self.dimmed,
                                 Some(color_t),
                             )),
+                    )
+                })
+                .when(show_title_band, |d| {
+                    let band_h = zoom * CARD_TITLE_HEIGHT;
+                    let v_band = 1. - band_h / total_height;
+                    let bottom_mid_x = (bl.x + br.x) * 0.5;
+                    let bottom_mid_y = (bl.y + br.y) * 0.5;
+                    let band_cx = warped.center.x + (bottom_mid_x - warped.center.x) * v_band;
+                    let band_cy = warped.center.y + (bottom_mid_y - warped.center.y) * v_band;
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(band_cx - self.width * 0.5))
+                            .top(px(band_cy - band_h * 0.5))
+                            .w(px(self.width))
+                            .h(px(band_h))
+                            .pt(px(overlap * 0.5))
+                            .px(rems(0.65))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(title_text(&self.title, self.dimmed, Some(color_t))),
                     )
                 })
                 .when_some(badges, |d, badges| {
@@ -258,19 +310,7 @@ impl ArtworkCard {
                 });
         }
 
-        let (scale, pull_x, pull_y) = self
-            .tilt
-            .map_or((1., 0., 0.), |t| {
-                let (px, py) = t.pull();
-                (t.scale(), px, py)
-            });
-        let scaled_width = self.width * scale;
-        let scaled_total_height = total_height * scale;
-        let scaled_art_height = art_height * scale;
-        let dx = (self.width - scaled_width) * 0.5 + pull_x;
-        let dy = (total_height - scaled_total_height) * 0.5 + pull_y;
-
-        let art = artwork(scaled_art_height, show_title_band)
+        let art = artwork(art_height, show_title_band)
             .id(poster_id)
             .when_some(self.cover.clone(), |d, poster| {
                 let cover = |poster| {
@@ -333,7 +373,7 @@ impl ArtworkCard {
                 d.child(
                     actions
                         .absolute()
-                        .bottom(px(zoom * 0.55 + overlap * scale))
+                        .bottom(px(zoom * 0.55 + overlap))
                         .right(rems(0.55))
                         .flex()
                         .items_center()
@@ -341,31 +381,14 @@ impl ArtworkCard {
                 )
             });
 
-        let card_body = frame(scaled_width, has_cover)
-            .h(px(scaled_total_height))
+        let card_body = frame(self.width, has_cover)
+            .h(px(total_height))
             .child(art)
             .when(show_title_band, |d| {
                 d.child(
-                    title_band(overlap * scale).px(rems(0.65)).child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_center()
-                            .whitespace_normal()
-                            .line_clamp(2)
-                            .text_ellipsis()
-                            .line_height(rems(1.45))
-                            .text_size(rems(CARD_TITLE_FONT_SIZE))
-                            .text_color(if self.dimmed {
-                                rgb(0xa9b5b0)
-                            } else {
-                                rgb(0xe0eae4)
-                            })
-                            .when(self.dimmed, |d| {
-                                d.group_hover(HOVER_GROUP, |s| s.text_color(rgb(0xe0eae4)))
-                            })
-                            .child(title_breaks(&self.title)),
-                    ),
+                    title_band(overlap)
+                        .px(rems(0.65))
+                        .child(title_text(&self.title, self.dimmed, None)),
                 )
             });
 
@@ -376,11 +399,7 @@ impl ArtworkCard {
             .flex_none()
             .group(HOVER_GROUP)
             .cursor_pointer()
-            .child(if self.tilt.is_some() {
-                card_body.absolute().left(px(dx)).top(px(dy))
-            } else {
-                card_body
-            })
+            .child(card_body)
     }
 
     pub fn skeleton(width: f32, ratio: f32, show_title: bool) -> Div {
