@@ -346,6 +346,38 @@ impl Launcher {
         }
     }
 
+    fn focus_search_from_shortcut(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.closing
+            || self.confirm.is_some()
+            || self.eac_modal.is_some()
+            || self.providers_open
+            || is_text_input_focused(window)
+        {
+            return false;
+        }
+        if let Some(mods) = &self.mods {
+            let focused =
+                mods.update(cx, |mods, cx| mods.focus_search_from_shortcut(window, cx));
+            if focused && self.menu {
+                self.menu = false;
+                cx.notify();
+            }
+            return focused;
+        }
+        if self.details.is_some() || self.search.focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        self.menu = false;
+        self.game_menu = None;
+        window.focus(&self.search.focus_handle(cx), cx);
+        cx.notify();
+        true
+    }
+
     fn store_search_targets(&self) -> Vec<String> {
         if let Some(store) = self.store {
             vec![STORES[store].to_owned()]
@@ -1627,6 +1659,11 @@ impl Render for Launcher {
                     cx.notify();
                     return;
                 }
+                if is_search_shortcut_key(key) && this.focus_search_from_shortcut(window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    return;
+                }
                 if key.key == "escape" {
                     if this.confirm.take().is_some() {
                         cx.stop_propagation();
@@ -1814,6 +1851,25 @@ impl Render for Launcher {
     }
 }
 
+fn is_search_shortcut_key(key: &Keystroke) -> bool {
+    !key.modifiers.control
+        && !key.modifiers.alt
+        && !key.modifiers.platform
+        && !key.modifiers.function
+        && (key.key_char.as_deref() == Some("/")
+            || (key.key_char.is_none() && !key.modifiers.shift && key.key == "/"))
+}
+
+fn has_text_input_context(contexts: &[KeyContext]) -> bool {
+    contexts
+        .iter()
+        .any(|context| context.contains(DEFAULT_INPUT_CONTEXT))
+}
+
+fn is_text_input_focused(window: &Window) -> bool {
+    has_text_input_context(&window.context_stack())
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 3 && args[1] == "--download-worker" {
@@ -1934,5 +1990,85 @@ fn main() {
         });
     if let Err(error) = backend.shutdown() {
         eprintln!("{error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_INPUT_CONTEXT, has_text_input_context, is_search_shortcut_key};
+    use gpui::{KeyContext, Keystroke, Modifiers};
+
+    #[test]
+    fn search_shortcut_matches_unmodified_and_layout_shifted_slash() {
+        let plain = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "/".into(),
+            key_char: Some("/".into()),
+        };
+        assert!(is_search_shortcut_key(&plain));
+
+        let synthetic = Keystroke::parse("/").expect("valid slash keystroke");
+        assert!(is_search_shortcut_key(&synthetic));
+
+        let shifted_layout = Keystroke {
+            modifiers: Modifiers::shift(),
+            key: "7".into(),
+            key_char: Some("/".into()),
+        };
+        assert!(is_search_shortcut_key(&shifted_layout));
+
+        let numpad = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "divide".into(),
+            key_char: Some("/".into()),
+        };
+        assert!(is_search_shortcut_key(&numpad));
+    }
+
+    #[test]
+    fn search_shortcut_ignores_question_mark_and_modified_or_other_keys() {
+        let question = Keystroke {
+            modifiers: Modifiers::shift(),
+            key: "?".into(),
+            key_char: Some("?".into()),
+        };
+        assert!(!is_search_shortcut_key(&question));
+
+        let shifted_without_char = Keystroke {
+            modifiers: Modifiers::shift(),
+            key: "/".into(),
+            key_char: None,
+        };
+        assert!(!is_search_shortcut_key(&shifted_without_char));
+
+        for modifiers in [
+            Modifiers::control(),
+            Modifiers::alt(),
+            Modifiers::command(),
+            Modifiers::function(),
+        ] {
+            let modified = Keystroke {
+                modifiers,
+                key: "/".into(),
+                key_char: Some("/".into()),
+            };
+            assert!(!is_search_shortcut_key(&modified));
+        }
+
+        let letter = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "f".into(),
+            key_char: Some("f".into()),
+        };
+        assert!(!is_search_shortcut_key(&letter));
+    }
+
+    #[test]
+    fn text_input_context_detection_matches_editable_text_stack() {
+        let other = KeyContext::parse("Launcher").expect("valid context");
+        let input = KeyContext::parse(DEFAULT_INPUT_CONTEXT).expect("valid input context");
+        assert!(!has_text_input_context(&[]));
+        assert!(!has_text_input_context(std::slice::from_ref(&other)));
+        assert!(has_text_input_context(&[other, input]));
     }
 }
