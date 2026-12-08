@@ -10,6 +10,30 @@ impl Launcher {
     pub fn start(&mut self, cx: &mut Context<Self>) {
         crate::compatibility::load_cached(self, cx);
         let backend = self.backend.clone();
+        let startup_backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let startup_notice = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = startup_backend.run_scheduled_backup_if_due();
+                    match startup_backend.resume_interrupted_move() {
+                        Some(Ok((title, _))) => Some((format!("Finished moving {title}."), true)),
+                        Some(Err(err)) => Some((err, false)),
+                        None => None,
+                    }
+                })
+                .await;
+            if let Some((message, rescan)) = startup_notice {
+                this.update(cx, |this, cx| {
+                    this.notice(message, cx);
+                    if rescan {
+                        this.start_refresh(false, cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let cached = cx
                 .background_executor()
@@ -487,6 +511,20 @@ impl Launcher {
             self.quit_running_game(key, cx);
             return;
         }
+        if kind == "saves" {
+            self.open_game_saves(&key, cx);
+            return;
+        }
+        if kind == "move" {
+            self.game_menu = None;
+            self.choose_move_destination(key, cx);
+            return;
+        }
+        if kind == "verify" {
+            self.game_menu = None;
+            self.start_verify_game(key, cx);
+            return;
+        }
         if self.pending_action.is_some() {
             return;
         }
@@ -535,6 +573,8 @@ impl Launcher {
                     game: game.clone(),
                     activity: crate::game_activity::Activity::Starting(std::time::Instant::now()),
                     started_by_raesir: None,
+                    started_at: None,
+                    started_instant: None,
                 },
             );
             self.refresh_game_activity(cx);
@@ -669,6 +709,102 @@ impl Launcher {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn choose_move_destination(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(game) = self.games.iter().find(|g| g.source.key == key) else {
+            return;
+        };
+        let source = game.source.clone();
+        let title = game.title.clone();
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(format!("Choose destination folder for {title}").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            let Some(target_parent) = paths.into_iter().next() else {
+                return;
+            };
+            let Some(backend) = this
+                .update(cx, |this, cx| {
+                    this.download_failures_dismissed.remove(&key);
+                    let mut initial = raesir_backend::steam_control::Progress::starting(
+                        raesir_backend::steam_control::Operation::Move,
+                    );
+                    initial.controllable = false;
+                    initial.phase = raesir_backend::steam_control::Phase::Downloading;
+                    initial.percent = Some(0);
+                    initial.detail = Some("Preparing move…".into());
+                    this.download_operations.insert(key.clone(), initial);
+                    this.update_download_details(cx);
+                    this.watch_downloads(cx);
+                    cx.notify();
+                    this.backend.clone()
+                })
+                .ok()
+            else {
+                return;
+            };
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { backend.run_move_game(&source, &target_parent) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.set_download_progress(this.backend.current_download_progress(), cx);
+                match outcome {
+                    Ok(_) => {
+                        this.notice(format!("Moved {title}."), cx);
+                        this.start_refresh(false, cx);
+                    }
+                    Err(err) => this.notice(err, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn start_verify_game(&mut self, key: String, cx: &mut Context<Self>) {
+        let Some(game) = self.games.iter().find(|g| g.source.key == key) else {
+            return;
+        };
+        let source = game.source.clone();
+        let title = game.title.clone();
+        self.download_failures_dismissed.remove(&key);
+        let mut initial = raesir_backend::steam_control::Progress::starting(
+            raesir_backend::steam_control::Operation::Verify,
+        );
+        initial.controllable = false;
+        initial.phase = raesir_backend::steam_control::Phase::Downloading;
+        initial.percent = Some(0);
+        initial.detail = Some("Verifying files…".into());
+        self.download_operations.insert(key.clone(), initial);
+        self.update_download_details(cx);
+        self.watch_downloads(cx);
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { backend.run_verify_game(&source) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.set_download_progress(this.backend.current_download_progress(), cx);
+                match outcome {
+                    Ok(msg) => this.notice(format!("{title}: {msg}"), cx),
+                    Err(err) => this.notice(format!("{title}: {err}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn update_download_details(&self, cx: &mut Context<Self>) {

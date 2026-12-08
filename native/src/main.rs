@@ -31,6 +31,9 @@ mod library;
 mod nexus_account;
 mod providers_ui;
 mod recent;
+mod saves_ui;
+mod storage_ui;
+mod sync_ui;
 mod video;
 mod views;
 use header::{Header, HeaderState, action_button, pill};
@@ -91,6 +94,10 @@ struct Launcher {
     )>,
     eac_modal: Option<eac_ui::EacModalState>,
     eac_task: Option<Task<()>>,
+    saves_modal: Option<saves_ui::SavesModalState>,
+    sync_modal: Option<sync_ui::SyncModalState>,
+    storage_modal: Option<storage_ui::StorageModalState>,
+    periodic_saves: HashMap<String, raesir_backend::saves::periodic::PeriodicBackups>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -250,6 +257,10 @@ impl Launcher {
             provider_task: None,
             eac_modal: None,
             eac_task: None,
+            saves_modal: None,
+            sync_modal: None,
+            storage_modal: None,
+            periodic_saves: HashMap::new(),
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -611,6 +622,9 @@ impl Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.saves_modal.is_some()
+            || self.sync_modal.is_some()
+            || self.storage_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1446,6 +1460,9 @@ impl Render for Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.saves_modal.is_some()
+            || self.sync_modal.is_some()
+            || self.storage_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1556,6 +1573,21 @@ impl Render for Launcher {
                     cx.stop_propagation();
                     return;
                 }
+                if this.saves_modal.is_some() {
+                    this.close_game_saves(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.sync_modal.is_some() {
+                    this.close_sync_modal(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.storage_modal.is_some() {
+                    this.close_storage_modal(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.providers_open {
                     this.providers_open = false;
                     cx.stop_propagation();
@@ -1631,6 +1663,21 @@ impl Render for Launcher {
                     if this.confirm.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
+                        return;
+                    }
+                    if this.saves_modal.is_some() {
+                        this.close_game_saves(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.sync_modal.is_some() {
+                        this.close_sync_modal(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.storage_modal.is_some() {
+                        this.close_storage_modal(cx);
+                        cx.stop_propagation();
                         return;
                     }
                     if this.mods.is_some() && (this.menu || this.downloads_open) {
@@ -1769,6 +1816,15 @@ impl Render for Launcher {
             .when(self.providers_open, |d| d.child(self.providers_modal(cx)))
             .when(self.eac_modal.is_some(), |d| {
                 d.child(self.eac_modal_view(cx))
+            })
+            .when(self.saves_modal.is_some(), |d| {
+                d.child(self.saves_modal_view(cx))
+            })
+            .when(self.sync_modal.is_some(), |d| {
+                d.child(self.sync_modal_view(cx))
+            })
+            .when(self.storage_modal.is_some(), |d| {
+                d.child(self.storage_modal_view(cx))
             })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))

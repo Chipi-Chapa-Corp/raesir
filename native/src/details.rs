@@ -1638,6 +1638,21 @@ impl DetailsPage {
                 }),
             );
         }
+        let saves_owner = self.owner.clone();
+        let saves_key = self.game.key.clone();
+        let show_saves =
+            raesir_backend::catalog::local(&self.game.installations) || self.game.in_library;
+        if show_saves {
+            actions = actions.child(
+                action_button("details-saves", "installed", "Saves…")
+                    .size(rems(3.3))
+                    .on_click(move |_, _, cx| {
+                        saves_owner
+                            .update(cx, |this, cx| this.open_game_saves(&saves_key, cx))
+                            .ok();
+                    }),
+            );
+        }
         let uninstall_owner = self.owner.clone();
         let uninstall_key = self.game.key.clone();
         let show_uninstall = raesir_backend::catalog::local(&self.game.installations)
@@ -1721,7 +1736,7 @@ impl DetailsPage {
         meta = meta
             .child(title)
             .when(
-                show_mods || show_folder || show_primary || show_modded || show_uninstall,
+                show_mods || show_folder || show_primary || show_modded || show_saves || show_uninstall,
                 |d| d.child(actions),
             )
             .when_some(action_error, |d, error| {

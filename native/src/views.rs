@@ -146,7 +146,11 @@ pub(crate) fn switch_pill(enabled: bool) -> Div {
         }))
 }
 
-fn setting_switch(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+pub(crate) fn setting_switch(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -532,6 +536,42 @@ impl Launcher {
                     cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
                     cx.notify();
                 })))
+            .child(setting_switch("backup-saves-setting", "Backup saves", self.backend.save_settings().enabled)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let backend = this.backend.clone();
+                    let mut settings = backend.save_settings();
+                    settings.enabled = !settings.enabled;
+                    let _ = backend.set_save_settings(&settings);
+                    cx.notify();
+                })))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Sync & Backups")
+                    .child(
+                        text_button("configure-sync-setting", "Configure").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.open_sync_modal(cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Storage")
+                    .child(
+                        text_button("inspect-storage-setting", "Inspect").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.open_storage_modal(cx);
+                            }),
+                        ),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -608,6 +648,21 @@ impl Launcher {
                 !busy
                     && self.library_scope() != 2
                     && raesir_backend::actions::can_install(&game.source),
+            ),
+            (
+                "saves",
+                "Saves…",
+                self.library_scope() != 2 && (local || game.source.in_library),
+            ),
+            (
+                "move",
+                "Move install…",
+                local && !busy && raesir_backend::moves::can_move(&game.source),
+            ),
+            (
+                "verify",
+                "Verify files",
+                local && !busy && raesir_backend::moves::can_verify(&game.source),
             ),
             ("store", "View in store", game.source.store_page.is_some()),
             (

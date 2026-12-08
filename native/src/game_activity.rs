@@ -29,6 +29,8 @@ pub(crate) struct GameSession {
     // Set after dispatch. A failed process lookup or a game that was already
     // running cannot trigger an automatic exit.
     pub started_by_raesir: Option<bool>,
+    pub started_at: Option<String>,
+    pub started_instant: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -274,6 +276,8 @@ impl Launcher {
                     let mut changed = false;
                     let mut game_stopped = false;
                     let mut to_quit = Vec::new();
+                    let mut newly_running = Vec::new();
+                    let mut finished_sessions = Vec::new();
                     for previous in tracked {
                         let key = &previous.game.key;
                         let Some(current) = this.game_activity.get_mut(key) else {
@@ -298,6 +302,14 @@ impl Launcher {
                         match transition {
                             Transition::Unchanged => {}
                             Transition::Update(next) => {
+                                if matches!(previous.activity, Activity::Starting(_))
+                                    && matches!(next, Activity::Running(_))
+                                {
+                                    current.started_at =
+                                        Some(raesir_backend::util::rfc3339_now());
+                                    current.started_instant = Some(now);
+                                    newly_running.push(current.game.clone());
+                                }
                                 current.activity = next;
                                 changed = true;
                             }
@@ -305,12 +317,17 @@ impl Launcher {
                                 to_quit.push((key.clone(), processes));
                             }
                             Transition::Clear(message) => {
-                                game_stopped |= previous.started_by_raesir == Some(true)
-                                    && matches!(
-                                        previous.activity,
-                                        Activity::Running(_) | Activity::Quitting(..)
-                                    );
-                                this.game_activity.remove(key);
+                                let was_running = matches!(
+                                    previous.activity,
+                                    Activity::Running(_) | Activity::Quitting(..)
+                                );
+                                game_stopped |=
+                                    previous.started_by_raesir == Some(true) && was_running;
+                                if let Some(removed) = this.game_activity.remove(key)
+                                    && was_running
+                                {
+                                    finished_sessions.push(removed);
+                                }
                                 changed = true;
                                 if let Some(message) = message {
                                     this.notice(message.into(), cx);
@@ -322,6 +339,12 @@ impl Launcher {
                                 this.notice(message.into(), cx);
                             }
                         }
+                    }
+                    for game in newly_running {
+                        this.start_periodic_save_backup(game);
+                    }
+                    for session in finished_sessions {
+                        this.on_game_session_ended(session, cx);
                     }
                     for (key, processes) in to_quit {
                         this.dispatch_quit_processes(key, processes, cx);
@@ -380,6 +403,68 @@ impl Launcher {
             }
             Activity::CancellingStart(_) | Activity::Quitting(_, _) => {}
         }
+    }
+
+    fn start_periodic_save_backup(&mut self, game: Arc<LibraryGame>) {
+        let settings = self.backend.save_settings();
+        let Some(interval) = settings.periodic_interval() else {
+            return;
+        };
+        let key = game.key.clone();
+        let backend = self.backend.clone();
+        let handle_game = game.clone();
+        if let Ok(periodic) =
+            raesir_backend::saves::periodic::PeriodicBackups::start(&game.id, interval, move || {
+                let current = backend.save_settings();
+                let next = current.periodic_interval()?;
+                let _ = backend.backup_game_saves(&handle_game, false);
+                Some(next)
+            })
+        {
+            self.periodic_saves.insert(key, periodic);
+        }
+    }
+
+    fn on_game_session_ended(&mut self, session: GameSession, cx: &mut Context<Self>) {
+        let periodic = self.periodic_saves.remove(&session.game.key);
+        let backend = self.backend.clone();
+        let game = session.game.clone();
+        let started_at = session.started_at;
+        let duration_seconds = session
+            .started_instant
+            .map(|t| t.elapsed().as_secs())
+            .unwrap_or(0);
+        let ended_at = raesir_backend::util::rfc3339_now();
+        cx.spawn(async move |this, cx| {
+            let notice = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(periodic) = periodic {
+                        periodic.finish();
+                    }
+                    if let Some(started) = started_at
+                        && duration_seconds > 0
+                    {
+                        backend.record_game_session(&game, &started, &ended_at, duration_seconds);
+                    }
+                    let settings = backend.save_settings();
+                    if settings.enabled {
+                        let outcome = backend.backup_game_saves(&game, true);
+                        if let Some(err) = outcome.error {
+                            return Some(format!("Save backup failed for {}: {err}", game.title));
+                        }
+                        if outcome.ran && outcome.total_games > 0 {
+                            return Some(format!("Backed up saves for {}", game.title));
+                        }
+                    }
+                    None
+                })
+                .await;
+            if let Some(message) = notice {
+                this.update(cx, |this, cx| this.notice(message, cx)).ok();
+            }
+        })
+        .detach();
     }
 
     fn dispatch_quit_processes(
