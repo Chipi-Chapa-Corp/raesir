@@ -163,7 +163,8 @@ struct Launcher {
     frame_pending: bool,
     row_height: f32,
     card_tilt: views::CardTilt,
-    console: console::ConsoleState,
+    console_mode: bool,
+    pad_search_open: bool,
     desktop_pad: desktop_pad::DesktopPadState,
     osk: Option<console::osk::OskState>,
     gamepad_family: gamepad::GlyphFamily,
@@ -224,6 +225,7 @@ impl Launcher {
             downloads: None,
             downloads_open: false,
             focused: None,
+            controls_pill: start_console.then_some(gamepad::GlyphFamily::default()),
             zoom,
             viewport: f32::from(window.viewport_size().width),
         };
@@ -357,8 +359,15 @@ impl Launcher {
             frame_pending: false,
             row_height: 0.,
             card_tilt: views::CardTilt::default(),
-            console: console::ConsoleState::new(start_console),
-            desktop_pad: desktop_pad::DesktopPadState::default(),
+            console_mode: start_console,
+            pad_search_open: false,
+            desktop_pad: {
+                let mut pad = desktop_pad::DesktopPadState::default();
+                if start_console {
+                    pad.show();
+                }
+                pad
+            },
             osk: None,
             gamepad_family: gamepad::GlyphFamily::default(),
             gamepad_reader,
@@ -632,6 +641,46 @@ impl Launcher {
         }
     }
 
+    pub(crate) fn toggle_console_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.console_mode = !self.console_mode;
+        if self.console_mode {
+            self.desktop_pad.show();
+        } else {
+            self.osk = None;
+            self.pad_search_open = false;
+            self.desktop_pad.hide();
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pad_search_open = true;
+        window.focus(&self.search.focus_handle(cx), cx);
+        if self.console_mode {
+            let current = self.query.clone();
+            self.open_osk(
+                if self.in_store_mode() {
+                    "Search stores"
+                } else {
+                    "Search games"
+                },
+                console::osk::OskTarget::LibrarySearch,
+                &current,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.osk = None;
+        self.pad_search_open = false;
+        self.search.update(cx, |s, cx| s.emplace("", cx));
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
     pub(crate) fn open_osk(
         &mut self,
         title: &str,
@@ -639,6 +688,9 @@ impl Launcher {
         initial: &str,
         cx: &mut Context<Self>,
     ) {
+        if !self.console_mode {
+            return;
+        }
         self.osk = Some(console::osk::OskState::new(title, target, initial));
         cx.notify();
     }
@@ -677,11 +729,15 @@ impl Launcher {
                 self.osk = None;
                 match target.0 {
                     OskTarget::LibrarySearch => {
+                        self.pad_search_open = false;
                         self.search.update(cx, |s, cx| s.emplace(&text, cx));
                     }
                     OskTarget::ModSearch => {
                         if let Some(mods) = &self.mods {
-                            mods.update(cx, |m, cx| m.set_search_query(&text, cx));
+                            mods.update(cx, |m, cx| {
+                                m.set_search_query(&text, cx);
+                                m.close_pad_search(window, cx);
+                            });
                         }
                     }
                     OskTarget::ModProfileName => {
@@ -700,11 +756,15 @@ impl Launcher {
                 self.osk = None;
                 match target.0 {
                     OskTarget::LibrarySearch => {
+                        self.pad_search_open = false;
                         self.search.update(cx, |s, cx| s.emplace(&target.1, cx));
                     }
                     OskTarget::ModSearch => {
                         if let Some(mods) = &self.mods {
-                            mods.update(cx, |m, cx| m.set_search_query(&target.1, cx));
+                            mods.update(cx, |m, cx| {
+                                m.set_search_query(&target.1, cx);
+                                m.close_pad_search(window, cx);
+                            });
                         }
                     }
                     OskTarget::ModProfileName => {
@@ -730,11 +790,11 @@ impl Launcher {
                 family, plugged, ..
             } => {
                 self.gamepad_family = family;
-                if plugged && self.backend.console_on_connect() && !self.console.active {
-                    self.enter_console_mode(window, cx);
-                } else {
-                    cx.notify();
+                if plugged && self.backend.console_on_connect() && !self.console_mode {
+                    self.console_mode = true;
+                    self.desktop_pad.show();
                 }
+                cx.notify();
             }
             gamepad::PadEvent::Disconnected { remaining } => {
                 self.gamepad_family = remaining.map_or(gamepad::GlyphFamily::Xbox, |(_, f)| f);
@@ -765,7 +825,9 @@ impl Launcher {
         }
         if let Some(mods) = self.mods.clone() {
             let osk_req = mods.update(cx, |m, cx| m.on_pad(pad, window, cx));
-            if let Some(target) = osk_req {
+            if self.console_mode
+                && let Some(target) = osk_req
+            {
                 let (title, initial) = match target {
                     console::osk::OskTarget::ModSearch => {
                         ("Search mods", mods.read(cx).current_query(cx))
@@ -783,11 +845,7 @@ impl Launcher {
             details.update(cx, |page, cx| page.on_pad(pad, window, cx));
             return;
         }
-        if self.console.active {
-            self.on_console_pad(pad, window, cx);
-        } else {
-            self.on_desktop_pad(pad, window, cx);
-        }
+        self.on_desktop_pad(pad, window, cx);
     }
 
     fn reset_rows(&mut self) {
@@ -805,10 +863,6 @@ impl Launcher {
             .div_ceil(self.columns),
             px(self.row_height),
         );
-        if self.console.active {
-            self.sync_console_selection();
-            self.reset_console_rows();
-        }
     }
 
     fn scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1437,12 +1491,11 @@ impl Launcher {
         };
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let move_bounds = bounds.clone();
-        let desktop_focused = !self.console.active
-            && self
-                .desktop_pad
-                .focused_grid()
-                .and_then(|pos| self.visible.get(pos).copied())
-                == Some(i);
+        let desktop_focused = self
+            .desktop_pad
+            .focused_grid()
+            .and_then(|pos| self.visible.get(pos).copied())
+            == Some(i);
         views::ArtworkCard {
             width,
             ratio: CARD_POSTER_RATIO,
@@ -1617,6 +1670,13 @@ impl Render for Launcher {
         }
         let viewport = f32::from(window.viewport_size().width);
         self.viewport_height = f32::from(window.viewport_size().height);
+        let search_focused = self.search.focus_handle(cx).is_focused(window);
+        if !search_focused && self.osk.is_none() && self.pad_search_open {
+            self.pad_search_open = false;
+        }
+        let show_controls_pill = (self.console_mode || self.desktop_pad.visible)
+            && !self.pad_search_open
+            && !search_focused;
         let header_state = HeaderState {
             store: self.store,
             visible_stores: self.backend.visible_stores(),
@@ -1630,9 +1690,8 @@ impl Render for Launcher {
             syncing: self.syncing,
             downloads: self.download_summary(),
             downloads_open: self.downloads_open,
-            focused: (!self.console.active)
-                .then(|| self.active_header_target())
-                .flatten(),
+            focused: self.active_header_target(),
+            controls_pill: show_controls_pill.then_some(self.gamepad_family),
             zoom: self.zoom,
             viewport,
         };
@@ -1771,9 +1830,9 @@ impl Render for Launcher {
                     cx.stop_propagation();
                     return;
                 }
-                if this.console.filter_sheet.take().is_some() {
+                if this.pad_search_open {
+                    this.close_pad_search(window, cx);
                     cx.stop_propagation();
-                    cx.notify();
                     return;
                 }
                 if this.confirm.take().is_some() {
@@ -1864,7 +1923,7 @@ impl Render for Launcher {
                     cx.notify();
                     return;
                 }
-                if this.console.active
+                if this.console_mode
                     && !this.search.focus_handle(cx).is_focused(window)
                     && let Some(pad) = gamepad::pad_from_key(key)
                 {
@@ -1873,6 +1932,11 @@ impl Render for Launcher {
                     return;
                 }
                 if key.key == "escape" {
+                    if this.pad_search_open {
+                        this.close_pad_search(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.confirm.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
@@ -1916,7 +1980,7 @@ impl Render for Launcher {
                 }
             }))
             .on_mouse_move(cx.listener(|this, _, _, cx| {
-                if !this.console.active && this.desktop_pad.visible {
+                if !this.console_mode && this.desktop_pad.visible {
                     this.desktop_pad.hide();
                     if let Some(details) = &this.details {
                         details.update(cx, |d, _| d.clear_pad_focus());
@@ -1927,15 +1991,11 @@ impl Render for Launcher {
                     cx.notify();
                 }
             }))
-            .when(self.details.is_none() && self.mods.is_none() && self.console.active, |d| {
-                d.child(self.render_console(viewport, window, cx))
-            })
-            .when(self.details.is_none() && !self.console.active, |d| {
+            .when(self.details.is_none(), |d| {
                 d.child(scroll_input).child(rows)
             })
             .when(
                 self.details.is_none()
-                    && !self.console.active
                     && !self.starting
                     && self.visible.is_empty()
                     && !(self.in_store_mode() && self.store_loading),
@@ -1987,9 +2047,7 @@ impl Render for Launcher {
                     )
                 },
             )
-            .when(self.details.is_none() && !self.console.active, |d| {
-                d.child(self.header.clone())
-            })
+            .when(self.details.is_none(), |d| d.child(self.header.clone()))
             .when(self.mods.is_none(), |d| {
                 d.when_some(self.details.clone(), |d, page| d.child(page))
             })
@@ -2063,10 +2121,6 @@ impl Render for Launcher {
                     },
                 ))
             })
-            .when(self.console.active && !self.closing && !window.is_fullscreen(), |d| {
-                let hints = self.console_hints(cx);
-                d.child(console::glyphs::hint_pill(self.gamepad_family, &hints))
-            })
             .when(self.closing, |d| {
                 d.child(
                     div()
@@ -2087,11 +2141,7 @@ impl Render for Launcher {
                 d.child(
                     div()
                         .absolute()
-                        .bottom(if self.console.active {
-                            rems(4.3)
-                        } else {
-                            rems(1.5)
-                        })
+                        .bottom(rems(1.5))
                         .left(rems(1.))
                         .right(rems(1.))
                         .flex()

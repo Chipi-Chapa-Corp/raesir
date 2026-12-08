@@ -158,6 +158,7 @@ pub struct ModBrowser {
     rows: Vec<usize>,
     scroll: UniformListScrollHandle,
     pad_focus: Option<usize>,
+    pad_search_open: bool,
     profile_focus: usize,
     columns: usize,
     zoom: f32,
@@ -238,6 +239,7 @@ impl Launcher {
                 rows: Vec::new(),
                 scroll: UniformListScrollHandle::new(),
                 pad_focus: None,
+                pad_search_open: false,
                 profile_focus: 0,
                 columns: 4,
                 zoom,
@@ -258,9 +260,14 @@ impl Launcher {
                 nexus_archive: None,
             }
         });
+        let focus_search = !self.console_mode && !self.desktop_pad.visible;
         page.update(cx, |page, cx| {
             page.load(false, cx);
-            page.focus_search(window, cx);
+            if focus_search {
+                page.focus_search(window, cx);
+            } else {
+                page.pad_focus = Some(0);
+            }
         });
         self.mods = Some(page);
         self.menu = false;
@@ -296,29 +303,13 @@ impl ModBrowser {
         self.profile_name.read(cx).as_str().to_owned()
     }
 
-    pub(crate) fn console_hints(&self) -> Vec<(crate::gamepad::Pad, &'static str)> {
-        use crate::gamepad::Pad;
-        if let Some(details) = &self.details {
-            let _ = details;
-            return vec![(Pad::A, "Select"), (Pad::B, "Back")];
+    pub(crate) fn close_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pad_search_open = false;
+        if let Some(owner) = self.owner.upgrade() {
+            let focus = owner.read(cx).focus.clone();
+            window.focus(&focus, cx);
         }
-        if self.dialog.is_some() {
-            return vec![(Pad::A, "Confirm"), (Pad::Y, "Edit Text"), (Pad::B, "Cancel")];
-        }
-        if self.profiles_open {
-            return vec![
-                (Pad::A, "Activate"),
-                (Pad::X, "New Profile"),
-                (Pad::B, "Close"),
-            ];
-        }
-        vec![
-            (Pad::A, "Details"),
-            (Pad::X, "Install/Remove"),
-            (Pad::Y, "Search"),
-            (Pad::Start, "Profiles"),
-            (Pad::B, "Back"),
-        ]
+        cx.notify();
     }
 
     pub(crate) fn on_pad(
@@ -330,6 +321,11 @@ impl ModBrowser {
         use crate::gamepad::Pad;
         if let Some(details) = self.details.clone() {
             details.update(cx, |page, cx| page.on_pad(pad, window, cx));
+            return None;
+        }
+        if self.pad_search_open && pad == Pad::B {
+            self.set_search_query("", cx);
+            self.close_pad_search(window, cx);
             return None;
         }
         if self.dialog.is_some() {
@@ -442,6 +438,9 @@ impl ModBrowser {
                 }
             }
             Pad::Y => {
+                self.pad_search_open = true;
+                self.focus_search(window, cx);
+                cx.notify();
                 return Some(crate::console::osk::OskTarget::ModSearch);
             }
             Pad::LB | Pad::RB => {
@@ -1808,27 +1807,70 @@ impl ModBrowser {
                         |d| d.child(self.profile_controls(viewport, cx)),
                     ),
             )
-            .child(
-                header::search_field(
-                    "mods-search-pill",
-                    "search-mods",
-                    &self.search,
-                    self.search_size,
-                    "Search mods",
-                    window,
-                    cx,
-                )
-                .on_prepaint(cx.listener(
-                    |this, paint: &InteractivityPrepaint, window, cx| {
-                        let width = paint.bounds.size.width / window.rem_size();
-                        let size = SearchSize::for_width(width);
-                        if this.search_size != size {
-                            this.search_size = size;
-                            cx.notify();
+            .child({
+                let pad_controls = self.owner.upgrade().and_then(|o| {
+                    let owner = o.read(cx);
+                    let search_focused = self.search.focus_handle(cx).is_focused(window);
+                    ((owner.console_mode || owner.desktop_pad.visible)
+                        && !self.pad_search_open
+                        && !search_focused)
+                        .then_some(owner.gamepad_family)
+                });
+                if let Some(family) = pad_controls {
+                    use crate::gamepad::Pad;
+                    let hints: &[(Pad, &'static str)] = &[
+                        (Pad::A, "Details"),
+                        (Pad::X, "Install"),
+                        (Pad::Y, "Search"),
+                        (Pad::B, "Back"),
+                    ];
+                    crate::console::glyphs::controls_pill(
+                        "mods-pad-controls-pill",
+                        family,
+                        hints,
+                        2.9,
+                        28.,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.pad_search_open = true;
+                        this.focus_search(window, cx);
+                        if let Some(owner) = this.owner.upgrade() {
+                            let query = this.current_query(cx);
+                            owner.update(cx, |owner, cx| {
+                                if owner.console_mode {
+                                    owner.open_osk(
+                                        "Search mods",
+                                        crate::console::osk::OskTarget::ModSearch,
+                                        &query,
+                                        cx,
+                                    );
+                                }
+                            });
                         }
-                    },
-                )),
-            )
+                        cx.notify();
+                    }))
+                } else {
+                    header::search_field(
+                        "mods-search-pill",
+                        "search-mods",
+                        &self.search,
+                        self.search_size,
+                        "Search mods",
+                        window,
+                        cx,
+                    )
+                    .on_prepaint(cx.listener(
+                        |this, paint: &InteractivityPrepaint, window, cx| {
+                            let width = paint.bounds.size.width / window.rem_size();
+                            let size = SearchSize::for_width(width);
+                            if this.search_size != size {
+                                this.search_size = size;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                }
+            })
             .child(
                 div()
                     .flex()

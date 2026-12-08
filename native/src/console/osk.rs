@@ -202,17 +202,6 @@ impl OskState {
             },
         })
     }
-
-    pub fn hints() -> &'static [(Pad, &'static str)] {
-        &[
-            (Pad::A, "Type"),
-            (Pad::X, "Delete"),
-            (Pad::Y, "Space"),
-            (Pad::LB, "Shift"),
-            (Pad::Start, "Done"),
-            (Pad::B, "Cancel"),
-        ]
-    }
 }
 
 pub fn render_osk(
@@ -316,7 +305,7 @@ pub fn render_osk(
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom(rems(4.2))
+                .bottom(rems(1.5))
                 .px(rems(1.5))
                 .flex()
                 .justify_center()

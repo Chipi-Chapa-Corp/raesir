@@ -20,6 +20,7 @@ pub struct HeaderState {
     pub downloads: Option<String>,
     pub downloads_open: bool,
     pub focused: Option<crate::desktop_pad::HeaderTarget>,
+    pub controls_pill: Option<crate::gamepad::GlyphFamily>,
     pub zoom: f32,
     pub viewport: f32,
 }
@@ -655,22 +656,59 @@ impl Render for Header {
                                 .when(wide, |d| d.child(self.access())),
                         )
                     })
-                    .child(self.ring(
-                        crate::desktop_pad::HeaderTarget::Search,
-                        search_field(
-                            "search-pill",
-                            "search-games",
-                            &self.search,
-                            SearchSize::for_width(layout.search_width),
-                            if self.state.access == 3 {
-                                "Search stores"
+                    .child(if let Some(family) = self.state.controls_pill {
+                        use crate::gamepad::Pad;
+                        let hints: &[(Pad, &'static str)] = if layout.search_width >= 21. {
+                            if self.state.query.is_empty() {
+                                &[
+                                    (Pad::A, "Open"),
+                                    (Pad::X, "Actions"),
+                                    (Pad::Y, "Search"),
+                                    (Pad::Start, "Settings"),
+                                ]
                             } else {
-                                "Search games"
-                            },
-                            window,
-                            cx,
-                        ),
-                    ))
+                                &[
+                                    (Pad::A, "Open"),
+                                    (Pad::Y, "Search"),
+                                    (Pad::B, "Clear"),
+                                ]
+                            }
+                        } else if layout.search_width >= 14. {
+                            &[(Pad::A, "Open"), (Pad::X, "Actions"), (Pad::Y, "Search")]
+                        } else {
+                            &[(Pad::A, "Open"), (Pad::Y, "Search")]
+                        };
+                        self.ring(
+                            crate::desktop_pad::HeaderTarget::Search,
+                            crate::console::glyphs::controls_pill(
+                                "pad-controls-pill",
+                                family,
+                                hints,
+                                BAR_HEIGHT,
+                                MAX_SEARCH_WIDTH,
+                            ),
+                        )
+                        .on_click(self.listener(|this, _, window, cx| {
+                            this.open_pad_search(window, cx);
+                        }))
+                    } else {
+                        self.ring(
+                            crate::desktop_pad::HeaderTarget::Search,
+                            search_field(
+                                "search-pill",
+                                "search-games",
+                                &self.search,
+                                SearchSize::for_width(layout.search_width),
+                                if self.state.access == 3 {
+                                    "Search stores"
+                                } else {
+                                    "Search games"
+                                },
+                                window,
+                                cx,
+                            ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

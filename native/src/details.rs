@@ -850,49 +850,6 @@ impl DetailsPage {
         self.pad_focus = None;
     }
 
-    pub(crate) fn console_hints(&self) -> Vec<(crate::gamepad::Pad, &'static str)> {
-        use crate::gamepad::Pad;
-        if self.achievements_open {
-            return vec![
-                (Pad::X, "Hidden"),
-                (Pad::ScrollDown, "Scroll"),
-                (Pad::B, "Close"),
-            ];
-        }
-        if self.filter_menu.is_some() {
-            return vec![(Pad::A, "Select"), (Pad::B, "Close")];
-        }
-        if self.player.is_some() {
-            return vec![
-                (Pad::A, "Play/Pause"),
-                (Pad::Left, "Seek"),
-                (Pad::X, "Mute"),
-                (Pad::Y, "Fullscreen"),
-                (Pad::B, if self.fullscreen { "Exit Fullscreen" } else { "Stop" }),
-            ];
-        }
-        match self.pad_focus {
-            Some(DetailsPadFocus::Media) => vec![
-                (Pad::A, "Play Video"),
-                (Pad::Left, "Prev"),
-                (Pad::Right, "Next"),
-                (Pad::B, "Back"),
-            ],
-            Some(DetailsPadFocus::ReviewFilter(_)) => vec![
-                (Pad::A, "Filter"),
-                (Pad::X, "Source"),
-                (Pad::Y, "More"),
-                (Pad::B, "Back"),
-            ],
-            _ => vec![
-                (Pad::A, "Select"),
-                (Pad::LB, "Prev Section"),
-                (Pad::RB, "Next Section"),
-                (Pad::B, "Back"),
-            ],
-        }
-    }
-
     fn details_action_kinds(&self) -> Vec<&'static str> {
         if self.mod_context.is_some() {
             return vec!["mod-toggle", "mod-page"];

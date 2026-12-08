@@ -1,6 +1,6 @@
 use crate::{
     Launcher, STORES,
-    console::{ShelfTab, osk},
+    console::ShelfTab,
     gamepad::Pad,
     library::CompatibilityBadge,
 };
@@ -106,6 +106,16 @@ impl DesktopPadState {
         }
         match self.focus {
             DesktopFocus::Header(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_banner(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Banner(idx) => Some(idx),
             _ => None,
         }
     }
@@ -337,7 +347,7 @@ impl Launcher {
     }
 
     pub(crate) fn settings_item_count(&self) -> usize {
-        let base = 5;
+        let base = 4;
         if raesir_backend::mods::nexus_account::configured() {
             base + 1
         } else {
@@ -550,7 +560,7 @@ impl Launcher {
     pub(crate) fn activate_settings_item(
         &mut self,
         idx: usize,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match idx {
@@ -580,14 +590,10 @@ impl Launcher {
                 cx.notify();
             }
             3 => {
-                self.menu = false;
-                self.toggle_console_mode(window, cx);
-            }
-            4 => {
                 self.open_providers(cx);
                 self.desktop_pad.enter_providers();
             }
-            5 if raesir_backend::mods::nexus_account::configured() => {
+            4 if raesir_backend::mods::nexus_account::configured() => {
                 self.trigger_nexus_account_action(cx);
             }
             _ => {}
@@ -601,16 +607,16 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) {
         self.desktop_pad.show();
+        if self.pad_search_open && pad == Pad::B {
+            self.close_pad_search(window, cx);
+            return;
+        }
         let header_list = header_targets(
             &self.header_state.visible_stores,
             self.header_state.show_verification,
             self.header_state.downloads.is_some(),
         );
-        let banners = self.console_banners();
-        let banner_actions: Vec<_> = banners
-            .iter()
-            .flat_map(|b| b.actions.iter().map(|(_, a)| a.clone()))
-            .collect();
+        let banner_actions = self.banner_actions();
 
         if !matches!(
             self.desktop_pad.focus,
@@ -631,6 +637,8 @@ impl Launcher {
                     if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus {
                         let row = 1 + vis_pos / self.columns.max(1);
                         self.rows.scroll_to_reveal_item(row);
+                    } else {
+                        self.rows.scroll_to_reveal_item(0);
                     }
                     cx.notify();
                 }
@@ -686,18 +694,7 @@ impl Launcher {
                 }
             }
             Pad::Y => {
-                let current = self.query.clone();
-                window.focus(&self.search.focus_handle(cx), cx);
-                self.open_osk(
-                    if self.in_store_mode() {
-                        "Search stores"
-                    } else {
-                        "Search games"
-                    },
-                    osk::OskTarget::LibrarySearch,
-                    &current,
-                    cx,
-                );
+                self.open_pad_search(window, cx);
             }
             Pad::LB | Pad::RB => {
                 let current = ShelfTab::from_filters(self.access, self.status);
@@ -729,7 +726,7 @@ impl Launcher {
                 } else if !matches!(self.desktop_pad.focus, DesktopFocus::Grid(_)) {
                     self.desktop_pad.return_to_grid(self.visible.len());
                     cx.notify();
-                } else {
+                } else if !self.console_mode {
                     self.desktop_pad.hide();
                     cx.notify();
                 }
@@ -764,18 +761,7 @@ impl Launcher {
                 self.filter(cx);
             }
             HeaderTarget::Search => {
-                let current = self.query.clone();
-                window.focus(&self.search.focus_handle(cx), cx);
-                self.open_osk(
-                    if self.in_store_mode() {
-                        "Search stores"
-                    } else {
-                        "Search games"
-                    },
-                    osk::OskTarget::LibrarySearch,
-                    &current,
-                    cx,
-                );
+                self.open_pad_search(window, cx);
             }
             HeaderTarget::Downloads => {
                 self.toggle_downloads(cx);

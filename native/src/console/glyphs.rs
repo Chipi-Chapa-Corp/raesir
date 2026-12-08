@@ -21,42 +21,47 @@ pub fn glyph_badge(family: GlyphFamily, pad: Pad) -> Div {
         .items_center()
         .justify_center()
         .flex_none()
-        .h(rems(1.45))
-        .when(wide, |d| d.px(rems(0.45)).rounded(rems(0.45)))
-        .when(!wide, |d| d.w(rems(1.45)).rounded_full())
+        .h(rems(1.35))
+        .when(wide, |d| d.px(rems(0.4)).rounded(rems(0.4)))
+        .when(!wide, |d| d.w(rems(1.35)).rounded_full())
         .bg(bg)
         .text_color(fg)
-        .text_size(rems(0.8))
+        .text_size(rems(0.75))
         .font_weight(FontWeight::BOLD)
         .child(label)
 }
 
-pub fn hint_pill(family: GlyphFamily, hints: &[(Pad, &str)]) -> Div {
-    div()
-        .absolute()
-        .bottom(rems(1.1))
-        .left_0()
-        .right_0()
-        .flex()
+pub fn controls_pill(
+    id: &'static str,
+    family: GlyphFamily,
+    hints: &[(Pad, &'static str)],
+    height: f32,
+    max_width: f32,
+) -> Stateful<Div> {
+    pill()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .max_w(rems(max_width))
+        .h(rems(height))
+        .px(rems(0.8))
         .justify_center()
-        .child(
-            pill()
-                .px(rems(0.95))
-                .py(rems(0.42))
-                .gap(rems(0.9))
-                .shadow_lg()
-                .children(hints.iter().map(|&(pad, action)| {
+        .gap(rems(0.75))
+        .overflow_hidden()
+        .cursor_pointer()
+        .children(hints.iter().map(|&(pad, action)| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(rems(0.35))
+                .child(glyph_badge(family, pad))
+                .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.4))
-                        .child(glyph_badge(family, pad))
-                        .child(
-                            div()
-                                .text_size(rems(0.92))
-                                .text_color(rgb(0xe3eee8))
-                                .child(action.to_owned()),
-                        )
-                })),
-        )
+                        .text_size(rems(0.92))
+                        .text_color(rgb(0xe3eee8))
+                        .whitespace_nowrap()
+                        .child(action),
+                )
+        }))
 }

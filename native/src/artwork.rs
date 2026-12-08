@@ -76,11 +76,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub(crate) fn backdrop_for(&self, game: &LibraryGame) -> Option<Arc<RenderImage>> {
-        let cache_key = key(game, CardShape::Source);
-        self.peek(&cache_key).map(|ready| ready.background)
-    }
-
     pub(crate) fn peek(&self, key: &str) -> Option<Ready> {
         self.entries.get(key).cloned()
     }

@@ -206,7 +206,7 @@ impl Launcher {
         self.game_menu = None;
         self.close_downloads(cx);
         self.eac_modal = Some(EacModalState::loading());
-        if self.desktop_pad.visible || self.console.active {
+        if self.desktop_pad.visible || self.console_mode {
             self.desktop_pad.enter_eac();
         }
         self.probe_eac_setup(cx);
