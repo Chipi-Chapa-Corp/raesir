@@ -108,10 +108,11 @@ pub fn button_label(progress: &Progress) -> String {
             .percent
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| {
-                if progress.phase == Phase::Installing {
-                    "Installing…"
-                } else {
-                    "Downloading…"
+                match (progress.operation, progress.phase) {
+                    (Operation::Move, _) => "Moving…",
+                    (Operation::Verify, _) => "Verifying…",
+                    (_, Phase::Installing) => "Installing…",
+                    _ => "Downloading…",
                 }
                 .into()
             }),
@@ -522,7 +523,8 @@ impl Launcher {
         let epic_v2_sign_in = needs_epic_v2_sign_in(state);
         let sign_in = xbox_sign_in || epic_v2_sign_in;
         let operation = state.operation;
-        let label = if let Some(reason) = blocked {
+        let maintenance = matches!(operation, Operation::Move | Operation::Verify);
+        let label = if let Some(reason) = blocked.filter(|_| !maintenance) {
             reason.into()
         } else if state.detail.is_some() || state.phase == Phase::Available {
             state.label()
@@ -531,14 +533,13 @@ impl Launcher {
         } else if matches!(state.phase, Phase::Downloading | Phase::Installing)
             && let Some(percent) = state.percent
         {
-            format!(
-                "{} · {percent}%",
-                if state.phase == Phase::Installing {
-                    "Installing"
-                } else {
-                    "Downloading"
-                }
-            )
+            let verb = match (operation, state.phase) {
+                (Operation::Move, _) => "Moving",
+                (Operation::Verify, _) => "Verifying",
+                (_, Phase::Installing) => "Installing",
+                _ => "Downloading",
+            };
+            format!("{verb} · {percent}%")
         } else {
             state.label()
         };
@@ -743,7 +744,9 @@ impl Launcher {
                         },
                     )
                     .when(
-                        blocked.is_none() && (steam_update || (!ferestre && !state.controllable)),
+                        !maintenance
+                            && blocked.is_none()
+                            && (steam_update || (!ferestre && !state.controllable)),
                         |d| {
                             let key = key.clone();
                             d.child(
@@ -814,5 +817,23 @@ mod tests {
         transfers.insert("xbox".into(), active(2_000_000));
         rates.record(&transfers, start + Duration::from_secs(4));
         assert_eq!(rates.label(&transfers).as_deref(), Some("2.0 Mb/s"));
+    }
+
+    #[test]
+    fn move_and_verify_operations_render_through_download_labels() {
+        let mut mv = Progress::starting(Operation::Move);
+        mv.phase = Phase::Downloading;
+        mv.percent = None;
+        assert_eq!(super::button_label(&mv), "Moving…");
+        mv.percent = Some(42);
+        assert_eq!(mv.label(), "Moving 42%");
+        assert_eq!(super::button_label(&mv), "42%");
+
+        let mut verify = Progress::starting(Operation::Verify);
+        verify.phase = Phase::Downloading;
+        verify.percent = None;
+        assert_eq!(super::button_label(&verify), "Verifying…");
+        verify.percent = Some(75);
+        assert_eq!(verify.label(), "Verifying 75%");
     }
 }

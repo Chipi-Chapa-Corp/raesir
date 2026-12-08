@@ -49,6 +49,7 @@ modde-core = { git = "https://github.com/caniko/modde-rs.git", rev = "24b161698a
 modde-games = { git = "https://github.com/caniko/modde-rs.git", rev = "24b161698abfb3c1aae76f71264b8ccd94d7ffe1", default-features = false, features = ["all-games"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tar = { version = "0.4", default-features = false }
 zbus = { version = "5", features = ["blocking-api"] }
 zstd = "0.13"

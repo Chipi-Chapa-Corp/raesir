@@ -891,7 +891,7 @@ pub fn gog_request(
                         .unwrap_or(installed.build_id),
                 )
             }
-            Operation::Uninstall => return None,
+            Operation::Uninstall | Operation::Move | Operation::Verify => return None,
         };
     let mut args = vec![
         "--auth-config-path".into(),

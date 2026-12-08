@@ -40,9 +40,12 @@ mod providers_ui;
 mod recent;
 mod replay_game_settings_ui;
 mod replay_ui;
+mod saves_ui;
 mod sideload_ui;
 mod stats_card_export;
 mod stats_ui;
+mod storage_ui;
+mod sync_ui;
 mod tray;
 mod video;
 mod views;
@@ -142,6 +145,10 @@ struct Launcher {
     replay_game_settings_scroll: ScrollHandle,
     overlay: overlay_ui::OverlayRuntime,
     sideload_modal: Option<sideload_ui::SideloadModal>,
+    saves_modal: Option<saves_ui::SavesModalState>,
+    sync_modal: Option<sync_ui::SyncModalState>,
+    storage_modal: Option<storage_ui::StorageModalState>,
+    periodic_saves: HashMap<String, raesir_backend::saves::periodic::PeriodicBackups>,
     nexus_account: nexus_account::NexusAccount,
     uri_handlers_registered: bool,
     uri_inbox_watching: bool,
@@ -355,6 +362,10 @@ impl Launcher {
             replay_game_settings_scroll: ScrollHandle::new(),
             overlay: overlay_ui::OverlayRuntime::default(),
             sideload_modal: None,
+            saves_modal: None,
+            sync_modal: None,
+            storage_modal: None,
+            periodic_saves: HashMap::new(),
             nexus_account: Default::default(),
             uri_handlers_registered: false,
             uri_inbox_watching: false,
@@ -852,6 +863,9 @@ impl Launcher {
             || self.overlay_modal_open
             || self.replay_game_settings.is_some()
             || self.sideload_modal.is_some()
+            || self.saves_modal.is_some()
+            || self.sync_modal.is_some()
+            || self.storage_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1700,6 +1714,9 @@ impl Render for Launcher {
             || self.overlay_modal_open
             || self.replay_game_settings.is_some()
             || self.sideload_modal.is_some()
+            || self.saves_modal.is_some()
+            || self.sync_modal.is_some()
+            || self.storage_modal.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1859,6 +1876,21 @@ impl Render for Launcher {
                 }
                 if this.game_settings.is_some() {
                     this.close_game_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.saves_modal.is_some() {
+                    this.close_game_saves(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.sync_modal.is_some() {
+                    this.close_sync_modal(cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.storage_modal.is_some() {
+                    this.close_storage_modal(cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -2024,6 +2056,21 @@ impl Render for Launcher {
                     }
                     if this.sideload_modal.is_some() {
                         this.close_sideload_modal(window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.saves_modal.is_some() {
+                        this.close_game_saves(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.sync_modal.is_some() {
+                        this.close_sync_modal(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.storage_modal.is_some() {
+                        this.close_storage_modal(cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -2210,6 +2257,15 @@ impl Render for Launcher {
             })
             .when(self.sideload_modal.is_some(), |d| {
                 d.child(self.sideload_modal_view(window, cx))
+            })
+            .when(self.saves_modal.is_some(), |d| {
+                d.child(self.saves_modal_view(cx))
+            })
+            .when(self.sync_modal.is_some(), |d| {
+                d.child(self.sync_modal_view(cx))
+            })
+            .when(self.storage_modal.is_some(), |d| {
+                d.child(self.storage_modal_view(cx))
             })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))

@@ -18,6 +18,8 @@ pub enum Operation {
     Install,
     Update,
     Uninstall,
+    Move,
+    Verify,
 }
 
 impl Operation {
@@ -26,6 +28,8 @@ impl Operation {
             Self::Install => "install",
             Self::Update => "update",
             Self::Uninstall => "uninstall",
+            Self::Move => "move",
+            Self::Verify => "verify",
         }
     }
 
@@ -220,23 +224,41 @@ impl Progress {
             .into(),
             Phase::Starting => "Starting…".into(),
             Phase::Queued => "Queued".into(),
-            Phase::Downloading => self
-                .percent
-                .map(|p| format!("Downloading {p}%"))
-                .unwrap_or_else(|| "Downloading…".into()),
-            Phase::Installing => "Installing…".into(),
+            Phase::Downloading => match self.operation {
+                Operation::Move => self
+                    .percent
+                    .map(|p| format!("Moving {p}%"))
+                    .unwrap_or_else(|| "Moving…".into()),
+                Operation::Verify => self
+                    .percent
+                    .map(|p| format!("Verifying {p}%"))
+                    .unwrap_or_else(|| "Verifying…".into()),
+                _ => self
+                    .percent
+                    .map(|p| format!("Downloading {p}%"))
+                    .unwrap_or_else(|| "Downloading…".into()),
+            },
+            Phase::Installing => match self.operation {
+                Operation::Move => "Updating library…".into(),
+                Operation::Verify => "Verifying…".into(),
+                _ => "Installing…".into(),
+            },
             Phase::Paused => "Paused".into(),
             Phase::Removing => "Uninstalling…".into(),
             Phase::Complete => match self.operation {
                 Operation::Install => "Installed",
                 Operation::Update => "Updated",
                 Operation::Uninstall => "Uninstalled",
+                Operation::Move => "Moved",
+                Operation::Verify => "Verified",
             }
             .into(),
             Phase::Failed => match self.operation {
                 Operation::Install => "Installation stopped",
                 Operation::Update => "Update stopped",
                 Operation::Uninstall => "Uninstall stopped",
+                Operation::Move => "Move failed",
+                Operation::Verify => "Verification failed",
             }
             .into(),
         }

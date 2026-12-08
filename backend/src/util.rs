@@ -12,6 +12,11 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// Current UTC timestamp formatted as RFC 3339 seconds.
+pub fn rfc3339_now() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
 /// Reads all of `reader`, or `None` if it holds more than `limit` bytes.
 pub fn read_limited(reader: impl Read, limit: u64) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();

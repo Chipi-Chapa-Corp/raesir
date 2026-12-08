@@ -54,6 +54,7 @@ pub struct Backend {
     epic_v2_downloads: raesir_backend::epic_v2::downloads::Manager,
     replay: raesir_backend::replay::Manager,
     overlay_config: Mutex<raesir_backend::overlay::config::OverlayConfig>,
+    maintenance: raesir_backend::moves::MaintenanceManager,
     handoffs: Mutex<HashMap<String, Progress>>,
     handoffs_loaded: OnceLock<()>,
     handoff_scan: Mutex<std::time::Instant>,
@@ -172,6 +173,7 @@ impl Backend {
             epic_v2_downloads,
             replay,
             overlay_config,
+            maintenance: raesir_backend::moves::MaintenanceManager::new(),
             handoffs: Default::default(),
             handoffs_loaded: OnceLock::new(),
             handoff_scan: Mutex::new(std::time::Instant::now()),
@@ -1274,7 +1276,9 @@ impl Backend {
 
     pub fn watch_client_downloads(&self) -> bool {
         self.fixture.is_none()
-            && (self.client_downloads.observing() || self.epic_v2_downloads.observing())
+            && (self.client_downloads.observing()
+                || self.epic_v2_downloads.observing()
+                || self.maintenance.has_active())
     }
 
     pub fn download_progress(&self) -> HashMap<String, Progress> {
@@ -1475,6 +1479,7 @@ impl Backend {
         );
         progress.extend(self.client_downloads.snapshot());
         progress.extend(self.epic_v2_downloads.snapshot());
+        progress.extend(self.maintenance.snapshot());
         if self.fixture.is_some()
             && let Ok(bytes) = std::fs::read(self.data.join("download-progress.json"))
             && let Ok(fixture) = serde_json::from_slice::<HashMap<String, Progress>>(&bytes)
@@ -1488,6 +1493,7 @@ impl Backend {
         self.downloads.finish();
         self.client_downloads.finish();
         self.epic_v2_downloads.finish();
+        self.maintenance.finish();
         self.handoffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1505,6 +1511,7 @@ impl Backend {
         self.downloads.dismiss_failed(seen);
         self.client_downloads.dismiss_failed(seen);
         self.epic_v2_downloads.dismiss_failed(seen);
+        self.maintenance.dismiss_failed(seen);
         self.handoffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3810,6 +3817,207 @@ impl Backend {
             &providers,
             &self.cache,
         )
+    }
+
+    pub fn save_settings(&self) -> raesir_backend::saves::SaveSettings {
+        raesir_backend::saves::load_settings(&self.data)
+    }
+
+    pub fn set_save_settings(&self, settings: &raesir_backend::saves::SaveSettings) -> Result<(), String> {
+        raesir_backend::saves::save_settings(&self.data, settings)
+    }
+
+    pub fn ludusavi_status(&self) -> raesir_backend::saves::LudusaviStatus {
+        let settings = self.save_settings();
+        raesir_backend::saves::status(&self.data, &settings)
+    }
+
+    pub fn backup_game_saves(
+        &self,
+        game: &LibraryGame,
+        download_if_missing: bool,
+    ) -> raesir_backend::saves::BackupResult {
+        let report = self.latest_report();
+        raesir_backend::saves::backup_game(
+            &self.data,
+            game,
+            report.as_deref(),
+            download_if_missing,
+        )
+    }
+
+    pub fn list_game_save_snapshots(
+        &self,
+        game: &LibraryGame,
+    ) -> Result<(String, Vec<raesir_backend::saves::SaveSnapshot>), String> {
+        raesir_backend::saves::list_snapshots(&self.data, game)
+    }
+
+    pub fn restore_game_save_snapshot(
+        &self,
+        game_name: &str,
+        snapshot_name: Option<&str>,
+    ) -> Result<raesir_backend::saves::RestoreResult, String> {
+        raesir_backend::saves::restore_snapshot(&self.data, game_name, snapshot_name)
+    }
+
+    pub fn last_save_backup(
+        &self,
+        game_key: &str,
+    ) -> Option<raesir_backend::saves::LastBackupRecord> {
+        raesir_backend::saves::load_history(&self.data).remove(game_key)
+    }
+
+    pub fn sync_settings(&self) -> raesir_backend::sync::SyncSettings {
+        raesir_backend::sync::load_settings(&self.data)
+    }
+
+    pub fn set_sync_settings(
+        &self,
+        settings: &raesir_backend::sync::SyncSettings,
+    ) -> Result<(), String> {
+        raesir_backend::sync::save_settings(&self.data, settings)
+    }
+
+    pub fn connect_sync_provider(
+        &self,
+        settings: &raesir_backend::sync::SyncSettings,
+    ) -> Result<(), String> {
+        let bin = raesir_backend::sync::rclone::ensure_binary(&self.data)?;
+        let rclone = raesir_backend::sync::rclone::Rclone {
+            bin,
+            config: Some(raesir_backend::sync::rclone::config_path(&self.data)),
+        };
+        let folder = if settings.folder.trim().is_empty() {
+            "Raesir"
+        } else {
+            settings.folder.trim()
+        };
+        rclone
+            .connect(settings.provider, &settings.server, folder)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn run_sync(&self) -> Result<raesir_backend::sync::SyncOutcome, String> {
+        let report = self.latest_report();
+        raesir_backend::sync::run_sync(&self.data, report.as_deref())
+    }
+
+    pub fn collection_backup_folder(&self) -> Option<PathBuf> {
+        let backup = raesir_backend::backup::load_settings(&self.data);
+        if !backup.folder.trim().is_empty() {
+            return Some(PathBuf::from(backup.folder.trim()));
+        }
+        let sync = self.sync_settings();
+        if sync.provider == raesir_backend::sync::rclone::Provider::Folder
+            && !sync.folder.trim().is_empty()
+        {
+            return Some(
+                PathBuf::from(sync.folder.trim()).join(raesir_backend::sync::BACKUPS_DIR),
+            );
+        }
+        None
+    }
+
+    pub fn list_collection_backups(&self) -> Vec<raesir_backend::backup::snapshot::Info> {
+        self.collection_backup_folder()
+            .filter(|p| p.is_dir())
+            .map(|p| raesir_backend::backup::snapshot::list(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn create_collection_backup(&self) -> Result<raesir_backend::backup::RunOutcome, String> {
+        let mut cfg = raesir_backend::backup::load_settings(&self.data);
+        if cfg.folder.trim().is_empty()
+            && let Some(folder) = self.collection_backup_folder()
+        {
+            let _ = std::fs::create_dir_all(&folder);
+            cfg.folder = folder.to_string_lossy().into_owned();
+            raesir_backend::backup::save_settings(&self.data, &cfg)?;
+        }
+        let outcome = raesir_backend::backup::run_now(&self.data, true);
+        if let Some(err) = outcome.error {
+            return Err(err);
+        }
+        Ok(outcome)
+    }
+
+    pub fn run_scheduled_backup_if_due(&self) -> raesir_backend::backup::RunOutcome {
+        if self.fixture.is_some() {
+            return Default::default();
+        }
+        raesir_backend::backup::run_now(&self.data, false)
+    }
+
+    pub fn restore_collection_backup(
+        &self,
+        snapshot_dir: &Path,
+    ) -> Result<raesir_backend::backup::restore::Restored, String> {
+        let safety = self.collection_backup_folder();
+        raesir_backend::backup::restore::restore(
+            &self.data,
+            snapshot_dir,
+            &raesir_backend::backup::Part::ALL,
+            safety.as_deref(),
+        )
+    }
+
+    pub fn record_game_session(
+        &self,
+        game: &LibraryGame,
+        started_at: &str,
+        ended_at: &str,
+        duration_seconds: u64,
+    ) {
+        if self.fixture.is_some() {
+            return;
+        }
+        let _ = raesir_backend::sync::record_session(
+            &self.data,
+            game,
+            started_at,
+            ended_at,
+            duration_seconds,
+        );
+    }
+
+    pub fn scan_storage(&self) -> raesir_backend::disk_storage::StorageInventory {
+        let report = self.latest_report();
+        raesir_backend::disk_storage::scan(&self.data, &self.cache, report.as_deref())
+    }
+
+    pub fn clean_storage_leftovers(
+        &self,
+        inventory: &raesir_backend::disk_storage::StorageInventory,
+    ) -> raesir_backend::disk_storage::clean::CleanResult {
+        raesir_backend::disk_storage::clean_all_leftovers(inventory)
+    }
+
+    pub fn remove_storage_item(
+        &self,
+        item: &raesir_backend::disk_storage::StorageItem,
+    ) -> Result<raesir_backend::disk_storage::clean::CleanResult, String> {
+        let home = raesir_backend::platform::home();
+        raesir_backend::disk_storage::clean::remove_item(item, home.as_deref(), None)
+    }
+
+    pub fn run_move_game(
+        &self,
+        game: &LibraryGame,
+        new_parent: &Path,
+    ) -> Result<PathBuf, String> {
+        self.maintenance.run_move(&self.data, game, new_parent)
+    }
+
+    pub fn run_verify_game(&self, game: &LibraryGame) -> Result<String, String> {
+        self.maintenance.run_verify(game)
+    }
+
+    pub fn resume_interrupted_move(&self) -> Option<Result<(String, PathBuf), String>> {
+        if self.fixture.is_some() {
+            return None;
+        }
+        raesir_backend::moves::resume_interrupted_move(&self.data, &|_, _| {})
     }
 
     pub fn save_ui(&self) {
