@@ -256,14 +256,52 @@ impl Launcher {
                 None
             }
         });
+        let app_update = self.app_update.clone();
         div()
             .w_full()
             .pt(rems(self.header_state.bottom() + BANNER_GAP))
             .px(rems(1.5))
-            .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() { 0. } else { BANNER_GAP }))
+            .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() && app_update.is_none() { 0. } else { BANNER_GAP }))
             .flex()
             .flex_col()
             .gap(rems(0.5))
+            .when_some(app_update, |d, state| {
+                let version = state.release().version.clone();
+                let busy = state.busy();
+                let message = match &state {
+                    crate::app_shell::AppUpdateState::Available(_) => {
+                        format!("Raesir {version} is available")
+                    }
+                    crate::app_shell::AppUpdateState::Downloading { percent, .. } => match percent {
+                        Some(pct) => format!("Downloading Raesir {version}… {pct}%"),
+                        None => format!("Downloading Raesir {version}…"),
+                    },
+                    crate::app_shell::AppUpdateState::Installing(_) => {
+                        format!("Installing Raesir {version}…")
+                    }
+                };
+                d.child(
+                    action_banner(message)
+                        .when(!busy, |d| {
+                            d.child(
+                                banner_button("update-and-restart", "Update & restart").on_click(
+                                    cx.listener(|this, _, _, cx| this.start_app_update(cx)),
+                                ),
+                            )
+                            .child(banner_button("dismiss-app-update", "Dismiss").on_click(
+                                cx.listener(|this, _, _, cx| this.dismiss_app_update(cx)),
+                            ))
+                        })
+                        .when(
+                            matches!(state, crate::app_shell::AppUpdateState::Downloading { .. }),
+                            |d| {
+                                d.child(banner_button("cancel-app-update", "Cancel").on_click(
+                                    cx.listener(|this, _, _, cx| this.cancel_app_update(cx)),
+                                ))
+                            },
+                        ),
+                )
+            })
             .when_some(epic_v2_banner, |d, (is_sign_in, message, label, busy)| {
                 d.child(
                     action_banner(message).child(
@@ -532,6 +570,14 @@ impl Launcher {
                     cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
                     cx.notify();
                 })))
+            .child(setting_switch("close-to-tray-setting", "Close to tray", self.backend.close_to_tray())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_close_to_tray(cx);
+                })))
+            .child(setting_switch("start-with-system-setting", "Start with system", self.backend.start_with_system())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_start_with_system(cx);
+                })))
             .child(
                 div()
                     .flex()
@@ -608,6 +654,11 @@ impl Launcher {
                 !busy
                     && self.library_scope() != 2
                     && raesir_backend::actions::can_install(&game.source),
+            ),
+            (
+                "shortcut",
+                "Create shortcut",
+                local && game.source.launch.is_some(),
             ),
             ("store", "View in store", game.source.store_page.is_some()),
             (

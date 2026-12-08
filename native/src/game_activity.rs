@@ -243,7 +243,7 @@ impl Launcher {
                 if tracked.is_empty() {
                     if exit_after_game
                         && window
-                            .update(cx, |_, window, app| {
+                            .update(cx, |_, _, app| {
                                 this.update(app, |this, cx| {
                                     if !this.game_activity.is_empty()
                                         || !this.backend.exit_with_game()
@@ -253,7 +253,7 @@ impl Launcher {
                                     if this.mods_watching {
                                         return true;
                                     }
-                                    this.close(window, cx);
+                                    this.quit(cx);
                                     false
                                 })
                                 .unwrap_or(false)

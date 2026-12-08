@@ -1055,6 +1055,247 @@ impl Backend {
             .insert("exit_with_game".into(), serde_json::json!(enabled));
     }
 
+    pub fn close_to_tray(&self) -> bool {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("close_to_tray")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_close_to_tray(&self, enabled: bool) {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("close_to_tray".into(), serde_json::json!(enabled));
+    }
+
+    pub fn start_with_system(&self) -> bool {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("start_with_system")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    pub fn set_start_with_system(&self, enabled: bool) {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("start_with_system".into(), serde_json::json!(enabled));
+    }
+
+    pub fn is_default_data_dir(&self) -> bool {
+        self.fixture.is_none() && std::env::var_os("RAESIR_DATA_DIR").is_none()
+    }
+
+    pub fn sync_autostart(&self) -> Result<(), String> {
+        raesir_backend::autostart::sync(self.start_with_system(), self.is_default_data_dir())
+    }
+
+    pub fn dismissed_app_update(&self) -> Option<String> {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("dismissed_app_update")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }
+
+    pub fn set_dismissed_app_update(&self, version: Option<&str>) {
+        let mut ui = self.ui().lock().unwrap_or_else(|e| e.into_inner());
+        match version {
+            Some(version) => {
+                ui.insert("dismissed_app_update".into(), serde_json::json!(version));
+            }
+            None => {
+                ui.remove("dismissed_app_update");
+            }
+        }
+    }
+
+    pub fn app_update_etag(&self) -> Option<String> {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("app_update_etag")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    }
+
+    pub fn set_app_update_etag(&self, etag: Option<&str>) {
+        let mut ui = self.ui().lock().unwrap_or_else(|e| e.into_inner());
+        match etag {
+            Some(etag) => {
+                ui.insert("app_update_etag".into(), serde_json::json!(etag));
+            }
+            None => {
+                ui.remove("app_update_etag");
+            }
+        }
+    }
+
+    pub fn recent_launched_games(&self) -> Vec<String> {
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get("recent_games")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn record_launched_game(&self, key: &str) {
+        let mut recent = self.recent_launched_games();
+        recent.retain(|existing| existing != key);
+        recent.insert(0, key.to_owned());
+        recent.truncate(10);
+        self.ui()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert("recent_games".into(), serde_json::json!(recent));
+    }
+
+    pub fn tray_recent_games(&self) -> Vec<(String, String)> {
+        let Some(report) = self.latest_report() else {
+            return Vec::new();
+        };
+        let mut local_games: Vec<&LibraryGame> = report
+            .catalog
+            .iter()
+            .filter(|game| {
+                game.launch.is_some() && raesir_backend::catalog::local(&game.installations)
+            })
+            .collect();
+        let mut out = Vec::new();
+        for key in self.recent_launched_games() {
+            if let Some(pos) = local_games.iter().position(|g| g.key == key) {
+                let game = local_games.remove(pos);
+                out.push((game.key.clone(), game.title.clone()));
+                if out.len() >= crate::tray::MAX_RECENT_TRAY_GAMES {
+                    return out;
+                }
+            }
+        }
+        local_games.sort_by(|a, b| {
+            let a_last = a
+                .steam_play_history
+                .and_then(|h| h.last_played)
+                .unwrap_or(0);
+            let b_last = b
+                .steam_play_history
+                .and_then(|h| h.last_played)
+                .unwrap_or(0);
+            b_last
+                .cmp(&a_last)
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+        for game in local_games {
+            out.push((game.key.clone(), game.title.clone()));
+            if out.len() >= crate::tray::MAX_RECENT_TRAY_GAMES {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn create_shortcut(&self, key: &str) -> Result<String, String> {
+        self.ready()?;
+        if self.fixture.is_some() || std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
+            return Err("Shortcut creation is disabled in this profile".into());
+        }
+        let report = self.latest_report().ok_or("Library is still loading")?;
+        let game = report
+            .catalog
+            .iter()
+            .find(|g| g.key == key)
+            .ok_or("Game is no longer in the library")?;
+        let icon_png = self.shortcut_icon_png(game);
+        raesir_backend::shortcuts::create_game_shortcut(
+            &self.data,
+            &game.key,
+            &game.title,
+            icon_png.as_deref(),
+        )?;
+        Ok(format!("Created shortcut for {}", game.title))
+    }
+
+    fn shortcut_icon_png(&self, game: &LibraryGame) -> Option<Vec<u8>> {
+        let source_path = game
+            .cover
+            .as_ref()
+            .filter(|p| Path::new(p).is_file())
+            .cloned()
+            .or_else(|| {
+                artwork::cached(game, &self.cache.join("artwork")).map(|art| art.path)
+            })?;
+        let img = image_codec::ImageReader::open(source_path)
+            .ok()?
+            .with_guessed_format()
+            .ok()?
+            .decode()
+            .ok()?;
+        let square = img.resize_to_fill(256, 256, image_codec::imageops::FilterType::Lanczos3);
+        let mut png = std::io::Cursor::new(Vec::new());
+        square
+            .write_to(&mut png, image_codec::ImageFormat::Png)
+            .ok()?;
+        Some(png.into_inner())
+    }
+
+    pub fn app_install_kind(&self) -> raesir_backend::updater::InstallKind {
+        raesir_backend::updater::detect_install_kind()
+    }
+
+    pub fn check_app_update(&self) -> Result<Option<raesir_backend::updater::Release>, String> {
+        if self.fixture.is_some() || self.closing.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let kind = self.app_install_kind();
+        if !kind.self_update_allowed() {
+            return Ok(None);
+        }
+        let current = raesir_backend::updater::Version::current();
+        let etag = self.app_update_etag();
+        match raesir_backend::updater::check_for_update(&kind, &current, etag.as_deref())? {
+            raesir_backend::updater::UpdateCheck::Available { release, etag } => {
+                if let Some(etag) = etag {
+                    self.set_app_update_etag(Some(&etag));
+                    self.save_ui();
+                }
+                if self.dismissed_app_update().as_deref() == Some(release.version.as_str()) {
+                    Ok(None)
+                } else {
+                    Ok(Some(release))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub fn apply_app_update(
+        &self,
+        release: &raesir_backend::updater::Release,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(raesir_backend::updater::DownloadProgress),
+    ) -> Result<raesir_backend::updater::PreparedUpdate, raesir_backend::updater::UpdateError> {
+        let kind = self.app_install_kind();
+        raesir_backend::updater::stage_and_apply_update(
+            release,
+            &kind,
+            &self.cache,
+            cancel,
+            on_progress,
+        )
+    }
+
     pub fn check_game_updates(&self, force: bool) -> (HashMap<String, Progress>, Vec<String>) {
         if self.fixture.is_some()
             || self.closing.load(Ordering::SeqCst)
@@ -2602,5 +2843,49 @@ mod tests {
         assert!(!image.as_bytes(0).unwrap().is_empty());
         let again = crate::artwork::load(&backend, &game).unwrap();
         assert_eq!(ready.card.as_bytes(0), again.card.as_bytes(0));
+    }
+
+    #[test]
+    fn desktop_integration_preferences_default_to_opt_in_and_persist() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fixture(dir.path());
+        assert!(!backend.close_to_tray());
+        assert!(!backend.start_with_system());
+        assert_eq!(backend.dismissed_app_update(), None);
+
+        backend.set_close_to_tray(true);
+        backend.set_start_with_system(true);
+        backend.set_dismissed_app_update(Some("0.3.0"));
+        backend.set_app_update_etag(Some("\"etag-123\""));
+        backend.record_launched_game("steam:400");
+        backend.record_launched_game("epic:hades");
+        backend.record_launched_game("steam:400");
+        backend.save_ui();
+
+        let reopened = fixture(dir.path());
+        assert!(reopened.close_to_tray());
+        assert!(reopened.start_with_system());
+        assert_eq!(reopened.dismissed_app_update().as_deref(), Some("0.3.0"));
+        assert_eq!(reopened.app_update_etag().as_deref(), Some("\"etag-123\""));
+        assert_eq!(
+            reopened.recent_launched_games(),
+            vec!["steam:400".to_owned(), "epic:hades".to_owned()]
+        );
+    }
+
+    #[test]
+    fn shortcut_icon_png_produces_256px_square_valid_for_windows_ico() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = fixture(dir.path());
+        let cover = dir.path().join("cover.jpg");
+        image_codec::RgbImage::from_pixel(600, 900, image_codec::Rgb([30, 120, 90]))
+            .save_with_format(&cover, image_codec::ImageFormat::Jpeg)
+            .unwrap();
+        let mut game = raesir_backend::catalog::entry("steam", "400", "Portal", vec![], "fixture");
+        game.cover = Some(cover.to_string_lossy().into_owned());
+        let png = backend.shortcut_icon_png(&game).unwrap();
+        let ico = raesir_backend::shortcuts::ico_from_png(&png).unwrap();
+        assert_eq!(&ico[..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!(&ico[6..8], &[0, 0]); // 256x256
     }
 }

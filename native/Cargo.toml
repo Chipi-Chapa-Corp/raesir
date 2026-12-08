@@ -9,6 +9,7 @@ publish = false
 profile = ["gpui/profiler"]
 benchmark = ["profile"]
 nexus-review = ["raesir-backend/nexus-review"]
+flatpak = ["raesir-backend/flatpak"]
 
 [dependencies]
 gpui = { package = "gpui-ce", version = "=0.3.0", default-features = false }
@@ -29,9 +30,18 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "open_uri"] }
 x11rb = "0.13"
+zbus = { version = "5", features = ["blocking-api"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [build-dependencies]
 winresource = { version = "0.1.31", default-features = false }

@@ -8,6 +8,7 @@ publish = false
 
 [features]
 nexus-review = []
+flatpak = []
 
 [[bin]]
 name = "raesir-scan"
@@ -40,12 +41,12 @@ base64 = "0.22"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 lz4_flex = "0.14"
+minisign-verify = "0.3"
 fomod-oxide = { version = "0.1.0", features = ["json"] }
 modde-core = { git = "https://github.com/caniko/modde-rs.git", rev = "24b161698abfb3c1aae76f71264b8ccd94d7ffe1", default-features = false }
 modde-games = { git = "https://github.com/caniko/modde-rs.git", rev = "24b161698abfb3c1aae76f71264b8ccd94d7ffe1", default-features = false, features = ["all-games"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-minisign-verify = "0.3"
 tar = { version = "0.4", default-features = false }
 zbus = { version = "5", features = ["blocking-api"] }
 zstd = "0.13"
@@ -53,6 +54,7 @@ keyring = { version = "3.6", default-features = false, features = ["sync-secret-
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6", default-features = false, features = ["windows-native"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Registry"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

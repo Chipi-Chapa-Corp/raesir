@@ -16,6 +16,7 @@ use std::{
 
 actions!(raesir, [ClearSearch]);
 
+mod app_shell;
 mod artwork;
 mod backdrop;
 mod backend;
@@ -31,6 +32,7 @@ mod library;
 mod nexus_account;
 mod providers_ui;
 mod recent;
+mod tray;
 mod video;
 mod views;
 use header::{Header, HeaderState, action_button, pill};
@@ -73,11 +75,15 @@ enum UninstallTarget {
 
 struct Launcher {
     backend: Arc<backend::Backend>,
+    shell: app_shell::SharedShell,
     report: Option<Arc<Report>>,
     host: Os,
     viewport_height: f32,
     starting: bool,
     closing: bool,
+    pending_launch: Option<String>,
+    app_update: Option<app_shell::AppUpdateState>,
+    app_update_task: Option<Task<()>>,
     load_error: Option<String>,
     load_task: Option<Task<()>>,
     ferestre_task: Option<(library::FerestreSetup, Task<()>)>,
@@ -163,7 +169,12 @@ struct Launcher {
 }
 
 impl Launcher {
-    fn new(backend: Arc<backend::Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        backend: Arc<backend::Backend>,
+        shell: app_shell::SharedShell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         #[cfg(feature = "benchmark")]
         benchmark::start(window, cx);
         let zoom = backend.zoom();
@@ -180,6 +191,7 @@ impl Launcher {
         eprintln!("GPU: {:?}", window.gpu_specs());
         cx.on_release_in(window, |this, window, _| {
             this.card_tilt.drop_all(window);
+            this.artwork_cache.clear(window);
         })
         .detach();
         let focus = cx.focus_handle();
@@ -236,11 +248,15 @@ impl Launcher {
         });
         let mut launcher = Self {
             backend,
+            shell,
             report: None,
             host,
             viewport_height: f32::from(window.viewport_size().height),
             starting: true,
             closing: false,
+            pending_launch: None,
+            app_update: None,
+            app_update_task: None,
             load_error: None,
             load_task: None,
             ferestre_task: None,
@@ -1814,6 +1830,41 @@ impl Render for Launcher {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct StartupOptions {
+    launch_key: Option<String>,
+    autostart: bool,
+}
+
+fn parse_startup_options(args: &[std::ffi::OsString]) -> StartupOptions {
+    let mut launch_key = None;
+    let mut autostart = false;
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        if arg == "--autostart" {
+            autostart = true;
+        } else if arg == "--launch" && i + 1 < args.len() {
+            let value = args[i + 1].to_string_lossy().into_owned();
+            if !value.is_empty() {
+                launch_key = Some(value);
+            }
+            i += 1;
+        } else if let Some(rest) = arg.strip_prefix("--launch=") {
+            if !rest.is_empty() {
+                launch_key = Some(rest.to_owned());
+            }
+        } else if let Some(key) = raesir_backend::shortcuts::parse_launch_uri(&arg) {
+            launch_key = Some(key);
+        }
+        i += 1;
+    }
+    StartupOptions {
+        launch_key,
+        autostart,
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().collect();
     if args.len() == 3 && args[1] == "--download-worker" {
@@ -1871,7 +1922,45 @@ fn main() {
         );
         return;
     }
+
+    let startup = parse_startup_options(&args);
     let backend = backend::Backend::new();
+
+    raesir_backend::updater::sweep_stale_files(&backend.app_install_kind());
+    #[cfg(windows)]
+    if backend.is_default_data_dir()
+        && let Ok(exe) = raesir_backend::shortcuts::own_exe()
+    {
+        let _ = raesir_backend::shortcuts::register_url_protocol(&exe);
+    }
+    if let Err(err) = backend.sync_autostart() {
+        eprintln!("Could not sync autostart entry: {err}");
+    }
+
+    let (instance_tx, instance_rx) = futures::channel::mpsc::unbounded();
+    let instance_guard = if std::env::var_os("RAESIR_ALLOW_MULTIPLE_INSTANCES").is_none() {
+        let endpoint = raesir_backend::single_instance::endpoint_path(&backend.data);
+        let msg = raesir_backend::single_instance::InstanceMessage {
+            show: startup.launch_key.is_none(),
+            launch_key: startup.launch_key.clone(),
+        };
+        match raesir_backend::single_instance::try_forward(&endpoint, &msg) {
+            Ok(raesir_backend::single_instance::ForwardResult::Delivered) => return,
+            Ok(raesir_backend::single_instance::ForwardResult::Unresponsive(reason)) => {
+                eprintln!("Raesir is already running but did not respond: {reason}");
+                return;
+            }
+            Ok(raesir_backend::single_instance::ForwardResult::NoInstance) | Err(_) => {
+                raesir_backend::single_instance::listen(endpoint, move |incoming| {
+                    let _ = instance_tx.unbounded_send(incoming);
+                })
+                .ok()
+            }
+        }
+    } else {
+        None
+    };
+
     let app_backend = backend.clone();
     eprintln!(
         "Raesir: native GPUI; pill blur {}.",
@@ -1891,48 +1980,51 @@ fn main() {
                 ClearSearch,
                 Some(DEFAULT_INPUT_CONTEXT),
             )]);
-            let bounds = Bounds::centered(None, size(px(1440.), px(960.)), cx);
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Maximized(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Raesir".into()),
-                        appears_transparent: true,
-                        ..Default::default()
-                    }),
-                    window_decorations: Some(WindowDecorations::Client),
-                    app_id: Some(raesir_backend::storage::APP_ID.into()),
-                    icon: Some(Arc::new(
-                        image_codec::load_from_memory(include_bytes!("../../build/icon.png"))
-                            .expect("bundled Raesir icon")
-                            .into_rgba8(),
-                    )),
-                    window_min_size: Some(size(px(600.), px(700.))),
-                    inactive_frame_interval: std::env::var_os("RAESIR_LIMIT_BACKGROUND")
-                        .map(|_| millis(33)),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    #[cfg(windows)]
-                    hide_windows_border(window);
-                    #[cfg(target_os = "linux")]
-                    if let Err(error) = hide_x11_frame(window) {
-                        eprintln!("Could not hide the native X11 frame: {error}");
-                    }
-                    let root = cx.new(|cx| Launcher::new(app_backend.clone(), window, cx));
-                    let weak = root.downgrade();
-                    window.on_window_should_close(cx, move |window, cx| {
-                        weak.update(cx, |this, cx| this.close(window, cx)).ok();
-                        false
-                    });
-                    root.update(cx, |this, cx| this.start(cx));
-                    root
-                },
-            )
-            .expect("open Raesir window");
-            cx.activate(true);
+            let _shell = app_shell::AppShell::init(
+                app_backend.clone(),
+                instance_guard,
+                instance_rx,
+                startup.launch_key,
+                startup.autostart,
+                cx,
+            );
         });
     if let Err(error) = backend.shutdown() {
         eprintln!("{error}");
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::{StartupOptions, parse_startup_options};
+    use std::ffi::OsString;
+
+    fn args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_launch_uri_cli_arg_and_autostart_flag() {
+        assert_eq!(
+            parse_startup_options(&args(&["raesir", "raesir://launch/steam%3A400"])),
+            StartupOptions {
+                launch_key: Some("steam:400".into()),
+                autostart: false,
+            }
+        );
+        assert_eq!(
+            parse_startup_options(&args(&["raesir", "--launch", "epic:hades", "--autostart"])),
+            StartupOptions {
+                launch_key: Some("epic:hades".into()),
+                autostart: true,
+            }
+        );
+        assert_eq!(
+            parse_startup_options(&args(&["raesir", "--launch=xbox:9P5786PJB9RP"])),
+            StartupOptions {
+                launch_key: Some("xbox:9P5786PJB9RP".into()),
+                autostart: false,
+            }
+        );
     }
 }
