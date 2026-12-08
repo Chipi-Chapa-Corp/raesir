@@ -63,7 +63,7 @@ impl Manager {
                 restore_session(&staged)?;
                 return Err(error);
             }
-            return Ok(self.monitor_steam_launch(game_dir, staged, lease, revision_lease));
+            return Ok(self.monitor_steam_launch(game_dir, staged, lease, revision_lease, None, None));
         }
         let schema = ECOSYSTEM
             .game(slug)
@@ -94,10 +94,21 @@ impl Manager {
         if context.runtime == Runtime::Proton {
             args.push("--raesir-proton".into());
         }
-        if mode == LaunchMode::Modded
-            && let Some((_, value)) = plan.env.iter().find(|(k, _)| k == "WINEDLLOVERRIDES")
-        {
-            args.push(format!("--raesir-dll={value}"));
+        let mut detected_dlls = Vec::new();
+        if mode == LaunchMode::Modded {
+            let exe_dirs = dll_overrides::exe_dirs(&game_dir);
+            detected_dlls = dll_overrides::detect_proxy_dlls(&[profile_path], &exe_dirs);
+        }
+        let existing_dll = plan
+            .env
+            .iter()
+            .find(|(k, _)| k == "WINEDLLOVERRIDES")
+            .map(|(_, v)| v.as_str());
+        if mode == LaunchMode::Modded && (existing_dll.is_some() || !detected_dlls.is_empty()) {
+            let merged = dll_overrides::merge_winedlloverrides(existing_dll, &detected_dlls);
+            if !merged.is_empty() {
+                args.push(format!("--raesir-dll={merged}"));
+            }
         }
         if std::env::var_os("ISOLATED_GUI_SESSION").is_some() {
             let env_file = PathBuf::from(
@@ -114,9 +125,11 @@ impl Manager {
         }
         let staged = self.stage_dir(&game_dir);
         restore_session(&staged)?;
-        if mode == LaunchMode::Modded {
-            self.stage(game, profile_path, &game_dir, &context, &staged)?;
-        }
+        let overlay_guard = if mode == LaunchMode::Modded {
+            self.stage_or_overlay(game, profile_path, &game_dir, &context, &staged)?
+        } else {
+            None
+        };
         fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
         let result = if cfg!(target_os = "linux") {
             (|| {
@@ -150,14 +163,16 @@ impl Manager {
             crate::actions::launch_with_args(report, &game.key, &args).map(|_| ())
         };
         if let Err(error) = result {
+            drop(overlay_guard);
             restore_session(&staged)?;
             return Err(error);
         }
-        Ok(self.monitor_steam_launch(game_dir, staged, lease, revision_lease))
+        Ok(self.monitor_steam_launch(game_dir, staged, lease, revision_lease, overlay_guard, None))
     }
 
     /// Start a game whose mods live in its folder through Steam, with the
     /// script extender replacing the game's executable for this launch only.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_steam_direct(
         &self,
         game: &LibraryGame,
@@ -165,6 +180,8 @@ impl Manager {
         plan: &direct::DirectPlan,
         extra_args: &[String],
         lease: GameLease,
+        overlay_guard: Option<overlay::OverlayMount>,
+        bethesda_guard: Option<plugins::BethesdaLaunchGuard>,
     ) -> Result<LaunchTask, String> {
         let appid: u32 = game.id.parse().map_err(|_| "Invalid Steam app ID")?;
         let installation = game
@@ -214,10 +231,19 @@ impl Manager {
             Ok::<_, String>(())
         })();
         if let Err(error) = result {
+            drop(bethesda_guard);
+            drop(overlay_guard);
             restore_session(&staged)?;
             return Err(error);
         }
-        Ok(self.monitor_steam_launch(game_dir, staged, lease, None))
+        Ok(self.monitor_steam_launch(
+            game_dir,
+            staged,
+            lease,
+            None,
+            overlay_guard,
+            bethesda_guard,
+        ))
     }
 
     fn monitor_steam_launch(
@@ -226,6 +252,8 @@ impl Manager {
         staged: PathBuf,
         lease: GameLease,
         revision_lease: Option<GameLease>,
+        overlay_guard: Option<overlay::OverlayMount>,
+        bethesda_guard: Option<plugins::BethesdaLaunchGuard>,
     ) -> LaunchTask {
         self.active
             .lock()
@@ -237,6 +265,8 @@ impl Manager {
         std::thread::spawn(move || {
             let _lease = lease;
             let _revision_lease = revision_lease;
+            let _overlay = overlay_guard;
+            let _bethesda = bethesda_guard;
             let deadline = Instant::now() + Duration::from_secs(120);
             while !game_running(&game_dir) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(250));
@@ -246,6 +276,8 @@ impl Manager {
                 std::thread::sleep(Duration::from_secs(1));
             }
             let _guard = operation.lock().unwrap_or_else(|e| e.into_inner());
+            drop(_bethesda);
+            drop(_overlay);
             let restored = restore_session(&staged);
             active
                 .lock()

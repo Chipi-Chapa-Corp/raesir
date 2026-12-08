@@ -185,7 +185,7 @@ impl Backend {
         for game in &mut report.catalog {
             game.mods = self.mod_manager.summary(game);
             game.modded_launch =
-                game.mods.is_none() && raesir_backend::mods::modded_launch_available(game);
+                game.mods.is_none() && self.mod_manager.has_modded_launch(game);
         }
         let mut current = self.report.write().unwrap_or_else(|e| e.into_inner());
         if let Some(previous) = current.as_ref() {
@@ -1362,6 +1362,143 @@ impl Backend {
             None
         };
         Ok((result, report))
+    }
+
+    pub fn install_nxm_mod(
+        &self,
+        game: &LibraryGame,
+        link: &raesir_backend::mods::NxmLink,
+    ) -> Result<(raesir_backend::mods::NexusInstall, Option<Arc<Report>>), String> {
+        if !self.nexus_actions_allowed() {
+            return Err("Nexus Mods installation is disabled in this session".into());
+        }
+        let result = self
+            .mod_manager
+            .install_from_nxm(game, link, || !self.nexus_actions_allowed())?;
+        let report = if matches!(result, raesir_backend::mods::NexusInstall::Installed(_)) {
+            Some(self.refresh_mods()?)
+        } else {
+            None
+        };
+        Ok((result, report))
+    }
+
+    pub fn overwrite_summary(&self, game: &LibraryGame) -> raesir_backend::mods::OverwriteSummary {
+        self.mod_manager.overwrite_summary(game)
+    }
+
+    pub fn overwrite_dir(&self, game: &LibraryGame) -> Option<PathBuf> {
+        self.mod_manager.overwrite_dir(game)
+    }
+
+    pub fn clear_overwrite(&self, game: &LibraryGame) -> Result<(), String> {
+        self.ready()?;
+        self.mod_manager.clear_overwrite(game)
+    }
+
+    pub fn promote_overwrite_to_mod(
+        &self,
+        game: &LibraryGame,
+        name: &str,
+    ) -> Result<(raesir_backend::mods::Profile, Arc<Report>), String> {
+        self.ready()?;
+        let profile = self.mod_manager.promote_overwrite_to_mod(game, name)?;
+        let report = self.refresh_mods()?;
+        Ok((profile, report))
+    }
+
+    pub fn mod_conflicts(&self, game: &LibraryGame) -> raesir_backend::mods::ConflictReport {
+        self.mod_manager.mod_conflicts(game)
+    }
+
+    pub fn reorder_mod(
+        &self,
+        game: &LibraryGame,
+        id: &str,
+        target_index: usize,
+    ) -> Result<Option<raesir_backend::mods::Profile>, String> {
+        self.ready()?;
+        self.mod_manager.reorder_mod(game, id, target_index)
+    }
+
+    pub fn move_mod(
+        &self,
+        game: &LibraryGame,
+        id: &str,
+        delta: isize,
+    ) -> Result<Option<raesir_backend::mods::Profile>, String> {
+        self.ready()?;
+        self.mod_manager.move_mod(game, id, delta)
+    }
+
+    pub fn set_mod_enabled(
+        &self,
+        game: &LibraryGame,
+        id: &str,
+        enabled: bool,
+    ) -> Result<(Option<raesir_backend::mods::Profile>, Arc<Report>), String> {
+        self.ready()?;
+        let profile = self.mod_manager.set_mod_enabled(game, id, enabled)?;
+        let report = self.refresh_mods()?;
+        Ok((profile, report))
+    }
+
+    pub fn detected_script_extender(
+        &self,
+        game: &LibraryGame,
+    ) -> Option<(raesir_backend::mods::DetectedExtender, bool)> {
+        self.mod_manager.detected_script_extender(game)
+    }
+
+    pub fn set_use_script_extender(&self, game: &LibraryGame, enabled: bool) -> Result<(), String> {
+        self.ready()?;
+        self.mod_manager.set_use_script_extender(game, enabled)
+    }
+
+    pub fn bethesda_plugins(&self, game: &LibraryGame) -> Vec<raesir_backend::mods::PluginEntry> {
+        self.mod_manager.bethesda_plugins(game)
+    }
+
+    pub fn set_bethesda_plugin_enabled(
+        &self,
+        game: &LibraryGame,
+        plugin: &str,
+        enabled: bool,
+    ) -> Result<Vec<raesir_backend::mods::PluginEntry>, String> {
+        self.ready()?;
+        self.mod_manager
+            .set_bethesda_plugin_enabled(game, plugin, enabled)
+    }
+
+    pub fn move_bethesda_plugin(
+        &self,
+        game: &LibraryGame,
+        plugin: &str,
+        delta: isize,
+    ) -> Result<Vec<raesir_backend::mods::PluginEntry>, String> {
+        self.ready()?;
+        self.mod_manager.move_bethesda_plugin(game, plugin, delta)
+    }
+
+    pub fn uri_handlers_registered(&self) -> bool {
+        raesir_backend::mods::uri_handler::handler_status()
+            == raesir_backend::mods::HandlerStatus::Registered
+    }
+
+    pub fn set_uri_handlers_registered(&self, enabled: bool) -> Result<bool, String> {
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Could not locate Raesir executable: {e}"))?;
+            raesir_backend::mods::uri_handler::register_handlers(&exe)?;
+            Ok(true)
+        } else {
+            raesir_backend::mods::uri_handler::unregister_handlers()?;
+            Ok(false)
+        }
+    }
+
+    pub fn drain_pending_uris(&self) -> Vec<String> {
+        raesir_backend::mods::uri_handler::drain_uris(&self.cache)
     }
 
     pub fn mod_files(

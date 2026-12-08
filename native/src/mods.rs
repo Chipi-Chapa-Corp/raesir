@@ -18,6 +18,7 @@ use std::{
 };
 
 mod discovery;
+mod manage_ui;
 mod nexus_ui;
 mod options_ui;
 mod profile_ui;
@@ -33,6 +34,7 @@ struct Row {
     available_version: String,
     page: Option<String>,
     installed: bool,
+    enabled: bool,
     dependency: bool,
     search: String,
     remote: bool,
@@ -164,6 +166,13 @@ pub struct ModBrowser {
     error: Option<String>,
     profiles_open: bool,
     profile_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    overwrite: raesir_backend::mods::OverwriteSummary,
+    overwrite_open: bool,
+    overwrite_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    conflicts: raesir_backend::mods::ConflictReport,
+    script_extender: Option<(raesir_backend::mods::DetectedExtender, bool)>,
+    plugins: Vec<raesir_backend::mods::PluginEntry>,
+    hovered_card: Option<String>,
     thumbnails: thumbnails::Thumbnails,
     card_tilt: CardTilt,
     cleanup_registered: bool,
@@ -198,7 +207,9 @@ impl Launcher {
                     let query = search.read(cx).as_str().trim().to_lowercase();
                     if this.query != query {
                         this.query = query;
-                        if this.filter == 1 || !raesir_backend::mods::can_discover_mods(&this.game)
+                        if this.filter == 1
+                            || this.filter == 3
+                            || !raesir_backend::mods::can_discover_mods(&this.game)
                         {
                             this.filter_rows(cx);
                         } else {
@@ -241,6 +252,13 @@ impl Launcher {
                 error: None,
                 profiles_open: false,
                 profile_bounds: Default::default(),
+                overwrite: Default::default(),
+                overwrite_open: false,
+                overwrite_bounds: Default::default(),
+                conflicts: Default::default(),
+                script_extender: None,
+                plugins: Vec::new(),
+                hovered_card: None,
                 thumbnails: Default::default(),
                 card_tilt: CardTilt::default(),
                 cleanup_registered: false,
@@ -276,6 +294,7 @@ impl ModBrowser {
         }
         let dismissed = had_dialog
             || std::mem::replace(&mut self.profiles_open, false)
+            || std::mem::replace(&mut self.overwrite_open, false)
             || self.details.take().is_some();
         if dismissed {
             self.restore_focus(window, cx);
@@ -534,6 +553,7 @@ impl ModBrowser {
             available_version: String::new(),
             page: url,
             installed: false,
+            enabled: true,
             dependency: false,
             search: String::new(),
             remote: true,
@@ -619,6 +639,7 @@ impl ModBrowser {
             self.install_blockers.clear();
         }
         self.load_discovery(None, refresh, false, cx);
+        self.refresh_mod_management(cx);
         if self.game.store == "steam" || raesir_backend::mods::can_install_modde(&self.game) {
             let backend = self.backend.clone();
             let game = self.game.clone();
@@ -716,6 +737,7 @@ impl ModBrowser {
         }
         self.modde_profile = Some(profile);
         self.rebuild_rows(cx);
+        self.refresh_mod_management(cx);
     }
 
     fn apply_nexus_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
@@ -795,7 +817,7 @@ impl ModBrowser {
                 } else {
                     m.id.clone()
                 };
-                (id, (m.version.as_str(), m.automatic))
+                (id, (m.version.as_str(), m.automatic, m.enabled))
             })
             .collect::<HashMap<_, _>>();
         let mut local = self
@@ -846,12 +868,13 @@ impl ModBrowser {
                     owner: p.owner.clone(),
                     description: p.description.clone(),
                     version: installed_entry
-                        .map_or(p.version.as_str(), |(version, _)| version)
+                        .map_or(p.version.as_str(), |(version, _, _)| version)
                         .to_owned(),
                     available_version: p.version.clone(),
                     page: Some(p.page.clone()).filter(|page| !page.is_empty()),
                     installed: installed_entry.is_some() || workshop_sub,
-                    dependency: installed_entry.is_some_and(|(_, automatic)| automatic),
+                    enabled: installed_entry.map_or(true, |(_, _, enabled)| enabled),
+                    dependency: installed_entry.is_some_and(|(_, automatic, _)| automatic),
                     source: p.source.clone(),
                 }
             })
@@ -933,6 +956,7 @@ impl ModBrowser {
                 available_version: m.version.clone(),
                 page,
                 installed: true,
+                enabled: m.enabled,
                 dependency: m.automatic,
                 source: source.into(),
             })
@@ -961,6 +985,7 @@ impl ModBrowser {
                     "https://steamcommunity.com/sharedfiles/filedetails/?id={wid}"
                 )),
                 installed: true,
+                enabled: true,
                 dependency: false,
                 source: "Steam Workshop".into(),
             });
@@ -1005,7 +1030,24 @@ impl ModBrowser {
         } else {
             matched
         };
-        self.rows = filter_by_kind(&self.all_rows, deduped, self.kind_filter);
+        let mut visible = filter_by_kind(&self.all_rows, deduped, self.kind_filter);
+        if self.filter == 1
+            && let Some(profile) = &self.modde_profile
+        {
+            let order: HashMap<&str, usize> = profile
+                .installed
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| (m.id.as_str(), idx))
+                .collect();
+            visible.sort_by_key(|&idx| {
+                order
+                    .get(self.all_rows[idx].id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        self.rows = visible;
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
         cx.notify();
     }
@@ -1217,6 +1259,7 @@ impl ModBrowser {
         let cover = ready.as_ref().map(|ready| ready.card.clone());
         let title = row.title.clone();
         let installed = row.installed;
+        let enabled = row.enabled;
         let busy = self.installing.as_deref() == Some(&row.id);
         let id = row.id.clone();
         let action_id = id.clone();
@@ -1227,41 +1270,136 @@ impl ModBrowser {
         } else {
             ModAction::Install
         };
-        let actions = div().child(
-            action
-                .unwrap_or(fallback)
-                .button(format!("mod-action-{action_id}"), busy, true, action.err())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    if available && !busy {
-                        this.request_mod_change(action_id.clone(), installed, window, cx);
-                    }
-                })),
-        );
-        let badges = row.dependency.then(|| {
-            div()
-                .absolute()
-                .top(rems(0.5))
-                .left(rems(0.5))
-                .flex()
-                .items_center()
-                .gap(rems(0.3))
-                .child(
-                    div()
-                        .id(format!("mod-dependency-{id}"))
-                        .size(rems(1.9))
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(0x101010b3))
-                        .child(icon("cogged-wheel-system-symbolic").size(rems(1.25)))
-                        .tooltip(|_, cx| {
-                            cx.new(|_| crate::header::Tooltip("Installed as a dependency".into()))
-                                .into()
-                        }),
-                )
-        });
+        let modde_slot = (self.filter == 1)
+            .then(|| {
+                self.modde_profile.as_ref().and_then(|profile| {
+                    let pos = profile.installed.iter().position(|m| m.id == id)?;
+                    Some((pos, profile.installed.len()))
+                })
+            })
+            .flatten();
+        let hovered = self.hovered_card.as_deref() == Some(id.as_str());
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(rems(0.25))
+            .when_some(
+                modde_slot.filter(|_| hovered && !busy && !self.loading),
+                |d, (pos, total)| {
+                    let up_id = id.clone();
+                    let down_id = id.clone();
+                    let toggle_id = id.clone();
+                    let can_up = pos > 0;
+                    let can_down = pos + 1 < total;
+                    d.when(total > 1, |d| {
+                        d.child(
+                            header::button_tooltip(
+                                header::item_action(format!("mod-up-{up_id}"), false)
+                                    .opacity(if can_up { 1. } else { 0.4 })
+                                    .child(icon("collapse").text_color(rgb(0xf0f0f0))),
+                                "Move earlier in load order",
+                            )
+                            .when(can_up, |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.move_installed_mod(up_id.clone(), -1, cx);
+                                }))
+                            }),
+                        )
+                        .child(
+                            header::button_tooltip(
+                                header::item_action(format!("mod-down-{down_id}"), false)
+                                    .opacity(if can_down { 1. } else { 0.4 })
+                                    .child(icon("expand").text_color(rgb(0xf0f0f0))),
+                                "Move later in load order",
+                            )
+                            .when(can_down, |b| {
+                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.move_installed_mod(down_id.clone(), 1, cx);
+                                }))
+                            }),
+                        )
+                    })
+                    .child(
+                        header::button_tooltip(
+                            header::item_action(format!("mod-toggle-{toggle_id}"), false)
+                                .child(
+                                    icon(if enabled { "check" } else { "close" }).text_color(
+                                        if enabled {
+                                            rgb(0x9ff4bc)
+                                        } else {
+                                            rgb(0xb0b0b0)
+                                        },
+                                    ),
+                                ),
+                            if enabled { "Disable mod" } else { "Enable mod" },
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_installed_mod(toggle_id.clone(), !enabled, cx);
+                        })),
+                    )
+                },
+            )
+            .child(
+                action
+                    .unwrap_or(fallback)
+                    .button(format!("mod-action-{action_id}"), busy, true, action.err())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if available && !busy {
+                            this.request_mod_change(action_id.clone(), installed, window, cx);
+                        }
+                    })),
+            );
+        let conflict = (self.filter == 1)
+            .then(|| self.conflict_pill(&id, &title, cx))
+            .flatten();
+        let badges = (row.dependency || conflict.is_some() || (modde_slot.is_some() && !enabled))
+            .then(|| {
+                div()
+                    .absolute()
+                    .top(rems(0.5))
+                    .left(rems(0.5))
+                    .right(rems(0.5))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(rems(0.3))
+                    .when(row.dependency, |d| {
+                        d.child(
+                            div()
+                                .id(format!("mod-dependency-{id}"))
+                                .size(rems(1.9))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgba(0x101010b3))
+                                .child(icon("cogged-wheel-system-symbolic").size(rems(1.25)))
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| {
+                                        crate::header::Tooltip("Installed as a dependency".into())
+                                    })
+                                    .into()
+                                }),
+                        )
+                    })
+                    .when(modde_slot.is_some() && !enabled, |d| {
+                        d.child(
+                            div()
+                                .px(rems(0.5))
+                                .py(rems(0.2))
+                                .rounded_full()
+                                .bg(rgba(0x101010cc))
+                                .text_size(rems(0.8))
+                                .text_color(rgb(0xb0b0b0))
+                                .child("Disabled"),
+                        )
+                    })
+                    .when_some(conflict, |d, badge| d.child(badge))
+            });
         let ratio = self.card_ratio();
         let tilt_id = i as u64;
         let tilt = self.card_tilt.sample(tilt_id);
@@ -1276,12 +1414,15 @@ impl ModBrowser {
         }).flatten();
         let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
         let move_bounds = bounds.clone();
+        let drag_id = id.clone();
+        let drag_title = title.clone();
+        let hover_id = id.clone();
         ArtworkCard {
             width,
             ratio,
             title,
             cover,
-            dimmed: !installed && (available || busy),
+            dimmed: (!installed && (available || busy)) || (installed && !enabled),
             show_title: true,
             tilt,
             warped,
@@ -1301,11 +1442,37 @@ impl ModBrowser {
             }
         }))
         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
-            if !*hovered {
+            if *hovered {
+                if this.hovered_card.as_deref() != Some(hover_id.as_str()) {
+                    this.hovered_card = Some(hover_id.clone());
+                    cx.notify();
+                }
+            } else {
+                if this.hovered_card.as_deref() == Some(hover_id.as_str()) {
+                    this.hovered_card = None;
+                    cx.notify();
+                }
                 this.card_tilt
                     .leave(tilt_id, window, cx, |this| &mut this.card_tilt);
             }
         }))
+        .when_some(modde_slot, |d, (slot_index, _)| {
+            d.on_drag(
+                manage_ui::DraggedMod {
+                    id: drag_id,
+                    title: drag_title,
+                },
+                |dragged, _, _, cx| cx.new(|_| manage_ui::DragPreview(dragged.title.clone())),
+            )
+            .drag_over::<manage_ui::DraggedMod>(|style, _, _, _| {
+                style.border_2().border_color(rgb(0x9ff4bc))
+            })
+            .on_drop::<manage_ui::DraggedMod>(cx.listener(
+                move |this, dragged: &manage_ui::DraggedMod, _, cx| {
+                    this.reorder_installed_mod(dragged.id.clone(), slot_index, cx);
+                },
+            ))
+        })
         .on_click(cx.listener(move |this, _, window, cx| this.open_mod(&id, window, cx)))
         .into_any_element()
     }
@@ -1412,33 +1579,33 @@ impl ModBrowser {
     }
 
     fn installation_filters(&self, cx: &mut Context<Self>) -> Div {
-        pill().children(
-            [
-                ("all", "All mods"),
-                ("installed", "Installed"),
-                ("not-installed", "Not installed"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (name, label))| {
-                let filter = i as u8;
-                filter_button(("mod-filter", i), name, self.filter == filter, label).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if this.filter == filter {
-                            return;
-                        }
-                        let was_installed = this.filter == 1;
-                        this.filter = filter;
-                        if filter == 1 {
-                            this.catalog_task = None;
-                        } else if was_installed {
-                            this.load_discovery(None, false, false, cx);
-                        }
-                        this.filter_rows(cx);
-                    }),
-                )
-            }),
-        )
+        let bethesda = raesir_backend::mods::is_bethesda_game(&self.game);
+        let mut choices: Vec<(&'static str, &'static str, u8)> = vec![
+            ("all", "All mods", 0),
+            ("installed", "Installed", 1),
+            ("not-installed", "Not installed", 2),
+        ];
+        if bethesda {
+            choices.push(("mods", "Plugins", 3));
+        }
+        pill().children(choices.into_iter().enumerate().map(|(i, (name, label, filter))| {
+            filter_button(("mod-filter", i), name, self.filter == filter, label).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if this.filter == filter {
+                        return;
+                    }
+                    let was_local_only = this.filter == 1 || this.filter == 3;
+                    this.filter = filter;
+                    if filter == 1 || filter == 3 {
+                        this.catalog_task = None;
+                        this.refresh_mod_management(cx);
+                    } else if was_local_only {
+                        this.load_discovery(None, false, false, cx);
+                    }
+                    this.filter_rows(cx);
+                }),
+            )
+        }))
     }
 
     fn kind_filters(&self, cx: &mut Context<Self>) -> Div {
@@ -1558,7 +1725,10 @@ impl ModBrowser {
                     .when(
                         self.manages_profiles() && !self.compact_profile_header(viewport),
                         |d| d.child(self.profile_controls(viewport, cx)),
-                    ),
+                    )
+                    .when(!self.overwrite.is_empty(), |d| {
+                        d.child(self.overwrite_pill(cx))
+                    }),
             )
             .child(
                 header::search_field(
@@ -1753,11 +1923,15 @@ impl Render for ModBrowser {
         .min_h_0()
         .w_full();
         let profile_bounds = self.profile_bounds.get();
+        let overwrite_bounds = self.overwrite_bounds.get();
         let compact = self.compact_profile_header(viewport);
         let import_deadlock = raesir_backend::mods::can_install_gamebanana(&self.game);
         let import = ((self.can_install_nexus() && self.nexus_url().is_some())
             || self.can_install_modde())
             && !add_card;
+        let script_extender_toggle = (self.filter == 1 || self.filter == 3)
+            .then(|| self.script_extender_pill(cx))
+            .flatten();
         let warnings = self
             .snapshot
             .iter()
@@ -1792,39 +1966,45 @@ impl Render for ModBrowser {
                     )
                 },
             )
-            .when(import || import_deadlock || compact, |d| {
-                d.child(
-                    div()
-                        .mx(rems(1.5))
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(rems(0.6))
-                        .when(compact && self.manages_profiles(), |d| {
-                            d.child(self.profile_controls(viewport, cx))
-                        })
-                        .when(compact, |d| {
-                            d.child(self.order_filters(cx))
-                                .when(self.shows_installation_filter(), |d| {
-                                    d.child(self.installation_filters(cx))
-                                })
-                                .when(self.manages_profiles(), |d| d.child(self.kind_filters(cx)))
-                                .child(self.source_filters(cx))
-                        })
-                        .when(import, |d| d.child(self.nexus_import_button(cx)))
-                        .when(import_deadlock, |d| {
-                            d.child(
-                                crate::views::pill_button(
-                                    "import-deadlock",
-                                    "Import VPK or archive",
+            .when(
+                import || import_deadlock || compact || script_extender_toggle.is_some(),
+                |d| {
+                    d.child(
+                        div()
+                            .mx(rems(1.5))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rems(0.6))
+                            .when(compact && self.manages_profiles(), |d| {
+                                d.child(self.profile_controls(viewport, cx))
+                            })
+                            .when(compact, |d| {
+                                d.child(self.order_filters(cx))
+                                    .when(self.shows_installation_filter(), |d| {
+                                        d.child(self.installation_filters(cx))
+                                    })
+                                    .when(self.manages_profiles(), |d| {
+                                        d.child(self.kind_filters(cx))
+                                    })
+                                    .child(self.source_filters(cx))
+                            })
+                            .when_some(script_extender_toggle, |d, toggle| d.child(toggle))
+                            .when(import, |d| d.child(self.nexus_import_button(cx)))
+                            .when(import_deadlock, |d| {
+                                d.child(
+                                    crate::views::pill_button(
+                                        "import-deadlock",
+                                        "Import VPK or archive",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_deadlock_archive(cx)
+                                    })),
                                 )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.import_deadlock_archive(cx)),
-                                ),
-                            )
-                        }),
-                )
-            })
+                            }),
+                    )
+                },
+            )
             .when_some(
                 self.snapshot.as_ref().filter(|s| s.uses_smapi()),
                 |d, snapshot| d.child(self.smapi_controls(snapshot)),
@@ -1835,7 +2015,8 @@ impl Render for ModBrowser {
                     .and_then(|_| self.nexus_sign_in_banner(cx)),
                 |d, banner| d.child(banner),
             )
-            .when(waiting, |d| {
+            .when(self.filter == 3, |d| d.child(self.plugins_view(cx)))
+            .when(self.filter != 3 && waiting, |d| {
                 d.child(
                     div()
                         .flex_1()
@@ -1858,7 +2039,7 @@ impl Render for ModBrowser {
                     )
                 },
             )
-            .when(!waiting && empty, |d| {
+            .when(self.filter != 3 && !waiting && empty, |d| {
                 let hint = if self.query.is_empty() && self.filter == 0 {
                     "The connected catalogs returned no mods for this game."
                 } else {
@@ -1866,8 +2047,8 @@ impl Render for ModBrowser {
                 };
                 d.child(crate::views::empty_state("No matching mods", Some(hint), None).flex_1())
             })
-            .when(!empty, |d| d.child(rows))
-            .when(!waiting && self.catalog_task.is_some(), |d| {
+            .when(self.filter != 3 && !empty, |d| d.child(rows))
+            .when(self.filter != 3 && !waiting && self.catalog_task.is_some(), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -1881,6 +2062,9 @@ impl Render for ModBrowser {
             .child(self.header(viewport, window, cx))
             .when(self.profiles_open, |d| {
                 d.child(self.profile_menu(profile_bounds, cx))
+            })
+            .when(self.overwrite_open && !self.overwrite.is_empty(), |d| {
+                d.child(self.overwrite_menu(overwrite_bounds, cx))
             })
             .when(self.dialog.is_some(), |d| d.child(self.profile_dialog(cx)))
             .into_any_element()
@@ -2073,6 +2257,7 @@ mod tests {
             available_version: version.into(),
             page: None,
             installed: false,
+            enabled: true,
             dependency: false,
             search: String::new(),
             remote: false,

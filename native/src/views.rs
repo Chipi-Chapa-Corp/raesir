@@ -532,6 +532,10 @@ impl Launcher {
                     cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
                     cx.notify();
                 })))
+            .child(setting_switch("mod-uri-handlers-setting", "Handle nxm:// & ror2mm:// links", self.uri_handlers_registered)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_uri_handlers(cx);
+                })))
             .child(
                 div()
                     .flex()

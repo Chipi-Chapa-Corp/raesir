@@ -9,6 +9,8 @@ use std::{collections::HashMap, sync::Arc};
 impl Launcher {
     pub fn start(&mut self, cx: &mut Context<Self>) {
         crate::compatibility::load_cached(self, cx);
+        self.refresh_uri_handlers_status(cx);
+        self.watch_uri_inbox(cx);
         let backend = self.backend.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let cached = cx
@@ -128,6 +130,7 @@ impl Launcher {
             });
         }
         self.report = Some(report);
+        self.drain_uri_inbox(cx);
         self.start_mod_updates(cx);
         self.start_game_updates(cx);
         self.set_download_progress(self.backend.current_download_progress(), cx);
@@ -1167,5 +1170,225 @@ impl Launcher {
         });
         self.store_claim_task = Some((key_for_task, task));
         cx.notify();
+    }
+
+    pub fn refresh_uri_handlers_status(&mut self, cx: &mut Context<Self>) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let registered = cx
+                .background_executor()
+                .spawn(async move { backend.uri_handlers_registered() })
+                .await;
+            this.update(cx, |this, cx| {
+                if this.uri_handlers_registered != registered {
+                    this.uri_handlers_registered = registered;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn toggle_uri_handlers(&mut self, cx: &mut Context<Self>) {
+        let target = !self.uri_handlers_registered;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.set_uri_handlers_registered(target) })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(registered) => {
+                        this.uri_handlers_registered = registered;
+                        this.notice(
+                            if registered {
+                                "Raesir now handles nxm:// and ror2mm:// mod links".into()
+                            } else {
+                                "Unregistered Raesir as mod link handler".into()
+                            },
+                            cx,
+                        );
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn watch_uri_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.uri_inbox_watching {
+            return;
+        }
+        self.uri_inbox_watching = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if this.closing {
+                            this.uri_inbox_watching = false;
+                            return false;
+                        }
+                        if this.report.is_some() {
+                            this.drain_uri_inbox(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn drain_uri_inbox(&mut self, cx: &mut Context<Self>) {
+        if self.closing || self.report.is_none() {
+            return;
+        }
+        let uris = self.backend.drain_pending_uris();
+        for raw in uris {
+            self.handle_mod_uri(raw, cx);
+        }
+    }
+
+    fn handle_mod_uri(&mut self, raw: String, cx: &mut Context<Self>) {
+        use raesir_backend::mods::{ModUri, uri_handler};
+        let parsed = match uri_handler::parse_mod_uri(&raw) {
+            Ok(uri) => uri,
+            Err(error) => {
+                self.notice(error, cx);
+                return;
+            }
+        };
+        let Some(report) = self.report.clone() else {
+            return;
+        };
+        match parsed {
+            ModUri::Nxm(link) => {
+                let Some(game) = uri_handler::match_nxm_game(&report.catalog, &link.domain).cloned()
+                else {
+                    self.notice(
+                        format!("No installed game matched Nexus domain '{}'", link.domain),
+                        cx,
+                    );
+                    return;
+                };
+                let title = game.title.clone();
+                self.notice_until_replaced(
+                    format!("Installing Nexus mod #{} for {title}…", link.mod_id),
+                    cx,
+                );
+                let backend = self.backend.clone();
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { backend.install_nxm_mod(&game, &link) })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        match result {
+                            Ok((raesir_backend::mods::NexusInstall::Installed(_), report)) => {
+                                if let Some(report) = report {
+                                    this.apply_report(report, cx);
+                                }
+                                if let Some(mods) = &this.mods {
+                                    mods.update(cx, |mods, cx| mods.refresh_mod_management(cx));
+                                }
+                                this.notice(format!("Installed Nexus mod for {title}"), cx);
+                            }
+                            Ok((raesir_backend::mods::NexusInstall::BrowserDownload, _)) => {
+                                this.notice(
+                                    "Sign in to Nexus Mods or download the archive from the browser"
+                                        .into(),
+                                    cx,
+                                );
+                            }
+                            Ok((raesir_backend::mods::NexusInstall::ChooseFile(_), _)) => {
+                                this.notice(
+                                    "Select a file in the Mods page to install".into(),
+                                    cx,
+                                );
+                            }
+                            Err(error) => this.notice(error, cx),
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            ModUri::Ror2mm(link) => {
+                let package_id = link.package_id();
+                let open_game = self
+                    .mods
+                    .as_ref()
+                    .map(|page| page.read(cx).game().clone())
+                    .filter(|game| raesir_backend::mods::community(game).is_some());
+                let candidates: Vec<_> = open_game
+                    .into_iter()
+                    .chain(
+                        report
+                            .catalog
+                            .iter()
+                            .filter(|g| {
+                                raesir_backend::catalog::local(&g.installations)
+                                    && raesir_backend::mods::community(g).is_some()
+                            })
+                            .cloned(),
+                    )
+                    .collect();
+                if candidates.is_empty() {
+                    self.notice(
+                        format!("No local Thunderstore game found for {package_id}"),
+                        cx,
+                    );
+                    return;
+                }
+                self.notice_until_replaced(format!("Installing {package_id}…"), cx);
+                let backend = self.backend.clone();
+                cx.spawn(async move |this, cx| {
+                    let pkg = package_id.clone();
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move {
+                            for game in candidates {
+                                if let Ok(snapshot) = backend.mod_catalog(&game, false)
+                                    && snapshot.packages.iter().any(|p| p.id == pkg)
+                                {
+                                    let (_, report) = backend.install_mod(&game, &pkg)?;
+                                    return Ok((game.title, report));
+                                }
+                            }
+                            Err(format!(
+                                "No installed Thunderstore game lists {pkg}"
+                            ))
+                        })
+                        .await;
+                    this.update(cx, |this, cx| {
+                        match result {
+                            Ok((title, report)) => {
+                                this.apply_report(report, cx);
+                                if let Some(mods) = &this.mods {
+                                    mods.update(cx, |mods, cx| mods.refresh_mod_management(cx));
+                                }
+                                this.notice(format!("Installed {package_id} for {title}"), cx);
+                            }
+                            Err(error) => this.notice(error, cx),
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+        }
     }
 }

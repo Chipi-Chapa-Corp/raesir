@@ -138,7 +138,14 @@ impl Manager {
             return Vec::new();
         }
         let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
-        let mut errors = Vec::new();
+        let mut errors = overlay::cleanup_stale(&self.data, |dir| {
+            game_running(dir)
+                || self
+                    .active
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(dir)
+        });
         for entry in fs::read_dir(self.data.join("staged"))
             .into_iter()
             .flatten()
@@ -294,7 +301,22 @@ impl Manager {
         } else {
             plan.to_command(&game_dir).map_err(|e| e.to_string())?
         };
-        command.envs(plan.env).current_dir(&game_dir);
+        let mut env = plan.env;
+        if proton {
+            let exe_dirs = dll_overrides::exe_dirs(&game_dir);
+            let detected = dll_overrides::detect_proxy_dlls(&[&profile.path], &exe_dirs);
+            if !detected.is_empty() {
+                if let Some((_, existing)) = env.iter_mut().find(|(k, _)| k == "WINEDLLOVERRIDES") {
+                    *existing = dll_overrides::merge_winedlloverrides(Some(existing), &detected);
+                } else {
+                    env.push((
+                        "WINEDLLOVERRIDES".into(),
+                        dll_overrides::merge_winedlloverrides(None, &detected),
+                    ));
+                }
+            }
+        }
+        command.envs(env).current_dir(&game_dir);
         Ok((command, profile.path.clone(), game_dir, context))
     }
 
@@ -502,11 +524,13 @@ impl Manager {
             fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
         }
-        self.stage(game, &profile, &game_dir, &context, &receipt_dir)?;
+        let overlay_guard =
+            self.stage_or_overlay(game, &profile, &game_dir, &context, &receipt_dir)?;
         let receipt_identity = fs::read(receipt_dir.join("receipt.json")).ok();
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
+                drop(overlay_guard);
                 restore(&receipt_dir)?;
                 return Err(format!("Could not launch modded game: {e}"));
             }
@@ -522,6 +546,7 @@ impl Manager {
         std::thread::spawn(move || {
             let _lease = lease;
             let _revision_lease = revision_lease;
+            let _overlay = overlay_guard;
             let exited = child
                 .wait()
                 .map_err(|e| format!("Could not wait for modded game: {e}"));
@@ -531,6 +556,7 @@ impl Manager {
                 std::thread::sleep(Duration::from_secs(2));
             }
             let _guard = operation.lock().unwrap_or_else(|e| e.into_inner());
+            drop(_overlay);
             if fs::read(receipt_dir.join("receipt.json")).ok() != receipt_identity {
                 let _ = tx.send(Ok(()));
                 return;
@@ -557,8 +583,24 @@ impl Manager {
     pub fn restore_for_game(&self, game: &LibraryGame) -> Result<(), String> {
         let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         let noita = recipes::for_game(game).is_some();
+        if let Some(target) = super::modde::Target::resolve(game) {
+            let _ = plugins::recover_target(&target);
+        }
         for installation in game.installations.iter().filter(|i| i.os == Os::host()) {
             if let Ok(dir) = Path::new(&installation.path).canonicalize() {
+                if overlay::is_ours_mounted(&self.data, &dir) {
+                    let _lease = self.game_lease(&dir)?;
+                    if game_running(&dir)
+                        || self
+                            .active
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&dir)
+                    {
+                        return Err("Close the modded game before starting another launch".into());
+                    }
+                    overlay::unmount_ours(&self.data, &dir)?;
+                }
                 let staged = self.stage_dir(&dir);
                 if noita
                     || staged.join("receipt.json").exists()
@@ -597,6 +639,42 @@ impl Manager {
         self.data
             .join("staged")
             .join(hash(game_dir.to_string_lossy().as_bytes()))
+    }
+
+    /// Mounts staged loader files via `fuse-overlayfs` on Linux (outside
+    /// Flatpak) so the game folder remains vanilla and runtime writes land in
+    /// `overwrite/`. Falls back to direct staging on Flatpak, Windows, or when
+    /// FUSE is unavailable.
+    pub(super) fn stage_or_overlay(
+        &self,
+        game: &LibraryGame,
+        profile: &Path,
+        game_dir: &Path,
+        context: &LaunchContext,
+        receipt_dir: &Path,
+    ) -> Result<Option<overlay::OverlayMount>, String> {
+        if !self.overlay_enabled() {
+            self.stage(game, profile, game_dir, context, receipt_dir)?;
+            return Ok(None);
+        }
+        let slug = community(game).ok_or("Thunderstore does not list this game")?;
+        let layer_dir = receipt_dir.join("overlay-layer");
+        overlay::remove_any(&layer_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&layer_dir).map_err(|e| e.to_string())?;
+        let files = launch::stage_for_launch_in(profile, &ECOSYSTEM, slug, &layer_dir, context)
+            .map_err(|e| e.to_string())?;
+        launch::ensure_loader_scripts_executable(profile).map_err(|e| e.to_string())?;
+        for source in &files {
+            if source.strip_prefix(&layer_dir).ok() == Some(Path::new("doorstop_config.ini")) {
+                let text = fs::read_to_string(source).map_err(|e| e.to_string())?;
+                fs::write(source, disable_doorstop(&text)).map_err(|e| e.to_string())?;
+            }
+        }
+        // Record empty receipt so revision pruning retains the active profile.
+        self.stage_mirror(profile, game_dir, &layer_dir, &[], receipt_dir)?;
+        let dirs = overlay::OverlayDirs::for_game(&self.data, game_dir);
+        let mounted = overlay::mount(&self.app_data, &self.data, &dirs, game_dir, &[layer_dir])?;
+        Ok(Some(mounted))
     }
 
     fn stage(
@@ -901,11 +979,13 @@ mod tests {
     fn manager_fixture(root: &Path, leases: &Path) -> Manager {
         Manager {
             data: root.join("data"),
+            app_data: root.to_path_buf(),
             cache: root.join("cache"),
             catalogs: Mutex::new(HashMap::new()),
             operation: Arc::new(Mutex::new(())),
             active: Default::default(),
             leases: leases.into(),
+            overlay_disabled: true,
         }
     }
 
@@ -975,11 +1055,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manager = Manager {
             data: dir.path().join("data"),
+            app_data: dir.path().to_path_buf(),
             cache: dir.path().join("cache"),
             catalogs: Mutex::new(HashMap::new()),
             operation: Arc::new(Mutex::new(())),
             active: Default::default(),
             leases: dir.path().join("leases"),
+            overlay_disabled: true,
         };
         let game = crate::catalog::entry("steam", "3527290", "Fixture", vec![], "test");
         let profile = dir.path().join("profile");
