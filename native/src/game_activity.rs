@@ -204,10 +204,11 @@ impl Launcher {
             })
     }
 
-    pub(crate) fn refresh_game_activity(&self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh_game_activity(&mut self, cx: &mut Context<Self>) {
         if let Some(details) = &self.details {
             details.update(cx, |page, cx| page.update_play_button(self, cx));
         }
+        self.sync_replay_runtime(cx);
         cx.notify();
     }
 

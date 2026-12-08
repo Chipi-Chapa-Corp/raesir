@@ -10,6 +10,7 @@ impl Launcher {
     pub fn start(&mut self, cx: &mut Context<Self>) {
         crate::compatibility::load_cached(self, cx);
         self.start_proton_auto_updates(cx);
+        self.sync_overlay_watcher(cx);
         let backend = self.backend.clone();
         self.load_task = Some(cx.spawn(async move |this, cx| {
             let cached = cx
@@ -501,6 +502,14 @@ impl Launcher {
 
     pub fn action(&mut self, key: String, kind: &'static str, cx: &mut Context<Self>) {
         if self.closing {
+            return;
+        }
+        if kind == "game-settings" {
+            self.game_menu = None;
+            if let Some(game) = self.games.iter().find(|g| g.source.key == key) {
+                let source = Arc::new(game.source.clone());
+                self.open_replay_game_settings(source, cx);
+            }
             return;
         }
         if kind == "quit" {
@@ -1000,6 +1009,10 @@ impl Launcher {
         if self.closing {
             return;
         }
+        self.closing = true;
+        self.close_overlay_window(cx);
+        self.close_toast_window(cx);
+        self.overlay.watcher = None;
         self.details = None;
         self.mods = None;
         self.menu = false;

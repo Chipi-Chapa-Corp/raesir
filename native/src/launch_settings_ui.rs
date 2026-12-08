@@ -355,6 +355,7 @@ impl Launcher {
                 )
                 .child({
                     let switch_key = game_key.clone();
+                    let replay_game = std::sync::Arc::new(state.game.clone());
                     div()
                         .flex()
                         .items_center()
@@ -367,6 +368,13 @@ impl Launcher {
                                 })),
                         )
                         .child(chip("active-launch-settings", "Launch & compatibility", true))
+                        .child(
+                            chip("launch-switch-to-replay-settings", "Instant Replay", false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_and_close_launch_settings(cx);
+                                    this.open_replay_game_settings(replay_game.clone(), cx);
+                                })),
+                        )
                 })
                 .child(
                     div()

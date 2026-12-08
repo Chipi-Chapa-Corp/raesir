@@ -1135,6 +1135,14 @@ impl DetailsPage {
         }));
         cx.notify();
     }
+    pub fn refresh_local_media(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = &self.data {
+            let mut updated = (**existing).clone();
+            self.backend.attach_local_captures(&self.game.key, &mut updated);
+            self.apply_details(Arc::new(updated), cx);
+        }
+    }
+
     fn apply_details(&mut self, data: Arc<Details>, cx: &mut Context<Self>) {
         let selected = self
             .data

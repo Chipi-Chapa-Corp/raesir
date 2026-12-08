@@ -1672,7 +1672,8 @@ impl Launcher {
                                 .text_color(rgb(0x9ff4bc))
                                 .child("Cover & metadata"),
                         )
-                        .child(
+                        .child({
+                            let launch_key = game_key.clone();
                             div()
                                 .id("switch-to-launch-settings")
                                 .px(rems(0.6))
@@ -1685,9 +1686,34 @@ impl Launcher {
                                 .text_color(rgb(0xdce6e1))
                                 .child("Launch & compatibility")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    let key = game_key.clone();
+                                    let key = launch_key.clone();
                                     this.close_game_settings(window, cx);
                                     this.open_launch_settings(key, cx);
+                                }))
+                        })
+                        .child(
+                            div()
+                                .id("switch-to-replay-settings")
+                                .px(rems(0.6))
+                                .py(rems(0.26))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_size(rems(0.86))
+                                .bg(rgba(0xffffff12))
+                                .hover(|s| s.bg(rgba(0xffffff22)))
+                                .text_color(rgb(0xdce6e1))
+                                .child("Instant Replay")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let key = game_key.clone();
+                                    this.close_game_settings(window, cx);
+                                    if let Some(game) = this
+                                        .games
+                                        .iter()
+                                        .find(|g| g.source.key == key)
+                                        .map(|g| Arc::new(g.source.clone()))
+                                    {
+                                        this.open_replay_game_settings(game, cx);
+                                    }
                                 })),
                         ),
                 )
