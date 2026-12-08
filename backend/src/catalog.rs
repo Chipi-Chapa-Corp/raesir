@@ -141,6 +141,8 @@ pub fn entry(
         mods: None,
         modded_launch: false,
         steam_play_history: None,
+        metadata_steam_appid: None,
+        metadata_launchbox_url: None,
     }
 }
 

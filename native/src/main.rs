@@ -25,6 +25,7 @@ mod details;
 mod downloads;
 mod eac_ui;
 mod game_activity;
+mod game_settings_ui;
 mod header;
 mod icons;
 mod library;
@@ -91,6 +92,7 @@ struct Launcher {
     )>,
     eac_modal: Option<eac_ui::EacModalState>,
     eac_task: Option<Task<()>>,
+    game_settings: Option<game_settings_ui::GameSettingsState>,
     nexus_account: nexus_account::NexusAccount,
     _activation: Subscription,
     last_refresh: Instant,
@@ -250,6 +252,7 @@ impl Launcher {
             provider_task: None,
             eac_modal: None,
             eac_task: None,
+            game_settings: None,
             nexus_account: Default::default(),
             _activation: activation,
             last_refresh: Instant::now(),
@@ -324,6 +327,13 @@ impl Launcher {
             launcher.open_eac_setup(cx);
         }
         launcher
+    }
+
+    pub(crate) fn has_modal_open(&self) -> bool {
+        self.game_settings.is_some()
+            || self.providers_open
+            || self.eac_modal.is_some()
+            || self.confirm.is_some()
     }
 
     pub(crate) fn in_store_mode(&self) -> bool {
@@ -611,6 +621,7 @@ impl Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.game_settings.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1446,6 +1457,7 @@ impl Render for Launcher {
             || self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.game_settings.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -1556,6 +1568,11 @@ impl Render for Launcher {
                     cx.stop_propagation();
                     return;
                 }
+                if this.game_settings.is_some() {
+                    this.close_game_settings(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.providers_open {
                     this.providers_open = false;
                     cx.stop_propagation();
@@ -1631,6 +1648,11 @@ impl Render for Launcher {
                     if this.confirm.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
+                        return;
+                    }
+                    if this.game_settings.is_some() {
+                        this.close_game_settings(window, cx);
+                        cx.stop_propagation();
                         return;
                     }
                     if this.mods.is_some() && (this.menu || this.downloads_open) {
@@ -1769,6 +1791,9 @@ impl Render for Launcher {
             .when(self.providers_open, |d| d.child(self.providers_modal(cx)))
             .when(self.eac_modal.is_some(), |d| {
                 d.child(self.eac_modal_view(cx))
+            })
+            .when(self.game_settings.is_some(), |d| {
+                d.child(self.game_settings_modal(cx))
             })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))

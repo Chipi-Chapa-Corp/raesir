@@ -42,6 +42,21 @@ impl<V: Clone> Recent<V> {
         }
     }
 
+    pub(crate) fn remove_prefix(&mut self, prefix: &str) {
+        let keys: Vec<String> = self
+            .entries
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some((_, cost)) = self.entries.remove(&key) {
+                self.cost -= cost;
+            }
+            self.order.retain(|item| item != &key);
+        }
+    }
+
     fn touch(&mut self, key: &str) {
         if self.order.back().is_some_and(|last| last == key) {
             return;

@@ -21,10 +21,14 @@ pub struct Ratings {
 }
 
 pub(crate) fn app_id(game: &LibraryGame) -> Option<u32> {
-    (game.store == "steam")
-        .then(|| game.id.parse().ok())
-        .flatten()
+    game.metadata_steam_appid
         .filter(|id| *id > 0)
+        .or_else(|| {
+            (game.store == "steam")
+                .then(|| game.id.parse().ok())
+                .flatten()
+                .filter(|id| *id > 0)
+        })
 }
 
 impl Ratings {
@@ -318,5 +322,18 @@ mod tests {
         assert!(!should_resort_visible(false, true, true));
         assert!(should_resort_visible(true, false, false));
         assert!(should_resort_visible(true, true, false));
+    }
+
+    #[test]
+    fn steam_appid_override_drives_compatibility_for_any_store() {
+        let mut epic = raesir_backend::catalog::entry("epic", "abc", "Control", vec![], "epic");
+        assert_eq!(app_id(&epic), None);
+        epic.metadata_steam_appid = Some(870780);
+        assert_eq!(app_id(&epic), Some(870780));
+
+        let mut steam = raesir_backend::catalog::entry("steam", "620", "Portal 2", vec![], "steam");
+        assert_eq!(app_id(&steam), Some(620));
+        steam.metadata_steam_appid = Some(400);
+        assert_eq!(app_id(&steam), Some(400));
     }
 }

@@ -28,6 +28,7 @@ pub struct Backend {
     mod_launches: Mutex<Vec<raesir_backend::mods::LaunchTask>>,
     fixture: Option<PathBuf>,
     report: RwLock<Option<Arc<Report>>>,
+    raw_report: RwLock<Option<Arc<Report>>>,
     achievement_icons: Mutex<HashMap<String, Arc<gpui::RenderImage>>>,
     // Pages opened this session, so reopening a game renders without skeletons.
     details_pages: Mutex<Recent<Arc<raesir_backend::details::Details>>>,
@@ -93,7 +94,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Details are cached per localized title, like the on-disk details cache.
 fn page_key(game: &LibraryGame) -> String {
-    format!("{}\n{}", game.key, game.title)
+    format!("{}\n{}\n{:?}", game.key, game.title, game.metadata_steam_appid)
 }
 
 fn merge_download_progress(live: Option<Progress>, disk: Progress) -> Progress {
@@ -132,6 +133,7 @@ impl Backend {
             mod_launches: Mutex::new(Vec::new()),
             fixture: std::env::var_os("RAESIR_LIBRARY_FIXTURE").map(PathBuf::from),
             report: RwLock::new(None),
+            raw_report: RwLock::new(None),
             achievement_icons: Mutex::new(HashMap::new()),
             details_pages: Mutex::new(Recent::new(REMEMBERED_PAGES)),
             stats_pages: Mutex::new(Recent::new(REMEMBERED_PAGES)),
@@ -188,7 +190,8 @@ impl Backend {
                 game.mods.is_none() && raesir_backend::mods::modded_launch_available(game);
         }
         let mut current = self.report.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(previous) = current.as_ref() {
+        let mut raw = self.raw_report.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(previous) = raw.as_ref() {
             for game in &mut report.catalog {
                 if game.title == game.id
                     && let Some(old) = previous
@@ -200,6 +203,10 @@ impl Backend {
                 }
             }
         }
+        *raw = Some(Arc::new(report.clone()));
+        drop(raw);
+        let settings = raesir_backend::game_settings::load(&self.data);
+        raesir_backend::game_settings::apply_to_report(&mut report, &settings);
         let report = Arc::new(report);
         *current = Some(report.clone());
         drop(current);
@@ -210,11 +217,40 @@ impl Backend {
     fn set_cached(&self, mut report: Report) -> Arc<Report> {
         report.catalog.retain(raesir_backend::catalog::visible);
         let mut current = self.report.write().unwrap_or_else(|e| e.into_inner());
+        *self.raw_report.write().unwrap_or_else(|e| e.into_inner()) =
+            Some(Arc::new(report.clone()));
+        let settings = raesir_backend::game_settings::load(&self.data);
+        raesir_backend::game_settings::apply_to_report(&mut report, &settings);
         let report = Arc::new(report);
         *current = Some(report.clone());
         drop(current);
         self.invalidate_provider_statuses();
         report
+    }
+
+    fn reapply_game_settings(&self) -> Option<Arc<Report>> {
+        let base = self
+            .raw_report
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()?;
+        let mut report = (*base).clone();
+        let settings = raesir_backend::game_settings::load(&self.data);
+        raesir_backend::game_settings::apply_to_report(&mut report, &settings);
+        let report = Arc::new(report);
+        *self.report.write().unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        Some(report)
+    }
+
+    pub fn original_game(&self, key: &str) -> Option<LibraryGame> {
+        self.raw_report
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()?
+            .catalog
+            .iter()
+            .find(|g| g.key == key)
+            .cloned()
     }
 
     fn invalidate_provider_statuses(&self) {
@@ -337,7 +373,7 @@ impl Backend {
         let _guard = self.operation.lock().unwrap_or_else(|e| e.into_inner());
         self.ready()?;
         let mut report = self
-            .report
+            .raw_report
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
@@ -371,7 +407,7 @@ impl Backend {
         self.ready()?;
         storage::write_json(&self.data.join("owned.json"), &owned)?;
         let report = self
-            .report
+            .raw_report
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -446,7 +482,7 @@ impl Backend {
             return Err("Client actions are disabled in the fixture profile".into());
         }
         let report = self
-            .report
+            .raw_report
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -1484,7 +1520,7 @@ impl Backend {
     pub fn refresh_mods(&self) -> Result<Arc<Report>, String> {
         self.ready()?;
         let report = self
-            .report
+            .raw_report
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -1594,6 +1630,166 @@ impl Backend {
         let details = Arc::new(details);
         lock(&self.details_pages).insert(page_key(game), details.clone(), 1);
         details
+    }
+
+    pub fn invalidate_details(&self, game_key: &str) {
+        lock(&self.details_pages).remove_prefix(&format!("{game_key}\n"));
+    }
+
+    pub fn game_override(&self, key: &str) -> raesir_backend::game_settings::GameOverride {
+        raesir_backend::game_settings::get(&self.data, key)
+    }
+
+    pub fn steamgriddb_api_key(&self) -> Option<String> {
+        raesir_backend::game_settings::steamgriddb_api_key(&self.data)
+    }
+
+    pub fn set_steamgriddb_api_key(&self, key: Option<String>) -> Result<(), String> {
+        raesir_backend::game_settings::set_steamgriddb_api_key(&self.data, key)
+    }
+
+    pub fn update_game_override(
+        &self,
+        key: &str,
+        mutate: impl FnOnce(&mut raesir_backend::game_settings::GameOverride),
+    ) -> Result<(raesir_backend::game_settings::GameOverride, Option<Arc<Report>>), String> {
+        let updated = raesir_backend::game_settings::update(&self.data, key, mutate)?;
+        self.invalidate_details(key);
+        Ok((updated, self.reapply_game_settings()))
+    }
+
+    pub fn import_local_cover(
+        &self,
+        key: &str,
+        source: &Path,
+    ) -> Result<(raesir_backend::game_settings::GameOverride, Option<Arc<Report>>), String> {
+        raesir_backend::game_settings::import_local_cover(&self.data, key, source)?;
+        let updated = raesir_backend::game_settings::get(&self.data, key);
+        Ok((updated, self.reapply_game_settings()))
+    }
+
+    pub fn import_remote_cover(
+        &self,
+        key: &str,
+        url: &str,
+    ) -> Result<(raesir_backend::game_settings::GameOverride, Option<Arc<Report>>), String> {
+        raesir_backend::game_settings::import_remote_cover(&self.data, key, url)?;
+        let updated = raesir_backend::game_settings::get(&self.data, key);
+        Ok((updated, self.reapply_game_settings()))
+    }
+
+    pub fn reset_game_cover(
+        &self,
+        key: &str,
+    ) -> Result<(raesir_backend::game_settings::GameOverride, Option<Arc<Report>>), String> {
+        let updated = raesir_backend::game_settings::reset_cover(&self.data, key)?;
+        Ok((updated, self.reapply_game_settings()))
+    }
+
+    pub fn search_covers(
+        &self,
+        source: raesir_backend::game_settings::CoverSource,
+        query: &str,
+        steam_app_id: Option<u32>,
+        launchbox_path: Option<&str>,
+    ) -> Result<Vec<raesir_backend::game_settings::CoverCandidate>, String> {
+        self.ready()?;
+        match source {
+            raesir_backend::game_settings::CoverSource::SteamGridDb => {
+                let key = self
+                    .steamgriddb_api_key()
+                    .ok_or("Add a SteamGridDB API key to search SteamGridDB covers.")?;
+                raesir_backend::game_settings::search_steamgriddb_covers(&key, query, steam_app_id)
+            }
+            raesir_backend::game_settings::CoverSource::LaunchBox => {
+                raesir_backend::game_settings::search_launchbox_covers(query, launchbox_path)
+            }
+        }
+    }
+
+    pub fn search_steam_matches(
+        &self,
+        query: &str,
+    ) -> Result<Vec<raesir_backend::game_settings::SteamMatch>, String> {
+        self.ready()?;
+        raesir_backend::game_settings::search_steam_matches(query)
+    }
+
+    pub fn search_launchbox_games(
+        &self,
+        query: &str,
+    ) -> Result<Vec<raesir_backend::game_settings::LaunchBoxMatch>, String> {
+        self.ready()?;
+        raesir_backend::game_settings::search_launchbox_games(query)
+    }
+
+    pub fn cached_hltb(
+        &self,
+        game: &LibraryGame,
+    ) -> Option<Option<raesir_backend::hltb::HltbEntry>> {
+        let entry = self.game_override(&game.key);
+        raesir_backend::hltb::cached(&self.cache, &game.key, &game.title, entry.hltb.as_ref())
+    }
+
+    pub fn fetch_hltb(
+        &self,
+        game: &LibraryGame,
+        year: Option<i32>,
+        force: bool,
+    ) -> Result<Option<raesir_backend::hltb::HltbEntry>, String> {
+        self.ready()?;
+        if self.fixture.is_some() {
+            return Ok(self.cached_hltb(game).flatten());
+        }
+        let entry = self.game_override(&game.key);
+        raesir_backend::hltb::get_or_fetch(
+            &self.cache,
+            &game.key,
+            &game.title,
+            year,
+            entry.hltb.as_ref(),
+            force,
+        )
+    }
+
+    pub fn search_hltb(&self, query: &str) -> Result<Vec<raesir_backend::hltb::SearchHit>, String> {
+        self.ready()?;
+        raesir_backend::hltb::search(query)
+    }
+
+    pub fn set_hltb_match(
+        &self,
+        game: &LibraryGame,
+        hit: Option<&raesir_backend::hltb::SearchHit>,
+    ) -> Result<(Option<raesir_backend::hltb::HltbEntry>, raesir_backend::game_settings::GameOverride), String> {
+        let (override_val, entry) = match hit {
+            Some(hit) if hit.game_id != 0 => {
+                let saved =
+                    raesir_backend::hltb::save_manual_hit(&self.cache, &game.key, &game.title, hit)?;
+                (
+                    raesir_backend::hltb::HltbOverride::Game { id: hit.game_id },
+                    Some(saved),
+                )
+            }
+            _ => {
+                raesir_backend::hltb::forget_cache(&self.cache, &game.key);
+                (raesir_backend::hltb::HltbOverride::None, None)
+            }
+        };
+        let updated = raesir_backend::game_settings::update(&self.data, &game.key, |o| {
+            o.hltb = Some(override_val);
+        })?;
+        Ok((entry, updated))
+    }
+
+    pub fn clear_hltb_match(
+        &self,
+        game_key: &str,
+    ) -> Result<raesir_backend::game_settings::GameOverride, String> {
+        raesir_backend::hltb::forget_cache(&self.cache, game_key);
+        raesir_backend::game_settings::update(&self.data, game_key, |o| {
+            o.hltb = None;
+        })
     }
 
     pub fn remembered_stats(
@@ -2602,5 +2798,101 @@ mod tests {
         assert!(!image.as_bytes(0).unwrap().is_empty());
         let again = crate::artwork::load(&backend, &game).unwrap();
         assert_eq!(ready.card.as_bytes(0), again.card.as_bytes(0));
+    }
+
+    #[test]
+    fn per_game_overrides_and_hltb_choices_persist_and_restore_store_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backend = fixture(dir.path());
+        let mut game = raesir_backend::catalog::entry("epic", "ctrl", "Control", vec![], "epic");
+        game.cover = Some("https://cdn.example/store-cover.jpg".into());
+        let fixture_path = dir.path().join("library.json");
+        std::fs::write(
+            &fixture_path,
+            serde_json::to_vec(&serde_json::json!({
+                "host_os": "linux",
+                "games": [],
+                "libraries": [],
+                "volumes": [],
+                "warnings": [],
+                "owned_account": null,
+                "catalog": [game],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        backend.fixture = Some(fixture_path);
+
+        let initial = backend.cached().unwrap().unwrap();
+        assert_eq!(initial.catalog[0].title, "Control");
+        assert_eq!(
+            initial.catalog[0].cover.as_deref(),
+            Some("https://cdn.example/store-cover.jpg")
+        );
+
+        let custom_cover = dir.path().join("custom.png");
+        image_codec::RgbaImage::from_pixel(16, 24, image_codec::Rgba([20, 40, 60, 255]))
+            .save(&custom_cover)
+            .unwrap();
+        let (ov, report) = backend.import_local_cover("epic:ctrl", &custom_cover).unwrap();
+        let managed = ov.cover_path.clone().unwrap();
+        let report = report.unwrap();
+        assert_eq!(report.catalog[0].cover.as_deref(), Some(managed.as_str()));
+
+        let (_, report) = backend
+            .update_game_override("epic:ctrl", |entry| {
+                entry.title = Some("Control Ultimate".into());
+                entry.steam_app_id = Some(870780);
+            })
+            .unwrap();
+        let report = report.unwrap();
+        assert_eq!(report.catalog[0].title, "Control Ultimate");
+        assert_eq!(report.catalog[0].metadata_steam_appid, Some(870780));
+        assert_eq!(
+            backend.original_game("epic:ctrl").unwrap().title,
+            "Control"
+        );
+
+        // HLTB manual selection persists and reads from offline cache.
+        let hit = raesir_backend::hltb::SearchHit {
+            game_id: 57507,
+            game_name: "Control".into(),
+            comp_main: Some(43_200.0),
+            comp_plus: Some(72_000.0),
+            comp_100: Some(108_000.0),
+            ..Default::default()
+        };
+        let (entry, _) = backend
+            .set_hltb_match(&report.catalog[0], Some(&hit))
+            .unwrap();
+        assert_eq!(entry.as_ref().unwrap().game_id, 57507);
+        assert_eq!(
+            backend
+                .cached_hltb(&report.catalog[0])
+                .unwrap()
+                .unwrap()
+                .compact_label()
+                .as_deref(),
+            Some("Main 12h · Extra 20h")
+        );
+
+        // Resetting cover and metadata restores original store title & cover URL.
+        let (_, report) = backend.reset_game_cover("epic:ctrl").unwrap();
+        assert_eq!(
+            report.unwrap().catalog[0].cover.as_deref(),
+            Some("https://cdn.example/store-cover.jpg")
+        );
+        let (_, report) = backend
+            .update_game_override("epic:ctrl", |entry| {
+                entry.title = None;
+                entry.steam_app_id = None;
+            })
+            .unwrap();
+        let report = report.unwrap();
+        assert_eq!(report.catalog[0].title, "Control");
+        assert!(report.catalog[0].metadata_steam_appid.is_none());
+
+        backend.clear_hltb_match("epic:ctrl").unwrap();
+        assert!(backend.cached_hltb(&report.catalog[0]).is_none());
     }
 }

@@ -15,6 +15,8 @@ pub mod epic_v2;
 pub mod ferestre;
 pub mod game_pass;
 pub mod game_sessions;
+pub mod game_settings;
+pub mod hltb;
 mod http;
 pub mod inventory;
 pub mod linux_support;

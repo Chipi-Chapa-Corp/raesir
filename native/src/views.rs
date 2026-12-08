@@ -610,6 +610,7 @@ impl Launcher {
                     && raesir_backend::actions::can_install(&game.source),
             ),
             ("store", "View in store", game.source.store_page.is_some()),
+            ("settings", "Settings…", true),
             (
                 "uninstall",
                 "Uninstall",
@@ -620,7 +621,7 @@ impl Launcher {
             .min(self.header_state.viewport - self.zoom * 17.)
             .max(0.);
         let y = f32::from(position.y)
-            .min(self.viewport_height - self.zoom * 12.)
+            .min(self.viewport_height - self.zoom * 14.)
             .max(self.zoom * 4.);
         div()
             .absolute()
@@ -646,8 +647,12 @@ impl Launcher {
                         |(kind, label, _)| {
                             let key = key.clone();
                             text_button(kind, label).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.action(key.clone(), kind, cx)
+                                cx.listener(move |this, _, window, cx| {
+                                    if kind == "settings" {
+                                        this.open_game_settings(&key, window, cx);
+                                    } else {
+                                        this.action(key.clone(), kind, cx);
+                                    }
                                 }),
                             )
                         },
