@@ -447,7 +447,7 @@ pub fn display_date(value: &str) -> String {
 
 fn path(game: &LibraryGame, root: &Path) -> PathBuf {
     let mut hash = DefaultHasher::new();
-    (5, &game.key, &game.title, "en-US").hash(&mut hash);
+    (5, &game.key, &game.title, game.metadata_steam_appid, "en-US").hash(&mut hash);
     root.join(format!("{:016x}.json", hash.finish()))
 }
 pub fn cached(game: &LibraryGame, root: &Path) -> Option<Details> {
@@ -654,7 +654,13 @@ pub fn fetch_core(game: &LibraryGame, root: &Path) -> Result<(Details, Option<St
         ..Default::default()
     };
     let mut parent = None;
-    let result = if game.store == "steam" {
+    let override_steam = game.metadata_steam_appid.map(|id| id.to_string());
+    let result = if let Some(appid) = override_steam.as_deref() {
+        parent = providers::steam_parent(appid, None);
+        providers::steam(client, appid, &mut details, false).map(|discovered_parent| {
+            parent = discovered_parent.or(parent.take());
+        })
+    } else if game.store == "steam" {
         parent = providers::steam_parent(&game.id, None);
         providers::steam(client, &game.id, &mut details, false).map(|discovered_parent| {
             parent = discovered_parent.or(parent.take());
@@ -740,7 +746,11 @@ pub fn enrich_with_report(
     }
     let client = http()?;
     let mut resolved_steam_id: Option<String> = None;
-    if game.store == "steam" {
+    if let Some(appid) = game.metadata_steam_appid {
+        let id = appid.to_string();
+        resolved_steam_id = Some(id.clone());
+        providers::steam_reviews(client, &id, &mut details);
+    } else if game.store == "steam" {
         resolved_steam_id = Some(game.id.clone());
         providers::steam_reviews(client, &game.id, &mut details);
     } else if game.store == "wargaming"
@@ -749,7 +759,10 @@ pub fn enrich_with_report(
         resolved_steam_id = Some(id.to_owned());
         providers::steam_reviews(client, id, &mut details);
     }
-    if game.store != "steam" && (details.has_metadata_gaps() || resolved_steam_id.is_none()) {
+    if game.metadata_steam_appid.is_none()
+        && game.store != "steam"
+        && (details.has_metadata_gaps() || resolved_steam_id.is_none())
+    {
         parent = matching_steam_app(client, &game.title);
     }
     if let Some(id) = parent.clone().filter(|_| details.has_metadata_gaps()) {

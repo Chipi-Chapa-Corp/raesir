@@ -47,8 +47,11 @@ pub(crate) fn find_library_match<'a>(
 
 pub(crate) fn merge_store_game(current: &LibraryGame, updated: &LibraryGame) -> LibraryGame {
     let mut next = updated.clone();
-    if next.cover.is_none() {
-        next.cover = current.cover.clone();
+    if next.cover.is_none()
+        && let Some(cover) = &current.cover
+        && (!std::path::Path::new(cover).is_absolute() || std::path::Path::new(cover).is_file())
+    {
+        next.cover = Some(cover.clone());
     }
     if next.store_page.is_none() {
         next.store_page = current.store_page.clone();
@@ -123,6 +126,8 @@ pub struct DetailsPage {
     stats: Option<Arc<raesir_backend::player_stats::PlayerStats>>,
     stats_task: Option<Task<()>>,
     stats_loading: bool,
+    hltb: Option<raesir_backend::hltb::HltbEntry>,
+    hltb_task: Option<Task<()>>,
     achievements_open: bool,
     hidden_achievements_expanded: bool,
     achievement_rows: ListState,
@@ -205,6 +210,8 @@ impl DetailsPage {
             stats: None,
             stats_task: None,
             stats_loading: true,
+            hltb: None,
+            hltb_task: None,
             achievements_open: false,
             hidden_achievements_expanded: false,
             achievement_rows: ListState::new(0, ListAlignment::Top, px(200.)),
@@ -765,6 +772,8 @@ impl Launcher {
             page.update_compatibility(self, cx);
             page.load(cx);
             page.load_stats(cx);
+            page.load_hltb(false, cx);
+            page.check_proton_reviews(cx);
         });
         if needs_poster {
             let page_weak = page.downgrade();
@@ -806,6 +815,86 @@ impl Launcher {
 impl DetailsPage {
     pub(crate) fn game(&self) -> &LibraryGame {
         &self.game
+    }
+
+    pub(crate) fn set_hltb_entry(
+        &mut self,
+        entry: Option<raesir_backend::hltb::HltbEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hltb = entry;
+        cx.notify();
+    }
+
+    pub(crate) fn reload_hltb(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.load_hltb(force, cx);
+    }
+
+    pub(crate) fn apply_game_settings_change(
+        &mut self,
+        updated: LibraryGame,
+        refresh_artwork: bool,
+        reload_details: bool,
+        reload_hltb: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.game = updated;
+        if refresh_artwork {
+            self.set_poster(None);
+        }
+        if reload_details {
+            self.data = None;
+            self.load(cx);
+        }
+        if reload_hltb {
+            self.load_hltb(false, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_hltb(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.mod_context.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let game = self.game.clone();
+        let year = self
+            .data
+            .as_ref()
+            .and_then(|d| raesir_backend::hltb::release_year(&d.released));
+        if !force
+            && let Some(cached) = backend.cached_hltb(&game)
+        {
+            self.hltb = cached;
+            cx.notify();
+            return;
+        }
+        self.hltb_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.fetch_hltb(&game, year, force) })
+                .await;
+            if let Ok(entry) = result {
+                this.update(cx, |this, cx| {
+                    this.hltb = entry;
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+    }
+
+    fn hltb_bubble(&self) -> Option<Stateful<Div>> {
+        let entry = self.hltb.as_ref()?;
+        let label = entry.compact_label()?;
+        let tip = entry.tooltip_text();
+        Some(
+            bubble()
+                .id("details-hltb")
+                .self_start()
+                .child(label)
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()),
+        )
     }
 
     pub(crate) fn has_store_offer_key(&self, key: &str) -> bool {
@@ -1197,7 +1286,12 @@ impl DetailsPage {
         true
     }
     fn scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.playtime_open {
+        if self.playtime_open
+            || self
+                .owner
+                .upgrade()
+                .is_some_and(|owner| owner.read(cx).has_modal_open())
+        {
             return;
         }
         if self.achievements_open {
@@ -1555,6 +1649,25 @@ impl DetailsPage {
                     }),
             );
         }
+        if self.store_offers.is_empty() {
+            let settings_owner = self.owner.clone();
+            let settings_key = self.game.key.clone();
+            title = title.child(
+                action_button(
+                    "details-game-settings",
+                    "cogged-wheel-system-symbolic",
+                    "Game settings",
+                )
+                .size(rems(3.3))
+                .on_click(move |_, window, cx| {
+                    settings_owner
+                        .update(cx, |this, cx| {
+                            this.open_game_settings(&settings_key, window, cx)
+                        })
+                        .ok();
+                }),
+            );
+        }
         let installable = raesir_backend::actions::can_install(&self.game);
         let play_button = self.play_button;
         let working = self.download_progress.as_ref().filter(|p| {
@@ -1859,7 +1972,13 @@ impl DetailsPage {
             .map(|data| data.age_rating.as_str())
             .filter(|r| !r.is_empty());
         let stats_block = self.stats_block(cx);
-        if metadata_loading || !facts.is_empty() || rating.is_some() || stats_block.is_some() {
+        let hltb_bubble = self.hltb_bubble();
+        if metadata_loading
+            || !facts.is_empty()
+            || rating.is_some()
+            || stats_block.is_some()
+            || hltb_bubble.is_some()
+        {
             let facts = if metadata_loading {
                 Some(
                     facts_panel()
@@ -1870,7 +1989,10 @@ impl DetailsPage {
                 (!facts.is_empty())
                     .then(|| facts_panel().children(facts.into_iter().map(paragraph)))
             };
-            let age_only = rating.is_some() && facts.is_none() && stats_block.is_none();
+            let age_only = rating.is_some()
+                && facts.is_none()
+                && stats_block.is_none()
+                && hltb_bubble.is_none();
             meta = meta.child(
                 div()
                     .flex()
@@ -1883,7 +2005,8 @@ impl DetailsPage {
                     .when(age_only, |d| d.min_h(rems(8.7)))
                     .children(facts)
                     .when_some(rating, |d, rating| d.child(age_badge(rating)))
-                    .children(stats_block),
+                    .children(stats_block)
+                    .children(hltb_bubble),
             );
         }
         let poster = self.header_image();
@@ -2816,6 +2939,23 @@ mod tests {
         assert_eq!(
             owned_offer_action(&offer(game, true), Some(PlayButton::Quit), None),
             Some(OwnedOfferAction::PlayButton(PlayButton::Quit))
+        );
+    }
+
+    #[test]
+    fn merge_store_game_does_not_resurrect_deleted_local_custom_cover() {
+        let mut current = catalog::entry("epic", "abc", "Control", vec![], "epic");
+        current.cover = Some("/tmp/nonexistent-raesir-deleted-cover-999999.png".into());
+        let updated = catalog::entry("epic", "abc", "Control", vec![], "epic");
+        let merged = super::merge_store_game(&current, &updated);
+        assert!(merged.cover.is_none());
+
+        let mut with_url = current.clone();
+        with_url.cover = Some("https://cdn.example/cover.jpg".into());
+        let merged_url = super::merge_store_game(&with_url, &updated);
+        assert_eq!(
+            merged_url.cover.as_deref(),
+            Some("https://cdn.example/cover.jpg")
         );
     }
 }

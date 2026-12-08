@@ -593,6 +593,8 @@ mod tests {
             mods: None,
             modded_launch: false,
             steam_play_history: None,
+            metadata_steam_appid: None,
+            metadata_launchbox_url: None,
         };
         let report = Report {
             host_os: Os::Linux,

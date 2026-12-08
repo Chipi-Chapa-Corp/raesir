@@ -174,6 +174,10 @@ pub struct LibraryGame {
     pub modded_launch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steam_play_history: Option<SteamPlayHistory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_steam_appid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_launchbox_url: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

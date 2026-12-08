@@ -139,6 +139,12 @@ pub(crate) fn load_cancelable(
 }
 
 impl Cache {
+    pub(crate) fn remove(&mut self, key: &str) {
+        if let Some(old) = self.entries.remove(key) {
+            self.retire(old);
+        }
+        self.recent.retain(|item| item != key);
+    }
     pub(crate) fn clear(&mut self, window: &mut Window) {
         self.trim_to(0);
         for image in self.retired.drain(..) {
@@ -310,6 +316,62 @@ pub fn request(this: &mut Launcher, index: usize, cx: &mut Context<Launcher>) {
 
 pub fn request_library(this: &mut Launcher, index: usize, cx: &mut Context<Launcher>) {
     request_prioritized(this, index, true, true, cx);
+}
+
+pub fn refresh_game_artwork(this: &mut Launcher, game_key: &str, cx: &mut Context<Launcher>) {
+    for tracking in [game_key.to_owned(), format!("store:{game_key}")] {
+        if let Some(job) = this.artwork_pending.remove(&tracking) {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        this.artwork_attempted.remove(&tracking);
+    }
+    if let Some(index) = this.games.iter().position(|g| g.source.key == game_key) {
+        let cache_key = key(&this.games[index].source, CardShape::Source);
+        this.artwork_cache.remove(&cache_key);
+        this.games[index].poster = None;
+        this.games[index].card_poster = None;
+        let source = this.games[index].source.clone();
+        if let Some(page) = &this.details
+            && page.read(cx).game().key == game_key
+        {
+            let page_weak = page.downgrade();
+            let backend = this.backend.clone();
+            let reload_key = game_key.to_owned();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let cancel = AtomicBool::new(false);
+                        let ready = load_cancelable(&backend, &source, CardShape::Source, &cancel).ok()?;
+                        let poster = ready
+                            .poster
+                            .clone()
+                            .or_else(|| load_poster(&backend.cache, &source))?;
+                        Some((ready, poster))
+                    })
+                    .await;
+                if let Some((ready, poster)) = loaded {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(idx) = this
+                            .games
+                            .iter()
+                            .position(|g| g.source.key == reload_key)
+                        {
+                            this.games[idx].poster = Some(poster.clone());
+                            this.games[idx].card_poster = Some(ready.card.clone());
+                        }
+                        cx.notify();
+                    });
+                    let _ = page_weak.update(cx, |page, cx| {
+                        page.update_cover(&reload_key, poster, cx);
+                    });
+                }
+            })
+            .detach();
+        } else {
+            request_library(this, index, cx);
+        }
+    }
 }
 
 fn request_prioritized(
@@ -510,7 +572,14 @@ fn apply(
 
 fn key(game: &LibraryGame, shape: CardShape) -> String {
     let mut hash = DefaultHasher::new();
-    (CARD_CACHE_VERSION, &game.key, &game.cover).hash(&mut hash);
+    (
+        CARD_CACHE_VERSION,
+        &game.key,
+        &game.cover,
+        game.metadata_steam_appid,
+        &game.metadata_launchbox_url,
+    )
+        .hash(&mut hash);
     if !matches!(shape, CardShape::Source) {
         (shape, "fit").hash(&mut hash);
     }

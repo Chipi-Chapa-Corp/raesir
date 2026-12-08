@@ -89,6 +89,13 @@ impl Launcher {
         if matches!(&self.confirm, Some(UninstallTarget::Game(key)) if missing(key)) {
             self.confirm = None;
         }
+        if self
+            .game_settings
+            .as_ref()
+            .is_some_and(|state| missing(&state.game_key))
+        {
+            self.game_settings = None;
+        }
         self.steam_claim_available = self.backend.steam_claim_available();
         self.epic_v2_checkout_available = self.backend.epic_v2_checkout_available();
         for entry in &mut self.store_games {

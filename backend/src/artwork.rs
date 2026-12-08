@@ -23,6 +23,8 @@ fn stem(game: &LibraryGame) -> String {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     game.key.hash(&mut hash);
     game.cover.hash(&mut hash);
+    game.metadata_steam_appid.hash(&mut hash);
+    game.metadata_launchbox_url.hash(&mut hash);
     if game.store == "steam" {
         "portrait-before-header-v3".hash(&mut hash);
     }
@@ -199,7 +201,16 @@ pub fn fetch_cancelable(
         return save(root, &key, &bytes, None);
     }
 
-    let parent = if game.store == "steam" {
+    if let Some(lb_path) = game.metadata_launchbox_url.as_deref()
+        && let Ok(covers) = crate::game_settings::search_launchbox_covers(&game.title, Some(lb_path))
+        && let Some(first) = covers.first()
+        && let Ok(bytes) = image(&first.image_url, cancel)
+    {
+        return save(root, &key, &bytes, None);
+    }
+    let parent = if let Some(appid) = game.metadata_steam_appid {
+        Some(appid.to_string())
+    } else if game.store == "steam" {
         crate::details::steam_parent(&game.id, product.as_ref())
     } else if game.store != "media" {
         crate::details::matching_steam_app(http, &game.title)
