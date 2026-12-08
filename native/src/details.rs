@@ -110,10 +110,6 @@ pub struct DetailsPage {
     compatibility: Option<crate::library::CompatibilityStatus>,
     poster: Option<Arc<RenderImage>>,
     poster_blur: Option<Arc<RenderImage>>,
-    backdrop: Entity<crate::backdrop::Backdrop>,
-    backdrop_source: String,
-    backdrop_ready: bool,
-    backdrop_task: Option<Task<()>>,
     backend: Arc<Backend>,
     owner: WeakEntity<Launcher>,
     data: Option<Arc<Details>>,
@@ -168,7 +164,6 @@ impl DetailsPage {
     fn new(
         source: LibraryGame,
         poster: Option<Arc<RenderImage>>,
-        backdrop: Entity<crate::backdrop::Backdrop>,
         backend: Arc<Backend>,
         owner: WeakEntity<Launcher>,
         return_focus: FocusHandle,
@@ -188,10 +183,6 @@ impl DetailsPage {
             compatibility: None,
             poster_blur: poster.as_deref().and_then(crate::artwork::blurred_render),
             poster,
-            backdrop,
-            backdrop_source: String::new(),
-            backdrop_ready: false,
-            backdrop_task: None,
             backend,
             owner,
             data: None,
@@ -242,7 +233,6 @@ impl DetailsPage {
         source: LibraryGame,
         data: Details,
         poster: Option<Arc<RenderImage>>,
-        backdrop: Entity<crate::backdrop::Backdrop>,
         backend: Arc<Backend>,
         owner: WeakEntity<Launcher>,
         return_focus: FocusHandle,
@@ -253,7 +243,6 @@ impl DetailsPage {
         let mut page = Self::new(
             source,
             poster,
-            backdrop,
             backend,
             owner,
             return_focus,
@@ -352,14 +341,24 @@ fn header_frame() -> Div {
         .shadow_lg()
 }
 
-fn cover_contents(frame: Div, poster: Option<Poster>) -> Div {
+fn cover_contents(frame: Div, poster: Option<Poster>, is_game: bool) -> Div {
     match poster {
+        Some((image, _)) if is_game => frame.child(
+            img(image)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .rounded(rems(1.4)),
+        ),
         Some((image, blurred)) => frame.child(image_layers(image, blurred, 1.4)),
-        None => frame
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(icon("mods").size(rems(3.)).text_color(rgb(0x777b7a))),
+        None => frame.flex().items_center().justify_center().child(
+            icon(if is_game {
+                "game-buttons-symbolic"
+            } else {
+                "mods"
+            })
+            .size(rems(3.))
+            .text_color(rgb(0x777b7a)),
+        ),
     }
 }
 
@@ -422,7 +421,7 @@ fn panel() -> Div {
         .gap(rems(1.))
         .rounded(rems(1.4))
         .p(rems(1.5))
-        .bg(rgba(0x101010b3))
+        .bg(rgba(0x1c1c1cb3))
 }
 fn heading(label: &'static str) -> Div {
     div()
@@ -500,7 +499,7 @@ fn age_badge(rating: &str) -> Stateful<Div> {
         .w(rems(6.))
         .flex_none()
         .rounded(rems(1.2))
-        .bg(rgba(0x101010b3))
+        .bg(rgba(0x1c1c1cb3))
         .child(
             div()
                 .absolute()
@@ -667,20 +666,15 @@ impl Launcher {
             .unwrap_or_default();
         let mut source = game.source.clone();
         source.title.clone_from(&game.title);
-        let poster = game.poster.clone();
-        let needs_poster = poster.is_none();
-        let background = game.background.clone();
-        let backdrop = self.backdrop.clone();
+        let full_poster = game.poster.clone();
+        let needs_poster = full_poster.is_none();
+        let initial_poster = full_poster.or_else(|| game.card_poster.clone());
+        let initial_poster_id = initial_poster.as_ref().map(|image| image.id);
         let backend = self.backend.clone();
         let owner = cx.weak_entity();
-        self.hover_task = None;
-        self.hovered = None;
         self.game_menu = None;
         self.menu = false;
         self.close_downloads(cx);
-        if let Some(image) = background.clone() {
-            backdrop.update(cx, |backdrop, cx| backdrop.retarget(image, cx));
-        }
         let return_focus = self.focus.clone();
         let download_progress = self.display_progress(key);
         let offer_downloads: HashMap<_, _> = store_offers
@@ -698,8 +692,7 @@ impl Launcher {
         let page = cx.new(|cx| {
             let mut page = DetailsPage::new(
                 source,
-                poster,
-                backdrop,
+                initial_poster,
                 backend,
                 owner,
                 return_focus,
@@ -743,7 +736,7 @@ impl Launcher {
                     .ok();
                     page_weak
                         .update(cx, |page, cx| {
-                            if page.poster.is_none() {
+                            if page.poster.as_ref().map(|image| image.id) == initial_poster_id {
                                 page.set_poster(Some(poster));
                                 cx.notify();
                             }
@@ -851,15 +844,10 @@ impl DetailsPage {
         &mut self,
         key: &str,
         poster: Arc<RenderImage>,
-        background: Arc<RenderImage>,
         cx: &mut Context<Self>,
     ) {
         if self.game.key == key {
             self.set_poster(Some(poster));
-            if !self.backdrop_ready {
-                self.backdrop
-                    .update(cx, |backdrop, cx| backdrop.retarget(background, cx));
-            }
             cx.notify();
         }
     }
@@ -892,7 +880,6 @@ impl DetailsPage {
         // A page opened earlier this session renders on its first frame.
         let remembered = backend.remembered_details(&game);
         if let Some(data) = &remembered {
-            self.load_background(data, cx);
             self.data = Some(data.clone());
         }
         self.loading = remembered
@@ -915,7 +902,6 @@ impl DetailsPage {
                         .await;
                     this.update(cx, |this, cx| {
                         if let Some(data) = &cached {
-                            this.load_background(data, cx);
                             this.data = Some(data.clone());
                         }
                         this.loading = cached
@@ -1005,7 +991,6 @@ impl DetailsPage {
         cx.notify();
     }
     fn apply_details(&mut self, data: Arc<Details>, cx: &mut Context<Self>) {
-        self.load_background(&data, cx);
         let selected = self
             .data
             .as_ref()
@@ -1020,43 +1005,6 @@ impl DetailsPage {
         self.animations.clear();
         self.data = Some(data);
         cx.notify();
-    }
-    fn load_background(&mut self, data: &Details, cx: &mut Context<Self>) {
-        let Some(source) = crate::backdrop::media_source(data) else {
-            return;
-        };
-        if self.backdrop_source == source {
-            return;
-        }
-        self.backdrop_source = source.into();
-        let source = source.to_owned();
-        let backend = self.backend.clone();
-        self.backdrop_task = Some(cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { crate::backdrop::from_media(&backend, &source) })
-                .await;
-            this.update(cx, |this, cx| {
-                if let Ok(image) = result {
-                    this.backdrop_ready = true;
-                    this.backdrop
-                        .update(cx, |backdrop, cx| backdrop.retarget(image.clone(), cx));
-                    this.owner
-                        .update(cx, |owner, _| {
-                            if let Some(game) = owner
-                                .active_games_mut()
-                                .iter_mut()
-                                .find(|g| g.source.key == this.game.key)
-                            {
-                                game.background = Some(image);
-                                game.background_checked = true;
-                            }
-                        })
-                        .ok();
-                }
-            })
-            .ok();
-        }));
     }
     fn image(&mut self, url: &str, cx: &mut Context<Self>) {
         self.request_image(url, false, cx);
@@ -1577,8 +1525,13 @@ impl DetailsPage {
             })
             .flatten();
         let primary_action = if installable { "install" } else { "launch" };
+        let primary_label = if installable || free_steam_install.is_some() {
+            "Install"
+        } else {
+            "Play"
+        };
         let primary_tip = play_button
-            .map(|button| button.label().to_owned())
+            .map(|button| button.tooltip().to_owned())
             .or_else(|| working.map(crate::downloads::button_tip))
             .unwrap_or_else(|| {
                 if installable {
@@ -1593,23 +1546,24 @@ impl DetailsPage {
                     "Play".into()
                 }
             });
-        let uninstall_owner = self.owner.clone();
-        let uninstall_key = self.game.key.clone();
-        if raesir_backend::catalog::local(&self.game.installations)
-            && self.game.uninstall.is_some()
-            && !self.download_progress.as_ref().is_some_and(|p| p.active())
-            && play_button.is_none()
-        {
-            title = title.child(
-                action_button("details-uninstall", "trash", "Uninstall")
-                    .size(rems(3.3))
-                    .on_click(move |_, _, cx| {
-                        uninstall_owner
-                            .update(cx, |this, cx| {
-                                this.action(uninstall_key.clone(), "uninstall", cx)
-                            })
-                            .ok();
-                    }),
+        let game_folder = raesir_backend::mods::local_game_folder(&self.game);
+        let show_folder = game_folder.is_some();
+        if let Some(path) = game_folder {
+            actions = actions.child(
+                action_button(
+                    "details-game-folder",
+                    "document-open-symbolic",
+                    "Open game folder",
+                )
+                .size(rems(3.3))
+                .on_click(move |_, _, cx| {
+                    if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
+                        #[cfg(windows)]
+                        cx.open_url(&path.to_string_lossy());
+                        #[cfg(not(windows))]
+                        cx.reveal_path(&path);
+                    }
+                }),
             );
         }
         let show_primary = installable
@@ -1628,6 +1582,7 @@ impl DetailsPage {
                     } else {
                         "play"
                     },
+                    Some(primary_label),
                     Some(primary_tip),
                 )
                 .h(rems(3.3))
@@ -1646,7 +1601,9 @@ impl DetailsPage {
                                 return;
                             }
                             match play_button {
-                                Some(PlayButton::Quit) => this.action(key.clone(), "quit", cx),
+                                Some(button) if button.can_quit() => {
+                                    this.action(key.clone(), "quit", cx)
+                                }
                                 None if !this.primary_download_action(&key, cx) => {
                                     this.action(key.clone(), primary_action, cx);
                                 }
@@ -1657,25 +1614,6 @@ impl DetailsPage {
                 }),
             )
         });
-        let game_folder = raesir_backend::mods::local_game_folder(&self.game);
-        if let Some(path) = game_folder {
-            title = title.child(
-                action_button(
-                    "details-game-folder",
-                    "document-open-symbolic",
-                    "Open game folder",
-                )
-                .size(rems(3.3))
-                .on_click(move |_, _, cx| {
-                    if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
-                        #[cfg(windows)]
-                        cx.open_url(&path.to_string_lossy());
-                        #[cfg(not(windows))]
-                        cx.reveal_path(&path);
-                    }
-                }),
-            );
-        }
         let show_modded = play_button.is_none()
             && working.is_none()
             && (self.game.modded_launch || self.game.mods.as_ref().is_some_and(|m| m.launchable));
@@ -1688,6 +1626,7 @@ impl DetailsPage {
                     None,
                     None,
                     "mods",
+                    None,
                     Some("Launch modded".into()),
                 )
                 .h(rems(3.3))
@@ -1697,6 +1636,25 @@ impl DetailsPage {
                         .update(cx, |this, cx| this.action(key.clone(), "launch-modded", cx))
                         .ok();
                 }),
+            );
+        }
+        let uninstall_owner = self.owner.clone();
+        let uninstall_key = self.game.key.clone();
+        let show_uninstall = raesir_backend::catalog::local(&self.game.installations)
+            && self.game.uninstall.is_some()
+            && !self.download_progress.as_ref().is_some_and(|p| p.active())
+            && play_button.is_none();
+        if show_uninstall {
+            actions = actions.child(
+                action_button("details-uninstall", "trash", "Uninstall")
+                    .size(rems(3.3))
+                    .on_click(move |_, _, cx| {
+                        uninstall_owner
+                            .update(cx, |this, cx| {
+                                this.action(uninstall_key.clone(), "uninstall", cx)
+                            })
+                            .ok();
+                    }),
             );
         }
         let action_error = self
@@ -1762,9 +1720,10 @@ impl DetailsPage {
         }
         meta = meta
             .child(title)
-            .when(show_mods || show_primary || show_modded, |d| {
-                d.child(actions)
-            })
+            .when(
+                show_mods || show_folder || show_primary || show_modded || show_uninstall,
+                |d| d.child(actions),
+            )
             .when_some(action_error, |d, error| {
                 d.child(
                     div()
@@ -1818,20 +1777,11 @@ impl DetailsPage {
             );
         }
         let poster = self.header_image();
-        let cover_ratio = poster
-            .as_ref()
-            .map(|(image, _)| {
-                let size = image.size(0);
-                size.width.0 as f32 / size.height.0.max(1) as f32
-            })
-            .map(|ratio| ratio.clamp(0.6, 1.))
-            .unwrap_or(2. / 3.);
         HeaderArt {
             poster,
             metadata: Some(meta.w_full().into_any_element()),
-            format: ArtFormat::Game(cover_ratio),
-            // Placeholders match the loaded header height, so the cover sizes from them.
-            fixed_cover: false,
+            format: ArtFormat::Game(2. / 3.),
+            fixed_cover: true,
         }
     }
 
@@ -2060,7 +2010,7 @@ impl DetailsPage {
                         .px(rems(1.25))
                         .py(rems(0.75))
                         .rounded(rems(1.2))
-                        .bg(rgba(0x101010b3))
+                        .bg(rgba(0x1c1c1cb3))
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
                         .child(
                             div()
@@ -2137,8 +2087,8 @@ impl DetailsPage {
                                             let (text, tip, clickable, kind) = match action {
                                                 OwnedOfferAction::PlayButton(button) => (
                                                     button.label().to_owned(),
-                                                    button.label().to_owned(),
-                                                    button == PlayButton::Quit,
+                                                    button.tooltip().to_owned(),
+                                                    button.can_quit(),
                                                     Some("quit"),
                                                 ),
                                                 OwnedOfferAction::Download { label, tip } => {

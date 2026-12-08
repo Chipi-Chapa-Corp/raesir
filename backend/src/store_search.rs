@@ -84,6 +84,8 @@ struct RawCandidate {
     windows_supported: bool,
     linux_native: bool,
     epic_namespace: Option<String>,
+    popularity: Option<u64>,
+    store_rank: usize,
 }
 
 struct EligibilityContext<'a> {
@@ -229,20 +231,16 @@ pub fn search(
                     .collect()
             });
 
-        let mut buckets: Vec<Vec<RawCandidate>> = Vec::new();
         for (store, result) in per_store {
             match result {
                 Ok(items) => {
-                    if !items.is_empty() {
-                        buckets.push(items);
-                    }
+                    all_candidates.extend(items);
                 }
                 Err(error) => {
                     warnings.push(format!("{}: {error}", store_display_name(&store)));
                 }
             }
         }
-        all_candidates = interleave_and_rank(buckets, trimmed);
     }
 
     let mut games_for_ferestre: Vec<LibraryGame> =
@@ -254,7 +252,11 @@ pub fn search(
 
     let context = EligibilityContext::build(host_os, report, providers, cache_dir);
     let mut items = Vec::with_capacity(all_candidates.len());
+    let mut signals: HashMap<(String, String), (Option<u64>, usize)> =
+        HashMap::with_capacity(all_candidates.len());
     for mut candidate in all_candidates {
+        let candidate_popularity = candidate.popularity;
+        let candidate_rank = candidate.store_rank;
         if let Some(report) = report {
             merge_library_state(&mut candidate.game, report);
         }
@@ -269,6 +271,15 @@ pub fn search(
             candidate.game.store.clone(),
             candidate.game.id.to_ascii_uppercase(),
         );
+        signals
+            .entry(exact_key.clone())
+            .and_modify(|(pop, rank)| {
+                if candidate_popularity.is_some() && (*pop).is_none_or(|p| candidate_popularity > Some(p)) {
+                    *pop = candidate_popularity;
+                }
+                *rank = (*rank).min(candidate_rank);
+            })
+            .or_insert((candidate_popularity, candidate_rank));
         let owned_on_store = (candidate.game.in_library && !candidate.game.game_pass_only)
             || context.owned_by_key.contains_key(&exact_key);
         if candidate.game.client_os.is_empty()
@@ -309,7 +320,8 @@ pub fn search(
         }
     }
 
-    let listings = group_store_items(items, host_os);
+    let mut listings = group_store_items(items, host_os);
+    rank_listings(&mut listings, &signals, trimmed);
 
     SearchResponse {
         query: trimmed.to_owned(),
@@ -861,43 +873,85 @@ fn evaluate_eligibility(
     }
 }
 
-fn interleave_and_rank(buckets: Vec<Vec<RawCandidate>>, query: &str) -> Vec<RawCandidate> {
-    if query.is_empty() {
-        let mut out = Vec::new();
-        let max_len = buckets.iter().map(Vec::len).max().unwrap_or(0);
-        let mut iters: Vec<_> = buckets.into_iter().map(Vec::into_iter).collect();
-        for _ in 0..max_len {
-            for iter in &mut iters {
-                if let Some(item) = iter.next() {
-                    out.push(item);
-                }
+fn matches_acronym(title: &str, q_key: &str) -> bool {
+    if q_key.len() < 2 {
+        return false;
+    }
+    let initials: String = title
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter_map(|word| word.chars().next())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    initials.starts_with(q_key)
+}
+
+fn listing_rank_score(
+    listing: &StoreListing,
+    signals: &HashMap<(String, String), (Option<u64>, usize)>,
+    query: &str,
+) -> (i64, std::cmp::Reverse<usize>) {
+    let mut best_rank = PER_STORE_LIMIT;
+    let mut max_pop: Option<u64> = None;
+    for offer in &listing.offers {
+        let key = (offer.game.store.clone(), offer.game.id.to_ascii_uppercase());
+        if let Some(&(pop, rank)) = signals.get(&key) {
+            best_rank = best_rank.min(rank);
+            if let Some(p) = pop {
+                max_pop = Some(max_pop.map_or(p, |cur| cur.max(p)));
             }
         }
-        return out;
     }
 
-    let q_lower = query.to_lowercase();
-    let q_key = catalog::title_key(query);
-    let mut ranked: Vec<(u8, usize, RawCandidate)> = Vec::new();
-    for bucket in buckets {
-        for (pos, item) in bucket.into_iter().enumerate() {
-            let t_lower = item.game.title.to_lowercase();
-            let t_key = catalog::title_key(&item.game.title);
-            let score = if t_lower == q_lower || (!q_key.is_empty() && t_key == q_key) {
-                0
-            } else if t_lower.starts_with(&q_lower) || (!q_key.is_empty() && t_key.starts_with(&q_key))
-            {
-                1
-            } else if t_lower.contains(&q_lower) || (!q_key.is_empty() && t_key.contains(&q_key)) {
-                2
+    let all_coming_soon =
+        !listing.offers.is_empty() && listing.offers.iter().all(|o| o.coming_soon);
+    let pop_score = match max_pop {
+        Some(0) => {
+            if all_coming_soon {
+                30.0
             } else {
-                3
-            };
-            ranked.push((score, pos, item));
+                0.0
+            }
         }
-    }
-    ranked.sort_by_key(|(score, pos, _)| (*score, *pos));
-    ranked.into_iter().map(|(_, _, item)| item).collect()
+        Some(n) => ((n as f64) + 1.0).log10() * 22.0,
+        None => (68.0 - (best_rank as f64) * 4.5).max(28.0),
+    };
+    let rank_score = (PER_STORE_LIMIT.saturating_sub(best_rank) as f64) * 2.5;
+    let multi_store_score = (listing.offers.len().saturating_sub(1) as f64) * 18.0;
+
+    let title_score = if query.is_empty() {
+        0.0
+    } else {
+        let q_lower = query.to_lowercase();
+        let q_key = catalog::title_key(query);
+        let t_lower = listing.primary.title.to_lowercase();
+        let t_key = catalog::title_key(&listing.primary.title);
+        if t_lower == q_lower {
+            25.0
+        } else if !q_key.is_empty() && t_key == q_key {
+            20.0
+        } else if t_lower.starts_with(&q_lower)
+            || (!q_key.is_empty() && t_key.starts_with(&q_key))
+        {
+            14.0
+        } else if matches_acronym(&listing.primary.title, &q_key) {
+            12.0
+        } else if t_lower.contains(&q_lower) || (!q_key.is_empty() && t_key.contains(&q_key)) {
+            6.0
+        } else {
+            0.0
+        }
+    };
+
+    let total = ((pop_score + rank_score + multi_store_score + title_score) * 1000.0).round() as i64;
+    (total, std::cmp::Reverse(best_rank))
+}
+
+fn rank_listings(
+    listings: &mut [StoreListing],
+    signals: &HashMap<(String, String), (Option<u64>, usize)>,
+    query: &str,
+) {
+    listings.sort_by_key(|listing| std::cmp::Reverse(listing_rank_score(listing, signals, query)));
 }
 
 fn get_json(client: &Client, url: &str) -> Result<Value, String> {
@@ -974,7 +1028,7 @@ fn fetch_steam_browse_items(client: &Client, appids: &[u64]) -> Option<Value> {
     let input = json!({
         "ids": appids.iter().map(|&appid| json!({ "appid": appid })).collect::<Vec<_>>(),
         "context": { "language": "english", "country_code": "US" },
-        "data_request": { "include_release": true }
+        "data_request": { "include_release": true, "include_reviews": true }
     });
     let encoded = serde_json::to_string(&input).ok()?;
     let url = format!(
@@ -1028,12 +1082,11 @@ fn steam_browse_price(meta: &Value, coming_soon: bool) -> Option<StorePrice> {
 }
 
 fn enrich_steam_missing_prices(client: &Client, items: &mut [RawCandidate]) {
-    let missing_ids: Vec<u64> = items
+    let appids: Vec<u64> = items
         .iter()
-        .filter(|c| c.price.is_none())
         .filter_map(|c| c.game.id.parse::<u64>().ok())
         .collect();
-    if let Some(value) = fetch_steam_browse_items(client, &missing_ids) {
+    if let Some(value) = fetch_steam_browse_items(client, &appids) {
         apply_steam_browse_metadata(items, &value);
     }
 }
@@ -1097,6 +1150,9 @@ fn apply_steam_browse_metadata(items: &mut [RawCandidate], value: &Value) {
         if candidate.price.is_none() {
             candidate.price = steam_browse_price(meta, coming_soon);
         }
+        if let Some(reviews) = meta["reviews"]["summary_filtered"]["review_count"].as_u64() {
+            candidate.popularity = Some(reviews);
+        }
     }
 }
 
@@ -1144,6 +1200,7 @@ fn parse_steam_search(value: &Value) -> Vec<RawCandidate> {
 
         let windows_supported = item["platforms"]["windows"].as_bool().unwrap_or(true);
         let linux_native = item["platforms"]["linux"].as_bool().unwrap_or(false);
+        let store_rank = out.len();
         out.push(RawCandidate {
             game,
             price,
@@ -1151,6 +1208,8 @@ fn parse_steam_search(value: &Value) -> Vec<RawCandidate> {
             windows_supported,
             linux_native,
             epic_namespace: None,
+            popularity: None,
+            store_rank,
         });
     }
     out
@@ -1218,6 +1277,7 @@ fn parse_steam_featured(value: &Value) -> Vec<RawCandidate> {
             });
             let windows_supported = item["windows_available"].as_bool().unwrap_or(true);
             let linux_native = item["linux_available"].as_bool().unwrap_or(false);
+            let store_rank = out.len();
             out.push(RawCandidate {
                 game,
                 price,
@@ -1225,6 +1285,8 @@ fn parse_steam_featured(value: &Value) -> Vec<RawCandidate> {
                 windows_supported,
                 linux_native,
                 epic_namespace: None,
+                popularity: None,
+                store_rank,
             });
         }
     }
@@ -1242,13 +1304,16 @@ fn search_xbox_cached(query: &str, report: Option<&Report>) -> Vec<RawCandidate>
         .filter(|g| g.store == "xbox" && !g.xbox_console_only)
         .filter(|g| lower.is_empty() || g.title.to_lowercase().contains(&lower))
         .take(PER_STORE_LIMIT)
-        .map(|g| RawCandidate {
+        .enumerate()
+        .map(|(store_rank, g)| RawCandidate {
             game: g.clone(),
             price: None,
             coming_soon: false,
             windows_supported: !g.xbox_console_only,
             linux_native: false,
             epic_namespace: None,
+            popularity: None,
+            store_rank,
         })
         .collect()
 }
@@ -1458,6 +1523,18 @@ fn parse_xbox_products(value: &Value, order: &[String]) -> Vec<RawCandidate> {
             .and_then(|date| chrono::DateTime::parse_from_rfc3339(date).ok())
             .is_some_and(|dt| dt.timestamp() > now as i64);
 
+        let popularity = product["MarketProperties"]
+            .as_array()
+            .and_then(|m| m.first())
+            .and_then(|m| m["UsageData"].as_array())
+            .and_then(|usage| {
+                usage
+                    .iter()
+                    .find(|u| u["AggregateTimeSpan"].as_str() == Some("AllTime"))
+                    .or_else(|| usage.first())
+            })
+            .and_then(|u| u["RatingCount"].as_u64());
+
         by_id.insert(
             id.to_ascii_uppercase(),
             RawCandidate {
@@ -1467,17 +1544,23 @@ fn parse_xbox_products(value: &Value, order: &[String]) -> Vec<RawCandidate> {
                 windows_supported: support != PackageSupport::ConsoleOnly,
                 linux_native: false,
                 epic_namespace: None,
+                popularity,
+                store_rank: 0,
             },
         );
     }
 
     let mut out = Vec::new();
     for id in order {
-        if let Some(item) = by_id.remove(&id.to_ascii_uppercase()) {
+        if let Some(mut item) = by_id.remove(&id.to_ascii_uppercase()) {
+            item.store_rank = out.len();
             out.push(item);
         }
     }
-    out.extend(by_id.into_values());
+    for mut item in by_id.into_values() {
+        item.store_rank = out.len();
+        out.push(item);
+    }
     out
 }
 
@@ -1631,6 +1714,7 @@ fn parse_epic_search(value: &Value, store_key: &str) -> Vec<RawCandidate> {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
+        let store_rank = out.len();
         out.push(RawCandidate {
             game,
             price,
@@ -1638,6 +1722,8 @@ fn parse_epic_search(value: &Value, store_key: &str) -> Vec<RawCandidate> {
             windows_supported: true,
             linux_native: false,
             epic_namespace,
+            popularity: None,
+            store_rank,
         });
     }
     out
@@ -1746,6 +1832,8 @@ fn parse_ea_search(value: &Value) -> Vec<RawCandidate> {
             windows_supported: true,
             linux_native: false,
             epic_namespace: None,
+            popularity: None,
+            store_rank: 0,
         };
         if is_addon {
             extras.push(candidate);
@@ -1755,12 +1843,14 @@ fn parse_ea_search(value: &Value) -> Vec<RawCandidate> {
     }
     if base_games.len() >= 4 {
         base_games.truncate(PER_STORE_LIMIT);
-        base_games
     } else {
         base_games.extend(extras);
         base_games.truncate(PER_STORE_LIMIT);
-        base_games
     }
+    for (rank, item) in base_games.iter_mut().enumerate() {
+        item.store_rank = rank;
+    }
+    base_games
 }
 
 fn ubisoft_algolia_creds(client: &Client) -> Result<(String, String), String> {
@@ -1897,6 +1987,7 @@ fn parse_ubisoft_search(value: &Value) -> Vec<RawCandidate> {
         let coming_soon = hit["comingSoon"].as_bool().unwrap_or(false)
             || hit["preorder"].as_bool().unwrap_or(false);
 
+        let store_rank = out.len();
         out.push(RawCandidate {
             game,
             price,
@@ -1904,6 +1995,8 @@ fn parse_ubisoft_search(value: &Value) -> Vec<RawCandidate> {
             windows_supported,
             linux_native: false,
             epic_namespace: None,
+            popularity: None,
+            store_rank,
         });
     }
     out
@@ -1940,7 +2033,8 @@ fn search_wargaming(query: &str) -> Vec<RawCandidate> {
     CATALOG
         .into_iter()
         .filter(|(_, title, _, _)| lower.is_empty() || title.to_lowercase().contains(&lower))
-        .map(|(id, title, store_url, steam_id)| {
+        .enumerate()
+        .map(|(store_rank, (id, title, store_url, steam_id))| {
             let mut game = catalog::entry("wargaming", id, title, vec![], "store:wargaming");
             game.in_library = false;
             game.is_game = Some(true);
@@ -1961,6 +2055,8 @@ fn search_wargaming(query: &str) -> Vec<RawCandidate> {
                 windows_supported: true,
                 linux_native: false,
                 epic_namespace: None,
+                popularity: None,
+                store_rank,
             }
         })
         .collect()
@@ -2290,5 +2386,91 @@ mod tests {
         assert!(candidate.in_library);
         assert!(candidate.launch.is_some());
         assert!(candidate.store_page.is_some());
+    }
+
+    #[test]
+    fn popularity_ranking_prefers_popular_games_over_unreviewed_substring_matches() {
+        let ctx = empty_context(Os::Linux);
+        let mk = |store: &str, id: &str, title: &str| {
+            let game = catalog::entry(store, id, title, vec![], &format!("store:{store}"));
+            StoreItem {
+                eligibility: evaluate_eligibility(&game, false, true, false, false, None, &ctx),
+                game,
+                price: None,
+                coming_soon: false,
+                windows_supported: true,
+                linux_native: false,
+                owned_on_store: false,
+                epic_namespace: None,
+            }
+        };
+        let items = vec![
+            mk("steam", "3482260", "GTA+"),
+            mk("steam", "2300960", "GT and the Evil Factory"),
+            mk("steam", "2762540", "Ultimate GTA Blaster"),
+            mk("steam", "3240220", "Grand Theft Auto V Enhanced"),
+            mk("epic_v2", "gtav-epic", "Grand Theft Auto V Enhanced"),
+            mk("epic_v2", "vc-epic", "Grand Theft Auto: Vice City – The Definitive Edition"),
+            mk("xbox", "9NL3WWNZLZZN", "Grand Theft Auto VI"),
+        ];
+        let signals = HashMap::from([
+            (("steam".into(), "3240220".into()), (Some(243_745), 0)),
+            (("steam".into(), "2300960".into()), (Some(0), 1)),
+            (("steam".into(), "2762540".into()), (Some(0), 2)),
+            (("steam".into(), "3482260".into()), (Some(0), 3)),
+            (("epic_v2".into(), "GTAV-EPIC".into()), (None, 0)),
+            (("epic_v2".into(), "VC-EPIC".into()), (None, 1)),
+            (("xbox".into(), "9NL3WWNZLZZN".into()), (Some(87_645), 1)),
+        ]);
+        let mut listings = group_store_items(items, Os::Linux);
+        rank_listings(&mut listings, &signals, "gta");
+        let titles: Vec<&str> = listings.iter().map(|l| l.primary.title.as_str()).collect();
+        assert_eq!(titles[0], "Grand Theft Auto V Enhanced");
+        assert_eq!(titles[1], "Grand Theft Auto VI");
+        assert_eq!(
+            titles[2],
+            "Grand Theft Auto: Vice City – The Definitive Edition"
+        );
+        assert!(titles[3..].contains(&"GTA+"));
+        assert!(titles[3..].contains(&"GT and the Evil Factory"));
+        assert!(titles[3..].contains(&"Ultimate GTA Blaster"));
+    }
+
+    #[test]
+    fn steam_and_xbox_parsers_extract_popularity_counts() {
+        let mut steam = parse_steam_search(&json!({
+            "items": [{ "type": "app", "id": 3240220, "name": "Grand Theft Auto V Enhanced" }]
+        }));
+        apply_steam_browse_metadata(
+            &mut steam,
+            &json!({
+                "response": {
+                    "store_items": [{
+                        "appid": 3240220,
+                        "reviews": { "summary_filtered": { "review_count": 243745 } }
+                    }]
+                }
+            }),
+        );
+        assert_eq!(steam[0].popularity, Some(243_745));
+
+        let xbox = parse_xbox_products(
+            &json!({
+                "Products": [{
+                    "ProductId": "9NL3WWNZLZZN",
+                    "ProductKind": "Game",
+                    "LocalizedProperties": [{ "ProductTitle": "Grand Theft Auto VI", "Images": [] }],
+                    "MarketProperties": [{
+                        "UsageData": [
+                            { "AggregateTimeSpan": "7Days", "RatingCount": 120 },
+                            { "AggregateTimeSpan": "AllTime", "RatingCount": 87645 }
+                        ]
+                    }]
+                }]
+            }),
+            &["9NL3WWNZLZZN".into()],
+        );
+        assert_eq!(xbox.len(), 1);
+        assert_eq!(xbox[0].popularity, Some(87_645));
     }
 }

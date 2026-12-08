@@ -67,6 +67,9 @@ pub fn assets() -> AssetRegistry {
         asset!("sync", "adwaita/arrows-circle-rotated-symbolic.svg"),
         asset!("all", "adwaita/view-grid-symbolic.svg"),
         asset!("app-grid", "adwaita/view-app-grid-symbolic.svg"),
+        asset!("library-symbolic", "adwaita/library-symbolic.svg"),
+        asset!("tag-add-symbolic", "adwaita/tag-add-symbolic.svg"),
+        asset!("shopping-cart-symbolic", "adwaita/shopping-cart-symbolic.svg"),
         asset!("wallet", "adwaita/wallet-symbolic.svg"),
         asset!("game-pass", "game-pass.svg"),
         asset!("installed", "adwaita/document-save-symbolic.svg"),
@@ -76,6 +79,10 @@ pub fn assets() -> AssetRegistry {
             "adwaita/cogged-wheel-system-symbolic.svg"
         ),
         asset!("gamepad", "adwaita/input-gaming-symbolic.svg"),
+        asset!(
+            "game-buttons-symbolic",
+            "adwaita/game-buttons-symbolic.svg"
+        ),
         asset!("install", "adwaita/folder-download-symbolic.svg"),
         asset!(
             "document-open-symbolic",

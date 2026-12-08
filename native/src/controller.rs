@@ -60,8 +60,6 @@ impl Launcher {
                     if previous.source.cover == game.source.cover {
                         game.poster = previous.poster.clone();
                         game.card_poster = previous.card_poster.clone();
-                        game.background = previous.background.clone();
-                        game.background_checked = previous.background_checked;
                     }
                     if game.title == game.source.id && previous.title != previous.source.id {
                         game.title = previous.title.clone();
@@ -481,12 +479,15 @@ impl Launcher {
     }
 
     pub fn action(&mut self, key: String, kind: &'static str, cx: &mut Context<Self>) {
-        if self.closing || self.pending_action.is_some() {
+        if self.closing {
             return;
         }
         if kind == "quit" {
             self.game_menu = None;
             self.quit_running_game(key, cx);
+            return;
+        }
+        if self.pending_action.is_some() {
             return;
         }
         if matches!(kind, "launch" | "launch-modded" | "install" | "uninstall")
@@ -606,9 +607,13 @@ impl Launcher {
                         this.game_activity.remove(&key);
                         this.refresh_game_activity(cx);
                     } else if let Some(session) = this.game_activity.get_mut(&key) {
-                        session.started_by_raesir = Some(new_game_session);
-                        session.activity =
-                            crate::game_activity::Activity::Starting(std::time::Instant::now());
+                        if session.started_by_raesir.is_none() {
+                            session.started_by_raesir = Some(new_game_session);
+                        }
+                        if matches!(session.activity, crate::game_activity::Activity::Starting(_)) {
+                            session.activity =
+                                crate::game_activity::Activity::Starting(std::time::Instant::now());
+                        }
                         this.watch_game_activity(cx);
                     }
                 }
@@ -942,7 +947,6 @@ impl Launcher {
         self.closing = true;
         self.details = None;
         self.backend.begin_closing();
-        self.hover_task = None;
         self.wheel.reset(0.);
         let backend = self.backend.clone();
         cx.spawn_in(window, async move |this, cx| {

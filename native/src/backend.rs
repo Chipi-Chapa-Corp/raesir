@@ -1860,10 +1860,10 @@ impl Backend {
     pub fn filters(&self) -> LibraryFilters {
         let ui = self.ui().lock().unwrap_or_else(|e| e.into_inner());
         let filters = &ui.get("filters").cloned().unwrap_or_default();
-        let selection = |key: &str, default| {
+        let selection = |key: &str, max: u64, default| {
             filters[key]
                 .as_u64()
-                .filter(|v| *v <= 2)
+                .filter(|v| *v <= max)
                 .map(|v| v as u8)
                 .unwrap_or(default)
         };
@@ -1876,10 +1876,10 @@ impl Backend {
                 .find(|badge| badge.key() == key)
         });
         LibraryFilters {
-            status: selection("status", 1),
-            os: selection("os", 0),
+            status: selection("status", 2, 1),
+            os: selection("os", 2, 0),
             store,
-            access: selection("access", 1),
+            access: selection("access", 3, 1),
             verification,
         }
     }
@@ -2421,7 +2421,7 @@ mod tests {
             status: 2,
             os: 1,
             store: Some(3),
-            access: 2,
+            access: 3,
             verification: Some(CompatibilityBadge::Sick),
         };
         backend.set_filters(selected);

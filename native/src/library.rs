@@ -173,8 +173,6 @@ pub struct Game {
     pub source: LibraryGame,
     pub poster: Option<Arc<RenderImage>>,
     pub card_poster: Option<Arc<RenderImage>>,
-    pub background: Option<Arc<RenderImage>>,
-    pub background_checked: bool,
 }
 
 impl Game {
@@ -190,8 +188,6 @@ impl Game {
             source,
             poster: None,
             card_poster: None,
-            background: None,
-            background_checked: false,
         })
     }
 
@@ -250,7 +246,8 @@ impl Game {
                     && !self.source.is_demo
                     && !raesir_backend::catalog::demo_title(&self.title)
             }
-            2 => false,
+            2 => self.source.game_pass,
+            3 => false,
             _ => false,
         }
     }
@@ -701,6 +698,16 @@ mod tests {
                     ..filters
                 }
             ),
+            [1]
+        );
+        assert_eq!(
+            matching(
+                &games,
+                crate::backend::LibraryFilters {
+                    access: 3,
+                    ..filters
+                }
+            ),
             Vec::<usize>::new()
         );
         assert_eq!(
@@ -735,18 +742,20 @@ mod tests {
         assert!(game.matches_access(0));
         assert!(game.matches_access(1));
         assert!(!game.matches_access(2));
+        assert!(!game.matches_access(3));
         game.source.game_pass = true;
         game.source.game_pass_only = true;
         assert!(game.matches_access(0));
         assert!(!game.matches_access(1));
-        assert!(!game.matches_access(2));
+        assert!(game.matches_access(2));
+        assert!(!game.matches_access(3));
         assert!(game.matches("test", None, 1, 1, Os::Linux));
         assert!(
             !game.matches_access(1),
             "search does not bypass the access filter"
         );
         game.source.game_pass_only = false;
-        assert!(game.matches_access(1) && !game.matches_access(2));
+        assert!(game.matches_access(1) && game.matches_access(2) && !game.matches_access(3));
         game.source.is_demo = true;
         assert!(!game.matches_access(1));
         assert!(game.matches_access(0));

@@ -8,7 +8,9 @@ use raesir_backend::model::{Os, Volume};
 use gpui::{prelude::*, *};
 
 mod card;
+mod tilt;
 pub(crate) use card::{ArtworkCard, CardGrid};
+pub(crate) use tilt::CardTilt;
 
 const BANNER_GAP: f32 = 1.;
 
@@ -67,7 +69,7 @@ pub(crate) fn pill_button(
 ) -> Stateful<Div> {
     text_button_base(id, label)
         .rounded_full()
-        .bg(rgba(0x101010b8))
+        .bg(rgba(0x1c1c1cb8))
         .hover(|s| s.bg(rgba(0x303030b3)))
 }
 
@@ -597,7 +599,8 @@ impl Launcher {
             (
                 "quit",
                 "Quit game",
-                play == Some(crate::game_activity::PlayButton::Quit) && self.library_scope() != 2,
+                play.is_some_and(crate::game_activity::PlayButton::can_quit)
+                    && self.library_scope() != 2,
             ),
             (
                 "install",

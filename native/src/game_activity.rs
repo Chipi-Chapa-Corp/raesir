@@ -12,10 +12,12 @@ use std::{
 
 const START_TIMEOUT: Duration = Duration::from_secs(90);
 const QUIT_TIMEOUT: Duration = Duration::from_secs(15);
+const CANCEL_START_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Activity {
     Starting(Instant),
+    CancellingStart(Instant),
     Running(Vec<ProcessId>),
     Quitting(Instant, Vec<ProcessId>),
 }
@@ -45,9 +47,21 @@ impl PlayButton {
         }
     }
 
+    pub(crate) fn can_quit(self) -> bool {
+        matches!(self, Self::Starting | Self::Quit)
+    }
+
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Starting => "Starting…",
+            Self::Quit => "Quit",
+            Self::Quitting => "Quitting…",
+        }
+    }
+
+    pub(crate) fn tooltip(self) -> &'static str {
+        match self {
+            Self::Starting => "Click to quit",
             Self::Quit => "Quit game",
             Self::Quitting => "Quitting…",
         }
@@ -66,6 +80,7 @@ pub(crate) fn game_action_button(
     play: Option<PlayButton>,
     progress: Option<&Progress>,
     idle_icon: &'static str,
+    idle_label: Option<&'static str>,
     tooltip: Option<String>,
 ) -> Stateful<Div> {
     let glyph = match play {
@@ -75,17 +90,103 @@ pub(crate) fn game_action_button(
             .into_any_element(),
     };
     let label = play
-        .filter(|button| *button != PlayButton::Quit)
+        .filter(|button| *button != PlayButton::Quit || idle_label.is_some())
         .map(|button| button.label().to_owned())
         .or_else(|| progress.map(downloads::button_label))
+        .or_else(|| idle_label.map(str::to_owned))
         .filter(|label| !label.is_empty());
     header::item_action(id, true)
-        .aria_disabled(play.is_some_and(|button| button != PlayButton::Quit))
+        .aria_disabled(play.is_some_and(|button| !button.can_quit()))
         .child(glyph)
         .when_some(label, |d, label| {
-            d.w_auto().px(rems(0.7)).gap(rems(0.35)).child(label)
+            let padding = if idle_label.is_some() { 1. } else { 0.7 };
+            let gap = if idle_label.is_some() { 0.45 } else { 0.35 };
+            d.w_auto()
+                .px(rems(padding))
+                .gap(rems(gap))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(label)
         })
         .when_some(tooltip, header::button_tooltip)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Transition {
+    Unchanged,
+    Update(Activity),
+    QuitProcesses(Vec<ProcessId>),
+    Clear(Option<&'static str>),
+    UpdateWithNotice(Activity, &'static str),
+}
+
+fn next_transition(
+    activity: &Activity,
+    dispatch_done: bool,
+    observed: Option<&[ProcessId]>,
+    observation_failed: bool,
+    now: Instant,
+) -> Transition {
+    match activity {
+        Activity::Starting(since) => {
+            if let Some(processes) = observed {
+                Transition::Update(Activity::Running(processes.to_vec()))
+            } else if now.saturating_duration_since(*since) >= START_TIMEOUT {
+                Transition::Clear(Some(
+                    "Could not detect the game starting. Check the game client.",
+                ))
+            } else {
+                Transition::Unchanged
+            }
+        }
+        Activity::CancellingStart(since) => {
+            if let Some(processes) = observed {
+                Transition::QuitProcesses(processes.to_vec())
+            } else if dispatch_done
+                && now.saturating_duration_since(*since) >= CANCEL_START_TIMEOUT
+            {
+                Transition::Clear(None)
+            } else {
+                Transition::Unchanged
+            }
+        }
+        Activity::Running(_) => {
+            if observation_failed {
+                Transition::Unchanged
+            } else if let Some(processes) = observed {
+                let next = Activity::Running(processes.to_vec());
+                if &next == activity {
+                    Transition::Unchanged
+                } else {
+                    Transition::Update(next)
+                }
+            } else {
+                Transition::Clear(None)
+            }
+        }
+        Activity::Quitting(since, processes) => {
+            if observation_failed {
+                if now.saturating_duration_since(*since) >= QUIT_TIMEOUT {
+                    Transition::UpdateWithNotice(
+                        Activity::Running(processes.clone()),
+                        "Could not confirm that the game quit.",
+                    )
+                } else {
+                    Transition::Unchanged
+                }
+            } else if let Some(running) = observed {
+                if now.saturating_duration_since(*since) >= QUIT_TIMEOUT {
+                    Transition::UpdateWithNotice(
+                        Activity::Running(running.to_vec()),
+                        "The game is still running. Check for a quit or save confirmation.",
+                    )
+                } else {
+                    Transition::Unchanged
+                }
+            } else {
+                Transition::Clear(None)
+            }
+        }
+    }
 }
 
 impl Launcher {
@@ -95,7 +196,7 @@ impl Launcher {
             .map(|session| match &session.activity {
                 Activity::Starting(_) => PlayButton::Starting,
                 Activity::Running(_) => PlayButton::Quit,
-                Activity::Quitting(_, _) => PlayButton::Quitting,
+                Activity::CancellingStart(_) | Activity::Quitting(_, _) => PlayButton::Quitting,
             })
     }
 
@@ -114,83 +215,125 @@ impl Launcher {
         self.game_activity_task = Some(cx.spawn(async move |this, cx| {
             let mut exit_after_game = false;
             loop {
-                cx.background_executor().timer(millis(750)).await;
+                let fast_poll = this
+                    .update(cx, |this, _| {
+                        this.game_activity
+                            .values()
+                            .any(|session| matches!(session.activity, Activity::CancellingStart(_)))
+                    })
+                    .unwrap_or(false);
+                cx.background_executor()
+                    .timer(millis(if fast_poll { 250 } else { 750 }))
+                    .await;
                 let Ok(tracked) = this.update(cx, |this, _| {
-                    (!this.closing).then(|| this.game_activity.values()
-                        .filter(|session| session.started_by_raesir.is_some())
-                        .cloned()
-                        .collect::<Vec<_>>())
-                }) else { break };
+                    (!this.closing).then(|| {
+                        this.game_activity
+                            .values()
+                            .filter(|session| {
+                                session.started_by_raesir.is_some()
+                                    || matches!(session.activity, Activity::CancellingStart(_))
+                            })
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    })
+                }) else {
+                    break;
+                };
                 let Some(tracked) = tracked else { break };
                 if tracked.is_empty() {
-                    if exit_after_game && window.update(cx, |_, window, app| {
-                        this.update(app, |this, cx| {
-                            if !this.game_activity.is_empty() || !this.backend.exit_with_game() {
-                                return false;
-                            }
-                            if this.mods_watching {
-                                return true;
-                            }
-                            this.close(window, cx);
-                            false
-                        }).unwrap_or(false)
-                    }).unwrap_or(false) {
+                    if exit_after_game
+                        && window
+                            .update(cx, |_, window, app| {
+                                this.update(app, |this, cx| {
+                                    if !this.game_activity.is_empty()
+                                        || !this.backend.exit_with_game()
+                                    {
+                                        return false;
+                                    }
+                                    if this.mods_watching {
+                                        return true;
+                                    }
+                                    this.close(window, cx);
+                                    false
+                                })
+                                .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    {
                         continue;
                     }
                     break;
                 }
                 let games: Vec<_> = tracked.iter().map(|session| session.game.clone()).collect();
-                let observed = cx.background_executor()
+                let observed = cx
+                    .background_executor()
                     .spawn(async move { game_sessions::running(games.iter().map(Arc::as_ref)) })
                     .await;
+                let now = Instant::now();
                 let Ok(should_exit) = this.update(cx, |this, cx| {
                     let mut changed = false;
                     let mut game_stopped = false;
+                    let mut to_quit = Vec::new();
                     for previous in tracked {
                         let key = &previous.game.key;
-                        let Some(current) = this.game_activity.get_mut(key) else { continue };
-                        if !Arc::ptr_eq(&current.game, &previous.game) || current.activity != previous.activity {
+                        let Some(current) = this.game_activity.get_mut(key) else {
+                            continue;
+                        };
+                        if !Arc::ptr_eq(&current.game, &previous.game)
+                            || current.activity != previous.activity
+                        {
                             continue;
                         }
-                        let activity = &previous.activity;
-                        let (next, message) = match (activity, &observed) {
-                            (Activity::Starting(_), Ok(games)) if games.contains_key(key) => {
-                                (Some(Activity::Running(games[key].clone())), None)
-                            }
-                            (Activity::Starting(since), _) if since.elapsed() >= START_TIMEOUT => {
-                                (None, Some("Could not detect the game starting. Check the game client."))
-                            }
-                            (Activity::Quitting(since, _), Ok(games)) if games.contains_key(key) && since.elapsed() >= QUIT_TIMEOUT => {
-                                (Some(Activity::Running(games[key].clone())), Some("The game is still running. Check for a quit or save confirmation."))
-                            }
-                            (Activity::Running(_), Ok(games)) => {
-                                (games.get(key).cloned().map(Activity::Running), None)
-                            }
-                            (Activity::Quitting(..), Ok(games)) if !games.contains_key(key) => (None, None),
-                            (Activity::Quitting(since, processes), Err(_)) if since.elapsed() >= QUIT_TIMEOUT => {
-                                (Some(Activity::Running(processes.clone())), Some("Could not confirm that the game quit."))
-                            }
-                            _ => continue,
-                        };
-                        if next.as_ref() != Some(activity) {
-                            changed = true;
-                            if let Some(next) = next {
+                        let transition = next_transition(
+                            &previous.activity,
+                            current.started_by_raesir.is_some(),
+                            observed
+                                .as_ref()
+                                .ok()
+                                .and_then(|games| games.get(key))
+                                .map(Vec::as_slice),
+                            observed.is_err(),
+                            now,
+                        );
+                        match transition {
+                            Transition::Unchanged => {}
+                            Transition::Update(next) => {
                                 current.activity = next;
-                            } else {
+                                changed = true;
+                            }
+                            Transition::QuitProcesses(processes) => {
+                                to_quit.push((key.clone(), processes));
+                            }
+                            Transition::Clear(message) => {
                                 game_stopped |= previous.started_by_raesir == Some(true)
-                                    && matches!(activity, Activity::Running(_) | Activity::Quitting(..));
+                                    && matches!(
+                                        previous.activity,
+                                        Activity::Running(_) | Activity::Quitting(..)
+                                    );
                                 this.game_activity.remove(key);
+                                changed = true;
+                                if let Some(message) = message {
+                                    this.notice(message.into(), cx);
+                                }
+                            }
+                            Transition::UpdateWithNotice(next, message) => {
+                                current.activity = next;
+                                changed = true;
+                                this.notice(message.into(), cx);
                             }
                         }
-                        if let Some(message) = message {
-                            this.notice(message.into(), cx);
-                        }
+                    }
+                    for (key, processes) in to_quit {
+                        this.dispatch_quit_processes(key, processes, cx);
+                        changed = false;
                     }
                     if changed {
                         this.refresh_game_activity(cx);
                     }
                     game_stopped && this.game_activity.is_empty() && this.backend.exit_with_game()
-                }) else { break };
+                }) else {
+                    break;
+                };
                 exit_after_game = should_exit;
             }
             let _ = this.update(cx, |this, _| this.game_activity_task = None);
@@ -201,10 +344,53 @@ impl Launcher {
         let Some(session) = self.game_activity.get_mut(&key) else {
             return;
         };
-        let Activity::Running(processes) = &session.activity else {
+        match &session.activity {
+            Activity::Running(processes) => {
+                let processes = processes.clone();
+                self.dispatch_quit_processes(key, processes, cx);
+            }
+            Activity::Starting(_) => {
+                let game = session.game.clone();
+                session.started_by_raesir = Some(false);
+                session.activity = Activity::CancellingStart(Instant::now());
+                self.refresh_game_activity(cx);
+                self.watch_game_activity(cx);
+                cx.spawn(async move |this, cx| {
+                    let probe = cx
+                        .background_executor()
+                        .spawn(async move {
+                            game_sessions::running(std::iter::once(game.as_ref()))
+                                .ok()
+                                .and_then(|mut games| games.remove(&game.key))
+                        })
+                        .await;
+                    if let Some(processes) = probe {
+                        let _ = this.update(cx, |this, cx| {
+                            if this
+                                .game_activity
+                                .get(&key)
+                                .is_some_and(|s| matches!(s.activity, Activity::CancellingStart(_)))
+                            {
+                                this.dispatch_quit_processes(key, processes, cx);
+                            }
+                        });
+                    }
+                })
+                .detach();
+            }
+            Activity::CancellingStart(_) | Activity::Quitting(_, _) => {}
+        }
+    }
+
+    fn dispatch_quit_processes(
+        &mut self,
+        key: String,
+        processes: Vec<ProcessId>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.game_activity.get_mut(&key) else {
             return;
         };
-        let processes = processes.clone();
         let request = Activity::Quitting(Instant::now(), processes.clone());
         session.activity = request.clone();
         self.refresh_game_activity(cx);
@@ -231,5 +417,79 @@ impl Launcher {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Activity, CANCEL_START_TIMEOUT, PlayButton, QUIT_TIMEOUT, Transition, next_transition,
+    };
+    use raesir_backend::game_sessions::ProcessId;
+    use std::time::{Duration, Instant};
+
+    fn pid(id: u32) -> ProcessId {
+        serde_json::from_value(serde_json::json!({ "pid": id, "started": 1 })).unwrap()
+    }
+
+    #[test]
+    fn starting_button_can_quit_immediately() {
+        assert!(PlayButton::Starting.can_quit());
+        assert!(PlayButton::Quit.can_quit());
+        assert!(!PlayButton::Quitting.can_quit());
+        assert_eq!(PlayButton::Quit.label(), "Quit");
+    }
+
+    #[test]
+    fn cancelling_start_quits_processes_as_soon_as_they_appear() {
+        let now = Instant::now();
+        let activity = Activity::CancellingStart(now);
+        assert_eq!(
+            next_transition(&activity, false, None, false, now),
+            Transition::Unchanged
+        );
+        assert_eq!(
+            next_transition(&activity, false, Some(&[pid(42)]), false, now),
+            Transition::QuitProcesses(vec![pid(42)])
+        );
+        assert_eq!(
+            next_transition(
+                &activity,
+                false,
+                None,
+                false,
+                now + CANCEL_START_TIMEOUT + Duration::from_secs(1)
+            ),
+            Transition::Unchanged
+        );
+        assert_eq!(
+            next_transition(
+                &activity,
+                true,
+                None,
+                false,
+                now + CANCEL_START_TIMEOUT
+            ),
+            Transition::Clear(None)
+        );
+    }
+
+    #[test]
+    fn quitting_clears_when_gone_and_restores_after_timeout() {
+        let now = Instant::now();
+        let procs = vec![pid(7)];
+        let activity = Activity::Quitting(now, procs.clone());
+        assert_eq!(
+            next_transition(&activity, true, None, false, now),
+            Transition::Clear(None)
+        );
+        assert_eq!(
+            next_transition(&activity, true, Some(&procs), false, now),
+            Transition::Unchanged
+        );
+        assert!(matches!(
+            next_transition(&activity, true, Some(&procs), false, now + QUIT_TIMEOUT),
+            Transition::UpdateWithNotice(Activity::Running(_), _)
+        ));
     }
 }

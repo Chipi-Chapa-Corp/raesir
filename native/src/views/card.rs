@@ -1,4 +1,7 @@
-use crate::{CARD_TITLE_FONT_SIZE, CARD_TITLE_HEIGHT, CARD_TITLE_OVERLAP};
+use crate::{
+    CARD_TITLE_FONT_SIZE, CARD_TITLE_HEIGHT, CARD_TITLE_OVERLAP,
+    views::tilt::{TiltSample, WarpedCard},
+};
 use gpui::{prelude::*, *};
 use std::sync::Arc;
 
@@ -17,6 +20,7 @@ impl CardGrid {
         target_width: f32,
         min_columns: usize,
         ratio: f32,
+        show_title: bool,
     ) -> Self {
         let columns =
             (((viewport - zoom * 3.) / (zoom * target_width)).floor() as usize).max(min_columns);
@@ -24,13 +28,17 @@ impl CardGrid {
         Self {
             columns,
             width,
-            row_height: (card_height(width, ratio, zoom) + zoom * 1.15).ceil(),
+            row_height: (card_height(width, ratio, zoom, show_title) + zoom * 1.15).ceil(),
         }
     }
 }
 
-fn card_height(width: f32, ratio: f32, zoom: f32) -> f32 {
-    width * ratio * (1. - CARD_TITLE_OVERLAP) + zoom * CARD_TITLE_HEIGHT
+fn card_height(width: f32, ratio: f32, zoom: f32, show_title: bool) -> f32 {
+    if show_title {
+        width * ratio * (1. - CARD_TITLE_OVERLAP) + zoom * CARD_TITLE_HEIGHT
+    } else {
+        width * ratio
+    }
 }
 
 fn frame(width: f32, has_cover: bool) -> Div {
@@ -42,20 +50,24 @@ fn frame(width: f32, has_cover: bool) -> Div {
         .rounded(rems(0.8))
         .overflow_hidden()
         .bg(if has_cover {
-            rgba(0x101010a6)
+            rgb(0x141414)
         } else {
-            rgba(0x101010e6)
+            rgb(0x181818)
         })
 }
 
-fn artwork(height: f32) -> Div {
-    div()
+fn artwork(height: f32, show_title: bool) -> Div {
+    let art = div()
         .relative()
         .w_full()
         .h(px(height))
         .flex_none()
-        .rounded_t(rems(0.8))
-        .overflow_hidden()
+        .overflow_hidden();
+    if show_title {
+        art.rounded_t(rems(0.8))
+    } else {
+        art.rounded(rems(0.8))
+    }
 }
 
 fn title_band(overlap: f32) -> Div {
@@ -78,11 +90,80 @@ pub(crate) struct ArtworkCard {
     pub title: String,
     pub cover: Option<Arc<RenderImage>>,
     pub dimmed: bool,
+    pub show_title: bool,
+    pub tilt: Option<TiltSample>,
+    pub warped: Option<WarpedCard>,
+}
+
+fn lerp_rgb(a: u32, b: u32, t: f32) -> Rgba {
+    let t = t.clamp(0., 1.);
+    let ch = |shift: u32| {
+        let ca = ((a >> shift) & 0xff) as f32;
+        let cb = ((b >> shift) & 0xff) as f32;
+        (ca + (cb - ca) * t).round() as u32
+    };
+    rgb((ch(16) << 16) | (ch(8) << 8) | ch(0))
+}
+
+fn placeholder_content(
+    placeholder_icon: &'static str,
+    title: &str,
+    dimmed: bool,
+    color_t: Option<f32>,
+) -> Div {
+    let icon_color = match (dimmed, color_t) {
+        (true, Some(t)) => lerp_rgb(0x777b7a, 0x9aa09e, t),
+        _ => rgb(0x777b7a),
+    };
+    let title_color = match (dimmed, color_t) {
+        (true, Some(t)) => lerp_rgb(0xb8c4bf, 0xe8f0ec, t),
+        (true, None) => rgb(0xb8c4bf),
+        (false, _) => rgb(0xe8f0ec),
+    };
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(rems(0.9))
+        .px(rems(1.1))
+        .child(
+            crate::icons::icon(placeholder_icon)
+                .size(rems(3.2))
+                .text_color(icon_color),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(rems(4.95))
+                .min_w_0()
+                .text_center()
+                .whitespace_normal()
+                .line_clamp(3)
+                .text_ellipsis()
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_height(rems(1.65))
+                .text_size(rems(1.3))
+                .text_color(title_color)
+                .when(dimmed && color_t.is_none(), |d| {
+                    d.group_hover(HOVER_GROUP, |s| s.text_color(rgb(0xe8f0ec)))
+                })
+                .child(title_breaks(title)),
+        )
 }
 
 impl ArtworkCard {
+    pub fn height(width: f32, ratio: f32, zoom: f32, show_title: bool) -> f32 {
+        card_height(width, ratio, zoom, show_title)
+    }
+
     fn overlap(&self) -> f32 {
-        self.width * self.ratio * CARD_TITLE_OVERLAP
+        if self.show_title {
+            self.width * self.ratio * CARD_TITLE_OVERLAP
+        } else {
+            0.
+        }
     }
 
     pub fn render(
@@ -92,22 +173,122 @@ impl ArtworkCard {
         actions: Option<Div>,
         zoom: f32,
     ) -> Div {
-        let overlap = self.overlap();
         let has_cover = self.cover.is_some();
-        let art = artwork(self.width * self.ratio)
+        let show_title_band = self.show_title && has_cover;
+        let overlap = if show_title_band {
+            self.overlap()
+        } else {
+            0.
+        };
+        let total_height = card_height(self.width, self.ratio, zoom, self.show_title);
+        let art_height = if has_cover {
+            self.width * self.ratio
+        } else {
+            total_height
+        };
+        let placeholder_icon = if self.show_title {
+            "mods"
+        } else {
+            "game-buttons-symbolic"
+        };
+
+        if !show_title_band && let Some(warped) = self.warped {
+            let tl = warped.top_left;
+            let br = warped.bottom_right;
+            let scale = self.tilt.map_or(1., |t| t.scale());
+            let color_t = self.tilt.map_or(1., |t| t.color);
+            let content_w = self.width * scale;
+            let content_h = art_height * scale;
+            let action_right = (self.width - br.x + zoom * 0.55).max(-warped.pad_x);
+            let action_bottom = (art_height - br.y + zoom * 0.55).max(-warped.pad_y);
+            return div()
+                .relative()
+                .w(px(self.width))
+                .h(px(total_height))
+                .flex_none()
+                .group(HOVER_GROUP)
+                .cursor_pointer()
+                .child(
+                    div()
+                        .id(poster_id)
+                        .absolute()
+                        .left(px(-warped.pad_x))
+                        .top(px(-warped.pad_y))
+                        .w(px(self.width + warped.pad_x * 2.))
+                        .h(px(art_height + warped.pad_y * 2.))
+                        .child(img(warped.image).size_full()),
+                )
+                .when(!has_cover, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(warped.center.x - content_w * 0.5))
+                            .top(px(warped.center.y - content_h * 0.5))
+                            .w(px(content_w))
+                            .h(px(content_h))
+                            .child(placeholder_content(
+                                placeholder_icon,
+                                &self.title,
+                                self.dimmed,
+                                Some(color_t),
+                            )),
+                    )
+                })
+                .when_some(badges, |d, badges| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(px(tl.x))
+                            .top(px(tl.y))
+                            .w(px((br.x - tl.x).max(0.)))
+                            .h(px((br.y - tl.y).max(0.)))
+                            .child(badges),
+                    )
+                })
+                .when_some(actions, |d, actions| {
+                    d.child(
+                        actions
+                            .absolute()
+                            .bottom(px(action_bottom))
+                            .right(px(action_right))
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.4)),
+                    )
+                });
+        }
+
+        let (scale, pull_x, pull_y) = self
+            .tilt
+            .map_or((1., 0., 0.), |t| {
+                let (px, py) = t.pull();
+                (t.scale(), px, py)
+            });
+        let scaled_width = self.width * scale;
+        let scaled_total_height = total_height * scale;
+        let scaled_art_height = art_height * scale;
+        let dx = (self.width - scaled_width) * 0.5 + pull_x;
+        let dy = (total_height - scaled_total_height) * 0.5 + pull_y;
+
+        let art = artwork(scaled_art_height, show_title_band)
             .id(poster_id)
-            .when_some(self.cover, |d, poster| {
+            .when_some(self.cover.clone(), |d, poster| {
                 let cover = |poster| {
-                    img(poster)
-                        .size_full()
-                        .rounded_t(rems(0.8))
-                        .object_fit(ObjectFit::Cover)
+                    let image = img(poster).size_full().object_fit(ObjectFit::Cover);
+                    if show_title_band {
+                        image.rounded_t(rems(0.8))
+                    } else {
+                        image.rounded(rems(0.8))
+                    }
                 };
-                d.child(cover(poster.clone()).when(self.dimmed, |image| {
-                    image
-                        .grayscale(true)
-                        .group_hover(HOVER_GROUP, |s| s.invisible())
-                }))
+                d.child(
+                    cover(poster.clone())
+                        .when(self.dimmed, |image| {
+                            image
+                                .grayscale(true)
+                                .group_hover(HOVER_GROUP, |s| s.invisible())
+                        }),
+                )
                 .when(self.dimmed, |d| {
                     d.child(
                         cover(poster)
@@ -118,104 +299,111 @@ impl ArtworkCard {
                     )
                 })
             })
-            .child(
-                div()
+            .when(self.dimmed, |d| {
+                let overlay = div()
                     .absolute()
                     .inset_0()
-                    .rounded_t(rems(0.8))
-                    .when(self.dimmed, |d| {
-                        d.bg(linear_gradient(
-                            180.,
-                            linear_color_stop(rgba(0x020b0755), 0.75),
-                            linear_color_stop(rgba(0x020b0700), 1.),
-                        ))
-                    }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .rounded_t(rems(0.8))
-                    .bg(rgba(0xffffff00))
-                    .group_hover(HOVER_GROUP, |s| {
-                        s.bg(linear_gradient(
-                            180.,
-                            linear_color_stop(rgba(0xffffff16), 0.75),
-                            linear_color_stop(rgba(0xffffff00), 1.),
-                        ))
-                    }),
-            )
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgba(0x020b0755), 0.75),
+                        linear_color_stop(rgba(0x020b0700), 1.),
+                    ))
+                    .group_hover(HOVER_GROUP, |s| s.invisible());
+                d.child(if show_title_band {
+                    overlay.rounded_t(rems(0.8))
+                } else {
+                    overlay.rounded(rems(0.8))
+                })
+            })
             .children(badges)
             .when(!has_cover, |d| {
                 d.child(
                     div()
                         .absolute()
                         .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::icons::icon("mods")
-                                .size(rems(3.))
-                                .text_color(rgb(0x777b7a)),
-                        ),
+                        .child(placeholder_content(
+                            placeholder_icon,
+                            &self.title,
+                            self.dimmed,
+                            None,
+                        )),
                 )
             })
             .when_some(actions, |d, actions| {
                 d.child(
                     actions
                         .absolute()
-                        .bottom(px(zoom * 0.55 + overlap))
+                        .bottom(px(zoom * 0.55 + overlap * scale))
                         .right(rems(0.55))
                         .flex()
                         .items_center()
                         .gap(rems(0.4)),
                 )
             });
-        frame(self.width, has_cover)
+
+        let card_body = frame(scaled_width, has_cover)
+            .h(px(scaled_total_height))
+            .child(art)
+            .when(show_title_band, |d| {
+                d.child(
+                    title_band(overlap * scale).px(rems(0.65)).child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_center()
+                            .whitespace_normal()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .line_height(rems(1.45))
+                            .text_size(rems(CARD_TITLE_FONT_SIZE))
+                            .text_color(if self.dimmed {
+                                rgb(0xa9b5b0)
+                            } else {
+                                rgb(0xe0eae4)
+                            })
+                            .when(self.dimmed, |d| {
+                                d.group_hover(HOVER_GROUP, |s| s.text_color(rgb(0xe0eae4)))
+                            })
+                            .child(title_breaks(&self.title)),
+                    ),
+                )
+            });
+
+        div()
+            .relative()
+            .w(px(self.width))
+            .h(px(total_height))
+            .flex_none()
             .group(HOVER_GROUP)
             .cursor_pointer()
-            .child(art)
-            .child(
-                title_band(overlap).px(rems(0.65)).child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .text_center()
-                        .whitespace_normal()
-                        .line_clamp(2)
-                        .text_ellipsis()
-                        .line_height(rems(1.45))
-                        .text_size(rems(CARD_TITLE_FONT_SIZE))
-                        .text_color(if self.dimmed {
-                            rgb(0xa9b5b0)
-                        } else {
-                            rgb(0xe0eae4)
-                        })
-                        .child(title_breaks(&self.title)),
-                ),
-            )
+            .child(if self.tilt.is_some() {
+                card_body.absolute().left(px(dx)).top(px(dy))
+            } else {
+                card_body
+            })
     }
 
-    pub fn skeleton(width: f32, ratio: f32) -> Div {
+    pub fn skeleton(width: f32, ratio: f32, show_title: bool) -> Div {
         let height = width * ratio;
         frame(width, true)
             .items_center()
-            .child(artwork(height).bg(rgba(0xffffff1a)))
-            .child(
-                title_band(height * CARD_TITLE_OVERLAP).child(
-                    div()
-                        .w(relative(0.7))
-                        .h(rems(1.1))
-                        .rounded_full()
-                        .bg(rgba(0xffffff1a)),
-                ),
-            )
+            .child(artwork(height, show_title).bg(rgba(0xffffff1a)))
+            .when(show_title, |d| {
+                d.child(
+                    title_band(height * CARD_TITLE_OVERLAP).child(
+                        div()
+                            .w(relative(0.7))
+                            .h(rems(1.1))
+                            .rounded_full()
+                            .bg(rgba(0xffffff1a)),
+                    ),
+                )
+            })
     }
 
     pub fn shortcut(width: f32, ratio: f32, zoom: f32) -> Div {
         frame(width, true)
-            .h(px(card_height(width, ratio, zoom)))
+            .h(px(card_height(width, ratio, zoom, true)))
             .items_center()
             .justify_center()
             .gap(rems(1.))

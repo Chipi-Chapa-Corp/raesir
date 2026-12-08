@@ -15,6 +15,13 @@ Additional filter icons:
   adjusted to match the existing symbolic icons.
 - `adwaita/emote-sick.svg`: [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit/-/blob/main/icons/emote-sick.svg),
   by Jakub Steiner, CC0-1.0, used for untested Xbox titles without a Steam match.
+- `adwaita/game-buttons-symbolic.svg`: [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit/-/blob/main/icons/game-buttons.svg),
+  by Jakub Steiner, CC0-1.0, used as the placeholder icon for games without cover artwork. Stroke color
+  adjusted to match the existing symbolic icons.
+- `adwaita/library-symbolic.svg`, `adwaita/tag-add-symbolic.svg`, and `adwaita/shopping-cart-symbolic.svg`:
+  [GNOME Icon Development Kit](https://gitlab.gnome.org/Teams/Design/icon-development-kit/-/tree/main/icons),
+  by Jakub Steiner, CC0-1.0, used for the Owned, Subscribed, and Store availability filters. Stroke color
+  adjusted to match the existing symbolic icons.
 - `../../build/icon.svg`: original Raesir `æ` application artwork,
   distributed under the project’s GPL-3.0-only license. `icon.png` and `icon.ico`
   in the same directory are generated from it.

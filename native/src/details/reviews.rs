@@ -565,7 +565,7 @@ impl DetailsPage {
             .p(rems(0.5))
             .rounded(rems(1.))
             .shadow_lg()
-            .bg(rgba(0x101010f2))
+            .bg(rgba(0x151515f2))
             .flex_col()
             .items_stretch()
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, window, cx| {

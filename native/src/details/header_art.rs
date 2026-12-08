@@ -33,6 +33,11 @@ impl IntoElement for HeaderArt {
     }
 }
 
+fn game_cover_size(content_width: Pixels, rem: Pixels, ratio: f32) -> Size<Pixels> {
+    let art_width = (rem * 24. * ratio).min(content_width * 0.30);
+    size(art_width, art_width / ratio)
+}
+
 impl Element for HeaderArt {
     type RequestLayoutState = HeaderArtLayout;
     type PrepaintState = ();
@@ -54,10 +59,10 @@ impl Element for HeaderArt {
     ) -> (LayoutId, HeaderArtLayout) {
         let rem = window.rem_size();
         let width = (window.viewport_size().width.min(rem * 83.) - rem * 7.).max(px(1.));
-        let (minimum, ratio, share, gap) = match self.format {
-            Format::Game(ratio) => (18., ratio, 0.35, 1.5),
-            Format::Portrait(ratio) => (7., ratio, 0.35, 0.65),
-            Format::Landscape(ratio) => (9., ratio, 0.55, 0.65),
+        let (minimum, ratio, share, gap, fixed_size) = match self.format {
+            Format::Game(ratio) => (24., ratio, 0.30, 1.5, true),
+            Format::Portrait(ratio) => (7., ratio, 0.35, 0.65, self.fixed_cover),
+            Format::Landscape(ratio) => (9., ratio, 0.55, 0.65, self.fixed_cover),
         };
         let gap = if self.metadata.is_some() {
             rem * gap
@@ -67,7 +72,11 @@ impl Element for HeaderArt {
         let width_limit = width * share;
         let minimum_height = rem * minimum;
         let cover_width = |height: Pixels| (height.max(minimum_height) * ratio).min(width_limit);
-        let mut art_width = cover_width(minimum_height);
+        let mut art_width = if matches!(self.format, Format::Game(_)) {
+            game_cover_size(width, rem, ratio).width
+        } else {
+            cover_width(minimum_height)
+        };
         let mut metadata_height = px(0.);
         if let Some(metadata) = &mut self.metadata {
             // A wider cover can wrap another line of metadata. Resolve that within
@@ -84,7 +93,7 @@ impl Element for HeaderArt {
                         cx,
                     )
                     .height;
-                if self.fixed_cover || pass == 2 {
+                if fixed_size || pass == 2 {
                     break;
                 }
                 let next_width = cover_width(metadata_height);
@@ -95,12 +104,13 @@ impl Element for HeaderArt {
             }
         }
         let mut art_height = art_width / ratio;
-        if !self.fixed_cover && matches!(self.format, Format::Landscape(_)) {
+        if !fixed_size && matches!(self.format, Format::Landscape(_)) {
             art_height = art_height.max(metadata_height);
         }
         let mut cover = cover_contents(
             header_frame().w(art_width).h(art_height),
             self.poster.take(),
+            matches!(self.format, Format::Game(_)),
         )
         .into_any_element();
         cover.layout_as_root(
@@ -155,5 +165,23 @@ impl Element for HeaderArt {
         if let Some(metadata) = &mut self.metadata {
             metadata.paint(window, cx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::game_cover_size;
+    use gpui::px;
+
+    #[test]
+    fn game_cover_size_is_fixed_on_desktop_and_capped_on_narrow_viewports() {
+        let rem = px(16.);
+        let desktop = game_cover_size(px(1216.), rem, 2. / 3.);
+        assert!((f32::from(desktop.width) - 256.).abs() < 0.01);
+        assert!((f32::from(desktop.height) - 384.).abs() < 0.01);
+
+        let narrow = game_cover_size(px(600.), rem, 2. / 3.);
+        assert!((f32::from(narrow.width) - 180.).abs() < 0.01);
+        assert!((f32::from(narrow.height) - 270.).abs() < 0.01);
     }
 }

@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-const CARD_CACHE_VERSION: &str = "finished-card-v8-blurred-fill";
+const CARD_CACHE_VERSION: &str = "finished-card-v10-cover-fill";
 const DOWNLOADS: usize = 12;
 const PREFETCH_DOWNLOADS: usize = 6;
 const MAX_DOWNLOADS: usize = 24;
@@ -210,8 +210,6 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
         if !keep.contains(&index) && (game.card_poster.is_some() || game.poster.is_some()) {
             game.poster = None;
             game.card_poster = None;
-            game.background = None;
-            game.background_checked = false;
             this.artwork_attempted
                 .remove(&job_key(store_mode, &game.source.key));
         }
@@ -454,9 +452,6 @@ fn request_prioritized(
                     game.source.key == game_key && game.source.cover == source.cover
                 }) {
                     apply(this, store_target, index, ready, cx);
-                    if this.in_store_mode() == store_target && this.hovered == Some(index) {
-                        this.hover(index, true, cx);
-                    }
                 }
             } else if lane == Lane::Disk {
                 // A damaged processed cache can be rebuilt without a retry loop.
@@ -492,9 +487,6 @@ fn apply(
             game.poster = Some(poster);
         }
         game.card_poster = Some(ready.card);
-        if !game.background_checked || game.background.is_none() {
-            game.background = Some(ready.background.clone());
-        }
         if game.title == game.source.id
             && let Some(title) = ready.title
             && title != game.title
@@ -512,9 +504,7 @@ fn apply(
     if let Some(page) = &this.details
         && let Some(poster) = ready.poster
     {
-        page.update(cx, |page, cx| {
-            page.update_cover(&game_key, poster, ready.background, cx)
-        });
+        page.update(cx, |page, cx| page.update_cover(&game_key, poster, cx));
     }
 }
 
@@ -854,18 +844,25 @@ fn prepare(
     if cancel.load(Ordering::Relaxed) {
         return Err("Artwork request superseded".into());
     }
-    let image = image_codec::ImageReader::open(&art.path)
+    let (max_w, max_h) = match shape {
+        CardShape::Source => (384, 576),
+        CardShape::Portrait | CardShape::Landscape => (256, 384),
+    };
+    let decoded = image_codec::ImageReader::open(&art.path)
         .map_err(|e| e.to_string())?
         .with_guessed_format()
         .map_err(|e| e.to_string())?
         .decode()
-        .map_err(|e| e.to_string())?
-        .thumbnail(256, 384);
+        .map_err(|e| e.to_string())?;
     if cancel.load(Ordering::Relaxed) {
         return Err("Artwork request superseded".into());
     }
-    // Apply the fade to the visible crop so the card never clips it.
-    let card = card_pixels(&fit_card_image(&image, shape));
+    let fitted = fit_card_image(&decoded, shape);
+    let card = match shape {
+        CardShape::Source => fitted,
+        CardShape::Portrait | CardShape::Landscape => card_pixels(&fitted),
+    };
+    let image = decoded.thumbnail(max_w, max_h);
     let cache_key = key(game, shape);
     let (poster, _) = paths(&backend.cache, &cache_key);
     let fast_path = fast_card_path(&backend.cache, &cache_key);
@@ -890,12 +887,6 @@ pub(crate) fn load(backend: &Backend, game: &LibraryGame) -> Result<Ready, Strin
     Ok(ready)
 }
 
-fn blurred_pixels(image: &image_codec::RgbaImage) -> image_codec::RgbaImage {
-    let tiny =
-        image_codec::imageops::resize(image, 48, 48, image_codec::imageops::FilterType::Triangle);
-    image_codec::imageops::fast_blur(&tiny, 8.)
-}
-
 /// A small blurred copy that keeps the image's proportions, so drawing it with
 /// `ObjectFit::Cover` behind a letterboxed image continues its colors and shapes.
 pub(crate) fn blurred_render(image: &RenderImage) -> Option<Arc<RenderImage>> {
@@ -917,29 +908,13 @@ pub(crate) fn blurred_render(image: &RenderImage) -> Option<Arc<RenderImage>> {
 
 fn fit_card_image(image: &image_codec::DynamicImage, shape: CardShape) -> image_codec::RgbaImage {
     let (width, height) = match shape {
-        CardShape::Source | CardShape::Portrait => (256, 384),
+        CardShape::Source => (384, 576),
+        CardShape::Portrait => (256, 384),
         CardShape::Landscape => LANDSCAPE_CARD_SIZE,
     };
-    let fitted = image
-        .resize(width, height, image_codec::imageops::FilterType::Triangle)
-        .into_rgba8();
-    if fitted.dimensions() == (width, height) && fitted.pixels().all(|pixel| pixel[3] == 255) {
-        return fitted;
-    }
-    let backdrop = blurred_pixels(&image.to_rgba8());
-    let mut frame = image_codec::imageops::resize(
-        &backdrop,
-        width,
-        height,
-        image_codec::imageops::FilterType::Triangle,
-    );
-    image_codec::imageops::overlay(
-        &mut frame,
-        &fitted,
-        i64::from((width - fitted.width()) / 2),
-        i64::from((height - fitted.height()) / 2),
-    );
-    frame
+    image
+        .resize_to_fill(width, height, image_codec::imageops::FilterType::Triangle)
+        .into_rgba8()
 }
 
 fn card_pixels(source: &image_codec::RgbaImage) -> image_codec::RgbaImage {
@@ -1001,11 +976,11 @@ mod tests {
     }
 
     #[test]
-    fn mod_cards_fit_portrait_art_without_cutting_off_the_top() {
+    fn cards_enlarge_centered_to_fill_target_ratio_without_letterboxing() {
         let source = image_codec::DynamicImage::ImageRgba8(image_codec::RgbaImage::from_fn(
-            96,
+            120,
             160,
-            |_, y| image_codec::Rgba([y as u8, 0, 0, 255]),
+            |_, y| image_codec::Rgba([y as u8, 40, 200, 255]),
         ));
         let game = raesir_backend::catalog::entry("media", "mod", "", vec![], "fixture");
         let original = key(&game, CardShape::Source);
@@ -1015,11 +990,15 @@ mod tests {
         assert_ne!(original, landscape);
         assert_ne!(portrait, landscape);
 
+        let full = fit_card_image(&source, CardShape::Source);
+        assert_eq!(full.dimensions(), (384, 576));
+        assert_eq!(full.get_pixel(0, 0)[3], 255);
+        assert_eq!(full.get_pixel(192, 575)[3], 255);
+        assert_eq!(full.get_pixel(192, 288)[0], 80);
+
         for (shape, height) in [(CardShape::Portrait, 384), (CardShape::Landscape, 144)] {
             let card = card_pixels(&fit_card_image(&source, shape));
             assert_eq!(card.dimensions(), (256, height));
-            assert_eq!(card.get_pixel(0, 0)[3], 255);
-            assert!(card.get_pixel(128, 0)[0] < 2);
             assert_eq!(card.get_pixel(128, 0)[3], 255);
             assert_eq!(card.get_pixel(128, height - 1)[3], 0);
         }

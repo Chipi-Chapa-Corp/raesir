@@ -3,7 +3,7 @@ use crate::{
     backend::Backend,
     header::{self, SearchSize, bar, button, filter_button, item_action, pill, spinner},
     icons::icon,
-    views::{ArtworkCard, CardGrid},
+    views::{ArtworkCard, CardGrid, CardTilt},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, TextChanged, text_input};
@@ -109,7 +109,7 @@ impl ModAction {
             header::button_shell(id, false)
                 .role(Role::Button)
                 .text_color(rgb(color))
-                .bg(rgba(0x101010b8))
+                .bg(rgba(0x1c1c1cb8))
                 .opacity(0.55)
                 .cursor_default()
         } else {
@@ -143,8 +143,6 @@ pub struct ModBrowser {
     nexus_revision: u64,
     order: CatalogOrder,
     source_filter: Option<&'static str>,
-    hovered_art: Option<String>,
-    hover_task: Option<Task<()>>,
     catalog_task: Option<Task<()>>,
     snapshot: Option<Snapshot>,
     modde_profile: Option<Profile>,
@@ -167,6 +165,7 @@ pub struct ModBrowser {
     profiles_open: bool,
     profile_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     thumbnails: thumbnails::Thumbnails,
+    card_tilt: CardTilt,
     cleanup_registered: bool,
     details: Option<Entity<crate::details::DetailsPage>>,
     dialog: Option<profile_ui::Dialog>,
@@ -221,8 +220,6 @@ impl Launcher {
                 nexus_revision: 0,
                 order: CatalogOrder::All,
                 source_filter: None,
-                hovered_art: None,
-                hover_task: None,
                 catalog_task: None,
                 snapshot: None,
                 modde_profile: None,
@@ -245,6 +242,7 @@ impl Launcher {
                 profiles_open: false,
                 profile_bounds: Default::default(),
                 thumbnails: Default::default(),
+                card_tilt: CardTilt::default(),
                 cleanup_registered: false,
                 details: None,
                 dialog: None,
@@ -547,8 +545,6 @@ impl ModBrowser {
     }
 
     fn open_mod_row(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
-        self.hovered_art = None;
-        self.hover_task = None;
         let domain = row
             .id
             .starts_with("nexus:")
@@ -557,7 +553,6 @@ impl ModBrowser {
         let Some(owner) = self.owner.upgrade() else {
             return;
         };
-        let backdrop = owner.read(cx).backdrop.clone();
         let return_focus = owner.read(cx).focus.clone();
         window.focus(&return_focus, cx);
         let mut source =
@@ -587,7 +582,6 @@ impl ModBrowser {
                 source,
                 data,
                 poster,
-                backdrop,
                 backend,
                 owner,
                 return_focus,
@@ -1219,16 +1213,13 @@ impl ModBrowser {
         let Some(row) = self.rows.get(i).and_then(|&i| self.all_rows.get(i)) else {
             return div().into_any_element();
         };
-        let cover = self
-            .thumbnails
-            .cache
-            .get(row.artwork_key())
-            .map(|ready| ready.card);
+        let ready = self.thumbnails.cache.get(row.artwork_key());
+        let cover = ready.as_ref().map(|ready| ready.card.clone());
+        let title = row.title.clone();
         let installed = row.installed;
         let busy = self.installing.as_deref() == Some(&row.id);
         let id = row.id.clone();
         let action_id = id.clone();
-        let artwork = row.artwork_key().to_owned();
         let action = self.mod_action(&id, installed, cx);
         let available = action.is_ok();
         let fallback = if installed {
@@ -1271,16 +1262,50 @@ impl ModBrowser {
                         }),
                 )
         });
+        let ratio = self.card_ratio();
+        let tilt_id = i as u64;
+        let tilt = self.card_tilt.sample(tilt_id);
+        let warped = cover.is_none().then(|| {
+            self.card_tilt.warped_surface(
+                tilt_id,
+                width,
+                ArtworkCard::height(width, ratio, self.zoom, true),
+                self.zoom * 0.8,
+                0x181818,
+            )
+        }).flatten();
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let move_bounds = bounds.clone();
         ArtworkCard {
             width,
-            ratio: self.card_ratio(),
-            title: row.title.clone(),
+            ratio,
+            title,
             cover,
             dimmed: !installed && (available || busy),
+            show_title: true,
+            tilt,
+            warped,
         }
         .render(format!("mod-poster-{id}"), badges, Some(actions), self.zoom)
         .id(format!("mod-card-{id}"))
-        .on_hover(cx.listener(move |this, entered, _, cx| this.hover_art(&artwork, *entered, cx)))
+        .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+            let rect = move_bounds.get();
+            let w = f32::from(rect.size.width);
+            let h = f32::from(rect.size.height);
+            if w > 0. && h > 0. {
+                let nx = ((f32::from(event.position.x - rect.origin.x) / w) * 2. - 1.).clamp(-1., 1.);
+                let ny = ((f32::from(event.position.y - rect.origin.y) / h) * 2. - 1.).clamp(-1., 1.);
+                this.card_tilt
+                    .hover_at(tilt_id, nx, ny, window, cx, |this| &mut this.card_tilt);
+            }
+        }))
+        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+            if !*hovered {
+                this.card_tilt
+                    .leave(tilt_id, window, cx, |this| &mut this.card_tilt);
+            }
+        }))
         .on_click(cx.listener(move |this, _, window, cx| this.open_mod(&id, window, cx)))
         .into_any_element()
     }
@@ -1627,11 +1652,13 @@ impl Render for ModBrowser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.cleanup_registered {
             cx.on_release_in(window, |this, window, _| {
-                this.thumbnails.cache.clear(window)
+                this.thumbnails.cache.clear(window);
+                this.card_tilt.drop_all(window);
             })
             .detach();
             self.cleanup_registered = true;
         }
+        self.card_tilt.release_textures(window);
         if let Some(page) = self.details.clone() {
             return div()
                 .absolute()
@@ -1654,9 +1681,10 @@ impl Render for ModBrowser {
         } = CardGrid::new(
             viewport,
             self.zoom,
-            if landscape { 19. } else { 12.5 },
+            if landscape { 22. } else { 15. },
             if landscape { 1 } else { 2 },
             self.card_ratio(),
+            true,
         );
         let managed_nexus = raesir_backend::mods::has_managed_nexus(&self.game);
         let add_card = managed_nexus

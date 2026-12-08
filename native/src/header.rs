@@ -33,6 +33,25 @@ const PILL_GAP: f32 = 0.6;
 const ROW_GAP: f32 = 0.5;
 const MAX_SEARCH_WIDTH: f32 = 28.;
 
+const ACCESS_CHOICES: [(&str, &str); 4] = [
+    ("all", "All games"),
+    ("library-symbolic", "Owned"),
+    ("tag-add-symbolic", "Available via subscription"),
+    ("shopping-cart-symbolic", "Not available to play"),
+];
+
+const STATUS_CHOICES: [(&str, &str); 3] = [
+    ("all", "All games"),
+    ("installed", "Installed"),
+    ("not-installed", "Available"),
+];
+
+const OS_CHOICES: [(&str, &str); 3] = [
+    ("all", "All operating systems"),
+    ("this", "On this OS"),
+    ("other", "On another OS"),
+];
+
 fn pill_width(buttons: usize) -> f32 {
     PILL_PADDING * 2. + buttons as f32 * BUTTON_WIDTH + (buttons - 1) as f32 * BUTTON_GAP
 }
@@ -73,7 +92,7 @@ impl HeaderState {
             0.
         };
         let left_gap = if left_buttons > 0 { PILL_GAP } else { 0. };
-        let access = pill_width(3);
+        let access = pill_width(ACCESS_CHOICES.len());
         let status_and_os = 2. * pill_width(3) + PILL_GAP;
         let verification = if self.show_verification && !verification_in_store_slot {
             pill_width(CompatibilityBadge::ALL.len() + 1) + PILL_GAP
@@ -152,7 +171,7 @@ pub fn pill() -> Div {
         .gap(rems(BUTTON_GAP))
         .p(rems(PILL_PADDING))
         .rounded_full()
-        .bg(rgba(0x101010a6))
+        .bg(rgba(0x1f1f1fa6))
         .text_color(rgb(0xf0f8f3))
         .when(std::env::var_os("RAESIR_NO_BLUR").is_none(), |d| {
             d.backdrop_blur(px(14.))
@@ -317,7 +336,7 @@ pub(crate) fn item_action(id: impl Into<ElementId>, primary: bool) -> Stateful<D
         })
         .when(!primary, |d| {
             d.text_color(rgb(0xf0f0f0))
-                .bg(rgba(0x101010b8))
+                .bg(rgba(0x1c1c1cb8))
                 .hover(|s| s.bg(rgba(0x303030e6)))
         })
 }
@@ -422,50 +441,31 @@ impl Header {
     }
 
     fn access(&self) -> Div {
-        pill().children(
-            [
-                ("all", "All games"),
-                ("wallet", "Purchased"),
-                ("app-grid", "Store"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (icon, label))| {
-                filter_button(("access", i), icon, self.state.access == i as u8, label).on_click(
-                    self.listener(move |this, _, _, cx| {
-                        this.access = i as u8;
-                        if i == 2 {
-                            this.status = 0;
-                            this.os = 0;
-                        } else if i == 1 && this.store.is_some_and(|store| STORES[store] == "xbox")
-                        {
-                            this.status = 0;
-                        }
-                        this.filter(cx);
-                    }),
-                )
-            }),
-        )
+        pill().children(ACCESS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
+            filter_button(("access", i), icon, self.state.access == i as u8, label).on_click(
+                self.listener(move |this, _, _, cx| {
+                    this.access = i as u8;
+                    if i == 3 {
+                        this.status = 0;
+                        this.os = 0;
+                    } else if i == 1 && this.store.is_some_and(|store| STORES[store] == "xbox") {
+                        this.status = 0;
+                    }
+                    this.filter(cx);
+                }),
+            )
+        }))
     }
 
     fn installation(&self) -> Div {
-        pill().children(
-            [
-                ("all", "All games"),
-                ("installed", "Installed"),
-                ("not-installed", "Not installed"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (icon, label))| {
-                filter_button(("status", i), icon, self.state.status == i as u8, label).on_click(
-                    self.listener(move |this, _, _, cx| {
-                        this.status = i as u8;
-                        this.filter(cx);
-                    }),
-                )
-            }),
-        )
+        pill().children(STATUS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
+            filter_button(("status", i), icon, self.state.status == i as u8, label).on_click(
+                self.listener(move |this, _, _, cx| {
+                    this.status = i as u8;
+                    this.filter(cx);
+                }),
+            )
+        }))
     }
 
     fn verification(&self) -> Div {
@@ -505,23 +505,14 @@ impl Header {
     }
 
     fn os(&self) -> Div {
-        pill().children(
-            [
-                ("all", "All operating systems"),
-                ("this", "This OS"),
-                ("other", "Other OS"),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, (icon, label))| {
-                filter_button(("os", i), icon, self.state.os == i as u8, label).on_click(
-                    self.listener(move |this, _, _, cx| {
-                        this.os = i as u8;
-                        this.filter(cx);
-                    }),
-                )
-            }),
-        )
+        pill().children(OS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
+            filter_button(("os", i), icon, self.state.os == i as u8, label).on_click(
+                self.listener(move |this, _, _, cx| {
+                    this.os = i as u8;
+                    this.filter(cx);
+                }),
+            )
+        }))
     }
 }
 
@@ -566,7 +557,7 @@ pub(crate) fn search_field(
         .when(size == SearchSize::Compact, |d| {
             d.px(rems(0.5)).gap(rems(0.45))
         })
-        .when(search_active, |d| d.bg(rgba(0x242424b3)))
+        .when(search_active, |d| d.bg(rgba(0x2e2e2eb3)))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             window.focus(&search_focus, cx);
         })
@@ -637,7 +628,7 @@ impl Render for Header {
                         "search-games",
                         &self.search,
                         SearchSize::for_width(layout.search_width),
-                        if self.state.access == 2 {
+                        if self.state.access == 3 {
                             "Search stores"
                         } else {
                             "Search games"

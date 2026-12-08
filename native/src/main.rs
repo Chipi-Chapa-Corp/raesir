@@ -147,10 +147,6 @@ struct Launcher {
     saved_filters: backend::LibraryFilters,
     query: String,
     focus: FocusHandle,
-    backdrop: Entity<backdrop::Backdrop>,
-    background_pending: bool,
-    hovered: Option<usize>,
-    hover_task: Option<Task<()>>,
     notice: Option<String>,
     notice_task: Option<Task<()>>,
     menu: bool,
@@ -163,6 +159,7 @@ struct Launcher {
     wheel_needs_sync: bool,
     frame_pending: bool,
     row_height: f32,
+    card_tilt: views::CardTilt,
 }
 
 impl Launcher {
@@ -181,6 +178,10 @@ impl Launcher {
         let host = Os::host();
         window.set_rem_size(px(zoom));
         eprintln!("GPU: {:?}", window.gpu_specs());
+        cx.on_release_in(window, |this, window, _| {
+            this.card_tilt.drop_all(window);
+        })
+        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
@@ -305,10 +306,6 @@ impl Launcher {
             saved_filters,
             query: String::new(),
             focus,
-            backdrop: cx.new(|_| backdrop::Backdrop::default()),
-            background_pending: false,
-            hovered: None,
-            hover_task: None,
             notice: None,
             notice_task: None,
             menu: false,
@@ -321,6 +318,7 @@ impl Launcher {
             wheel_needs_sync: true,
             frame_pending: false,
             row_height: 0.,
+            card_tilt: views::CardTilt::default(),
         };
         if std::env::var_os("RAESIR_EAC_FIXTURE").is_some() {
             launcher.open_eac_setup(cx);
@@ -329,7 +327,7 @@ impl Launcher {
     }
 
     pub(crate) fn in_store_mode(&self) -> bool {
-        self.access == 2
+        self.access == 3
     }
 
     pub(crate) fn active_games(&self) -> &[Game] {
@@ -478,8 +476,6 @@ impl Launcher {
             self.compatibility.scan_offset = 0;
             compatibility::request_filtered(self, cx);
             self.reset_rows();
-            self.hover_task = None;
-            self.hovered = None;
             self.trigger_store_search(0, cx);
             cx.notify();
             return;
@@ -489,8 +485,6 @@ impl Launcher {
         self.compatibility.scan_offset = 0;
         compatibility::request_filtered(self, cx);
         self.reset_rows();
-        self.hover_task = None;
-        self.hovered = None;
         cx.notify();
     }
 
@@ -583,13 +577,6 @@ impl Launcher {
             self.reset_rows();
             self.rows.scroll_to(scroll);
             self.wheel_needs_sync = true;
-            if self
-                .hovered
-                .is_some_and(|i| !self.visible.contains(&i))
-            {
-                self.hover_task = None;
-                self.hovered = None;
-            }
         }
     }
 
@@ -602,6 +589,7 @@ impl Launcher {
     }
 
     fn reset_rows(&mut self) {
+        self.card_tilt.clear();
         self.wheel.reset(0.);
         self.wheel_needs_sync = false;
         let show_skeletons = (self.starting && self.games.is_empty())
@@ -631,6 +619,7 @@ impl Launcher {
             return;
         }
         let position = -f32::from(self.rows.scroll_px_offset_for_scrollbar().y) as f64;
+        self.card_tilt.clear();
         let ScrollDelta::Lines(lines) = event.delta else {
             self.wheel.reset(position);
             self.wheel_needs_sync = true;
@@ -650,8 +639,6 @@ impl Launcher {
             Instant::now(),
             max,
         );
-        self.hover_task = None;
-        self.hovered = None;
         self.schedule_scroll(window, cx);
     }
 
@@ -693,73 +680,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn hover(&mut self, i: usize, entered: bool, cx: &mut Context<Self>) {
-        if entered {
-            self.hovered = Some(i);
-            self.hover_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(millis(180)).await;
-                this.update(cx, |this, cx| {
-                    if this.hovered == Some(i) {
-                        if let Some(image) = this
-                            .active_games()
-                            .get(i)
-                            .and_then(|game| game.background.clone())
-                        {
-                            this.backdrop
-                                .update(cx, |backdrop, cx| backdrop.retarget(image, cx));
-                        }
-                        this.load_background(i, cx);
-                    }
-                })
-                .ok();
-            }));
-        } else if self.hovered == Some(i) {
-            self.hovered = None;
-            self.hover_task = None;
-        }
-    }
-
-    fn load_background(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.background_pending {
-            return;
-        }
-        let Some(entry) = self.active_games().get(index) else {
-            return;
-        };
-        if entry.background_checked {
-            return;
-        }
-        let game = entry.source.clone();
-        self.background_pending = true;
-        let key = game.key.clone();
-        let backend = self.backend.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { backdrop::load(&backend, &game) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.background_pending = false;
-                if let Some(game) = this
-                    .active_games_mut()
-                    .iter_mut()
-                    .find(|game| game.source.key == key)
-                {
-                    game.background_checked = true;
-                    if let Ok(image) = result {
-                        game.background = Some(image);
-                    }
-                }
-                if let Some(index) = this.hovered {
-                    this.hover(index, true, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn card(&self, i: usize, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn card(&mut self, i: usize, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let g = &self.active_games()[i];
         let store_listing = self
             .in_store_mode()
@@ -787,7 +708,7 @@ impl Launcher {
             && play_button.is_none();
         let error = progress.as_ref().and_then(|p| p.error);
         let action_tip = play_button
-            .map(|state| state.label().into())
+            .map(|state| state.tooltip().into())
             .or_else(|| {
                 error
                     .filter(|e| *e != raesir_backend::steam_control::Error::XboxSignInRequired)
@@ -1188,6 +1109,7 @@ impl Launcher {
                                 None,
                                 None,
                                 "mods",
+                                None,
                                 Some("Launch modded".into()),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1203,12 +1125,13 @@ impl Launcher {
                                 play_button,
                                 working,
                                 if playable { "play" } else { "install" },
+                                None,
                                 action_tip,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 match play_button {
-                                    Some(PlayButton::Quit) => {
+                                    Some(button) if button.can_quit() => {
                                         this.action(key.to_string(), "quit", cx)
                                     }
                                     None if !this.primary_download_action(&key, cx) => {
@@ -1226,7 +1149,14 @@ impl Launcher {
                             title,
                             tip,
                         } => d.child(
-                            game_action_button(("store-install", i), None, None, "install", Some(tip))
+                            game_action_button(
+                                ("store-install", i),
+                                None,
+                                None,
+                                "install",
+                                None,
+                                Some(tip),
+                            )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.claim_steam_free(
@@ -1278,20 +1208,63 @@ impl Launcher {
                         ),
                     })
             });
+        let title = g.title.clone();
+        let cover = g.card_poster.clone();
+        let tilt_id = i as u64;
+        let tilt = self.card_tilt.sample(tilt_id);
+        let warped = match cover.as_deref() {
+            Some(poster) => self.card_tilt.warped_cover(
+                tilt_id,
+                poster,
+                width,
+                width * CARD_POSTER_RATIO,
+                self.zoom * 0.8,
+                dimmed,
+            ),
+            None => self.card_tilt.warped_surface(
+                tilt_id,
+                width,
+                width * CARD_POSTER_RATIO,
+                self.zoom * 0.8,
+                0x181818,
+            ),
+        };
+        let bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::<Pixels>::default()));
+        let move_bounds = bounds.clone();
         views::ArtworkCard {
             width,
             ratio: CARD_POSTER_RATIO,
-            title: g.title.clone(),
-            cover: g.card_poster.clone(),
+            title,
+            cover,
             dimmed,
+            show_title: false,
+            tilt,
+            warped,
         }
         .render(("poster", i), Some(badges), actions, self.zoom)
         .id(("card", i))
+        .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
+        .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
+            let rect = move_bounds.get();
+            let w = f32::from(rect.size.width);
+            let h = f32::from(rect.size.height);
+            if w > 0. && h > 0. {
+                let nx = ((f32::from(event.position.x - rect.origin.x) / w) * 2. - 1.).clamp(-1., 1.);
+                let ny = ((f32::from(event.position.y - rect.origin.y) / h) * 2. - 1.).clamp(-1., 1.);
+                this.card_tilt
+                    .hover_at(tilt_id, nx, ny, window, cx, |this| &mut this.card_tilt);
+            }
+        }))
+        .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
+            if !*hovered {
+                this.card_tilt
+                    .leave(tilt_id, window, cx, |this| &mut this.card_tilt);
+            }
+        }))
         .on_click(cx.listener(move |this, _, window, cx| {
             window.focus(&this.focus, cx);
             this.open_details(&details_key, cx);
         }))
-        .on_hover(cx.listener(move |this, entered, _, cx| this.hover(i, *entered, cx)))
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1457,7 +1430,7 @@ impl Render for Launcher {
             columns,
             width,
             row_height,
-        } = views::CardGrid::new(viewport, self.zoom, 12.5, 2, CARD_POSTER_RATIO);
+        } = views::CardGrid::new(viewport, self.zoom, 16.5, 2, CARD_POSTER_RATIO, false);
         if self.details.is_none()
             && (columns != self.columns || (row_height - self.row_height).abs() > 0.01)
         {
@@ -1468,6 +1441,18 @@ impl Render for Launcher {
         #[cfg(target_os = "linux")]
         let border = resize_border(window);
         artwork::maintain(self, window, cx);
+        if self.details.is_some()
+            || self.mods.is_some()
+            || self.menu
+            || self.providers_open
+            || self.eac_modal.is_some()
+            || self.downloads_open
+            || self.game_menu.is_some()
+            || self.confirm.is_some()
+        {
+            self.card_tilt.clear();
+        }
+        self.card_tilt.release_textures(window);
         let this = cx.weak_entity();
         let rows = list(self.rows.clone(), move |row, _, cx| {
             this.update(cx, |this, cx| {
@@ -1518,7 +1503,9 @@ impl Render for Launcher {
                         |d| {
                             d.children(
                                 (0..columns)
-                                    .map(|_| views::ArtworkCard::skeleton(width, CARD_POSTER_RATIO)),
+                                    .map(|_| {
+                                        views::ArtworkCard::skeleton(width, CARD_POSTER_RATIO, false)
+                                    }),
                             )
                         },
                     )
@@ -1549,6 +1536,7 @@ impl Render for Launcher {
             .relative()
             .size_full()
             .overflow_hidden()
+            .bg(rgb(0x000000))
             .font_family(if cfg!(windows) {
                 "Segoe UI"
             } else {
@@ -1682,7 +1670,6 @@ impl Render for Launcher {
                     cx.notify();
                 }
             }))
-            .child(self.backdrop.clone())
             .when(self.details.is_none(), |d| {
                 d.child(scroll_input).child(rows)
             })

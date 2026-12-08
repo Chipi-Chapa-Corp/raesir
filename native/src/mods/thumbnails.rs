@@ -1,6 +1,6 @@
 use super::ModBrowser;
 use crate::{artwork, backend::Backend};
-use gpui::{Context, Window, millis};
+use gpui::{Context, Window};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -25,38 +25,6 @@ impl Drop for Thumbnails {
 }
 
 impl ModBrowser {
-    pub(super) fn hover_art(&mut self, url: &str, entered: bool, cx: &mut Context<Self>) {
-        if !entered {
-            if self.hovered_art.as_deref() == Some(url) {
-                self.hovered_art = None;
-                self.hover_task = None;
-            }
-            return;
-        }
-        self.hover_task = None;
-        self.hovered_art = (!url.is_empty()).then(|| url.to_owned());
-        let Some(url) = self.hovered_art.clone() else {
-            return;
-        };
-        self.hover_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(millis(180)).await;
-            this.update(cx, |this, cx| {
-                if this.hovered_art.as_deref() != Some(&url) || this.details.is_some() {
-                    return;
-                }
-                let Some(ready) = this.thumbnails.cache.peek(&url) else {
-                    return;
-                };
-                let Some(owner) = this.owner.upgrade() else {
-                    return;
-                };
-                let backdrop = owner.read(cx).backdrop.clone();
-                backdrop.update(cx, |backdrop, cx| backdrop.retarget(ready.background, cx));
-            })
-            .ok();
-        }));
-    }
-
     pub(super) fn maintain_thumbnails(
         &mut self,
         first: usize,
@@ -150,9 +118,6 @@ impl ModBrowser {
                     if !cancel.load(Ordering::Relaxed) {
                         match result {
                             Ok(Ok(ready)) => {
-                                if this.hovered_art.as_deref() == Some(&url) {
-                                    this.hover_art(&url, true, cx);
-                                }
                                 this.thumbnails.cache.insert(url, ready);
                                 this.thumbnails.cache.trim_to(64 * 1024 * 1024);
                             }
