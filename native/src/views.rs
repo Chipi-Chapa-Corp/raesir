@@ -490,6 +490,15 @@ impl Launcher {
             .as_ref()
             .map(|r| r.warnings.clone())
             .unwrap_or_default();
+        let focused = self.desktop_pad.focused_settings();
+        let focus_row = |idx: usize, d: Stateful<Div>| {
+            d.rounded(rems(0.65)).px(rems(0.4)).when(focused == Some(idx), |d| {
+                d.border_2()
+                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
+        let console_active = self.console.active;
         div().absolute().inset_0()
             .child(pill()
             .id("settings-panel")
@@ -506,9 +515,9 @@ impl Launcher {
             .right(rems(5.))
             .rounded(rems(1.))
             .p(rems(1.2))
-            .w(rems(27.))
+            .w(rems(28.))
             .max_w(px(self.header_state.viewport - self.zoom * 6.1))
-            .max_h(rems(28.))
+            .max_h(rems(32.))
             .overflow_y_scroll()
             .shadow_lg()
             .flex_col()
@@ -516,8 +525,24 @@ impl Launcher {
             .gap(rems(0.75))
             .child(div().flex().items_center().justify_between()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Settings"))
-                .child(crate::header::button("close-settings","close",false).on_click(cx.listener(|this,_,_,cx| { this.menu=false; cx.notify(); }))))
-            .child(setting_switch("automatic-game-updates-setting", "Automatic game updates", self.backend.automatic_game_updates())
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.35))
+                        .child(
+                            crate::header::button_tooltip(
+                                crate::header::button("toggle-console-mode-icon", "gamepad", console_active),
+                                if console_active { "Exit Console Mode" } else { "Enter Console Mode" },
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.menu = false;
+                                this.toggle_console_mode(window, cx);
+                            })),
+                        )
+                        .child(crate::header::button("close-settings","close",false).on_click(cx.listener(|this,_,_,cx| { this.menu=false; cx.notify(); }))),
+                ))
+            .child(focus_row(0, setting_switch("automatic-game-updates-setting", "Automatic game updates", self.backend.automatic_game_updates()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
                     backend.set_automatic_game_updates(!backend.automatic_game_updates());
@@ -525,10 +550,17 @@ impl Launcher {
                     this.check_game_updates(false,cx);
                     cx.notify();
                 })))
-            .child(setting_switch("exit-with-game-setting", "Exit with game", self.backend.exit_with_game())
+            .child(focus_row(1, setting_switch("exit-with-game-setting", "Exit with game", self.backend.exit_with_game()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
                     backend.set_exit_with_game(!backend.exit_with_game());
+                    cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
+                    cx.notify();
+                })))
+            .child(focus_row(2, setting_switch("console-on-connect-setting", "Open Console Mode on controller connect", self.backend.console_on_connect()))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let backend = this.backend.clone();
+                    backend.set_console_on_connect(!backend.console_on_connect());
                     cx.background_executor().spawn(async move { backend.save_ui(); }).detach();
                     cx.notify();
                 })))
@@ -537,6 +569,46 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .rounded(rems(0.65))
+                    .px(rems(0.4))
+                    .py(rems(0.25))
+                    .when(focused == Some(3), |d| {
+                        d.border_2()
+                            .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                            .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.5))
+                            .child(crate::icons::icon("gamepad").size(rems(1.15)))
+                            .child("Console Mode"),
+                    )
+                    .child(
+                        text_button(
+                            "toggle-console-mode-setting",
+                            if console_active { "Exit" } else { "Open" },
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.menu = false;
+                            this.toggle_console_mode(window, cx);
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .rounded(rems(0.65))
+                    .px(rems(0.4))
+                    .py(rems(0.25))
+                    .when(focused == Some(4), |d| {
+                        d.border_2()
+                            .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                            .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                    })
                     .child("Providers")
                     .child(
                         text_button("configure-providers-setting", "Configure").on_click(
@@ -547,7 +619,18 @@ impl Launcher {
                     ),
             )
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
-                d.child(self.nexus_account_settings(cx))
+                d.child(
+                    div()
+                        .rounded(rems(0.65))
+                        .px(rems(0.4))
+                        .py(rems(0.25))
+                        .when(focused == Some(5), |d| {
+                            d.border_2()
+                                .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                        })
+                        .child(self.nexus_account_settings(cx)),
+                )
             })
             .when(!warnings.is_empty(), |d| {
                 d.child(
@@ -573,12 +656,9 @@ impl Launcher {
             }))
     }
 
-    pub fn game_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some((key, position)) = &self.game_menu else {
-            return div().into_any_element();
-        };
-        let Some(game) = self.games.iter().find(|g| &g.source.key == key) else {
-            return div().into_any_element();
+    pub(crate) fn game_menu_actions(&self, key: &str) -> Vec<(&'static str, &'static str)> {
+        let Some(game) = self.games.iter().find(|g| g.source.key == key) else {
+            return Vec::new();
         };
         let busy = self
             .download_operations
@@ -616,6 +696,21 @@ impl Launcher {
                 local && !transferring && game.source.uninstall.is_some(),
             ),
         ];
+        items
+            .into_iter()
+            .filter_map(|(kind, label, enabled)| enabled.then_some((kind, label)))
+            .collect()
+    }
+
+    pub fn game_actions(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((key, position)) = &self.game_menu else {
+            return div().into_any_element();
+        };
+        let actions = self.game_menu_actions(key);
+        if actions.is_empty() {
+            return div().into_any_element();
+        }
+        let focused = self.desktop_pad.focused_game_menu();
         let x = f32::from(position.x)
             .min(self.header_state.viewport - self.zoom * 17.)
             .max(0.);
@@ -642,16 +737,18 @@ impl Launcher {
                     .p(rems(0.5))
                     .flex_col()
                     .items_stretch()
-                    .children(items.into_iter().filter(|(_, _, enabled)| *enabled).map(
-                        |(kind, label, _)| {
-                            let key = key.clone();
-                            text_button(kind, label).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.action(key.clone(), kind, cx)
-                                }),
-                            )
-                        },
-                    )),
+                    .children(actions.into_iter().enumerate().map(|(idx, (kind, label))| {
+                        let key = key.clone();
+                        text_button(kind, label)
+                            .when(focused == Some(idx), |d| {
+                                d.border_2()
+                                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.action(key.clone(), kind, cx)
+                            }))
+                    })),
             )
             .into_any_element()
     }
@@ -698,6 +795,7 @@ impl Launcher {
                 (format!("Uninstall {}?", game.title), note)
             }
         };
+        let focused = self.desktop_pad.focused_confirm();
         modal(30., |panel| {
             panel
                 .child(
@@ -709,16 +807,26 @@ impl Launcher {
                 .child(
                     dialog_actions()
                         .child(
-                            text_button("cancel-uninstall", "Cancel").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.confirm = None;
-                                    cx.notify();
-                                },
-                            )),
+                            text_button("cancel-uninstall", "Cancel")
+                                .when(focused == Some(0), |d| {
+                                    d.border_2()
+                                        .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                        .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                                })
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.confirm = None;
+                                        cx.notify();
+                                    },
+                                )),
                         )
                         .child(
                             text_button("confirm-uninstall", "Uninstall")
                                 .bg(rgba(0xff8f8f22))
+                                .when(focused == Some(1), |d| {
+                                    d.border_2()
+                                        .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm = None;
                                     match &target {

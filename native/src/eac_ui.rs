@@ -206,6 +206,9 @@ impl Launcher {
         self.game_menu = None;
         self.close_downloads(cx);
         self.eac_modal = Some(EacModalState::loading());
+        if self.desktop_pad.visible || self.console.active {
+            self.desktop_pad.enter_eac();
+        }
         self.probe_eac_setup(cx);
         cx.notify();
     }
@@ -337,6 +340,55 @@ impl Launcher {
         });
         self.eac_task = Some(task);
         cx.notify();
+    }
+
+    pub(crate) fn eac_action_count(&self) -> usize {
+        let Some(state) = &self.eac_modal else {
+            return 0;
+        };
+        let Some(report) = &state.report else {
+            return 1;
+        };
+        if report.ready {
+            1
+        } else {
+            let mut n = 1;
+            if !report.missing_kargs.is_empty() && report.bootloader.supports_auto_apply() {
+                n += 1;
+            }
+            if report.reboot_to_bios || report.needs_reboot() || !report.staged_kargs.is_empty() {
+                n += 1;
+            }
+            n
+        }
+    }
+
+    pub(crate) fn activate_eac_action(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(state) = &self.eac_modal else {
+            return;
+        };
+        let Some(report) = state.report.clone() else {
+            self.close_eac_setup(cx);
+            return;
+        };
+        if report.ready || idx == 0 {
+            if report.ready {
+                self.close_eac_setup(cx);
+            } else if !report.missing_kargs.is_empty() && report.bootloader.supports_auto_apply() {
+                self.apply_eac_kernel_args(cx);
+            } else if report.reboot_to_bios || report.needs_reboot() || !report.staged_kargs.is_empty()
+            {
+                self.trigger_eac_reboot(report.reboot_to_bios, cx);
+            } else {
+                self.close_eac_setup(cx);
+            }
+            return;
+        }
+        if idx == 1 && (report.reboot_to_bios || report.needs_reboot() || !report.staged_kargs.is_empty()) {
+            self.trigger_eac_reboot(report.reboot_to_bios, cx);
+        } else {
+            self.close_eac_setup(cx);
+        }
     }
 
     pub(crate) fn eac_modal_view(&self, cx: &mut Context<Self>) -> AnyElement {

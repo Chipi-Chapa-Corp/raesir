@@ -1,0 +1,888 @@
+use crate::{
+    Launcher, STORES,
+    console::{ShelfTab, osk},
+    gamepad::Pad,
+    library::CompatibilityBadge,
+};
+use gpui::{prelude::*, *};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderTarget {
+    AllStores,
+    Store(usize),
+    Access(u8),
+    Search,
+    Downloads,
+    Status(u8),
+    AllVerification,
+    Verification(CompatibilityBadge),
+    Os(u8),
+    Refresh,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopFocus {
+    Grid(usize),
+    Header(usize),
+    Banner(usize),
+    Settings(usize),
+    GameMenu(usize),
+    Confirm(usize),
+    Downloads(usize),
+    Providers(usize),
+    Eac(usize),
+}
+
+impl Default for DesktopFocus {
+    fn default() -> Self {
+        Self::Grid(0)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DesktopPadState {
+    pub visible: bool,
+    pub focus: DesktopFocus,
+    pub last_grid: usize,
+}
+
+impl DesktopPadState {
+    pub fn hide(&mut self) {
+        self.visible = false;
+    }
+
+    pub fn show(&mut self) {
+        self.visible = true;
+    }
+
+    pub fn enter_settings(&mut self) {
+        self.visible = true;
+        self.focus = DesktopFocus::Settings(0);
+    }
+
+    pub fn enter_downloads(&mut self) {
+        self.visible = true;
+        self.focus = DesktopFocus::Downloads(0);
+    }
+
+    pub fn enter_providers(&mut self) {
+        self.visible = true;
+        self.focus = DesktopFocus::Providers(0);
+    }
+
+    pub fn enter_eac(&mut self) {
+        self.visible = true;
+        self.focus = DesktopFocus::Eac(0);
+    }
+
+    pub fn enter_confirm(&mut self) {
+        self.visible = true;
+        self.focus = DesktopFocus::Confirm(0);
+    }
+
+    pub fn enter_game_menu(&mut self) {
+        self.visible = true;
+        self.focus = DesktopFocus::GameMenu(0);
+    }
+
+    pub fn return_to_grid(&mut self, total: usize) {
+        self.focus = DesktopFocus::Grid(self.last_grid.min(total.saturating_sub(1)));
+    }
+
+    pub fn focused_grid(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Grid(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_header(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Header(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_settings(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Settings(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_game_menu(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::GameMenu(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_confirm(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Confirm(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_downloads(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Downloads(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_providers(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Providers(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_eac(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Eac(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn step_linear(idx: usize, len: usize, delta: isize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        (idx as isize + delta).rem_euclid(len as isize) as usize
+    }
+
+    pub fn step_main(
+        &mut self,
+        pad: Pad,
+        total_games: usize,
+        columns: usize,
+        header_len: usize,
+        banner_len: usize,
+    ) -> bool {
+        let cols = columns.max(1);
+        match self.focus {
+            DesktopFocus::Header(idx) => match pad {
+                Pad::Left if header_len > 0 => {
+                    self.focus = DesktopFocus::Header(Self::step_linear(idx, header_len, -1));
+                    true
+                }
+                Pad::Right if header_len > 0 => {
+                    self.focus = DesktopFocus::Header(Self::step_linear(idx, header_len, 1));
+                    true
+                }
+                Pad::Down => {
+                    if banner_len > 0 {
+                        self.focus = DesktopFocus::Banner(0);
+                        true
+                    } else if total_games > 0 {
+                        self.focus = DesktopFocus::Grid(self.last_grid.min(total_games - 1));
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            },
+            DesktopFocus::Banner(idx) => match pad {
+                Pad::Left if idx > 0 => {
+                    self.focus = DesktopFocus::Banner(idx - 1);
+                    true
+                }
+                Pad::Right if idx + 1 < banner_len => {
+                    self.focus = DesktopFocus::Banner(idx + 1);
+                    true
+                }
+                Pad::Up if header_len > 0 => {
+                    self.focus = DesktopFocus::Header(0);
+                    true
+                }
+                Pad::Down if total_games > 0 => {
+                    self.focus = DesktopFocus::Grid(self.last_grid.min(total_games - 1));
+                    true
+                }
+                _ => false,
+            },
+            DesktopFocus::Grid(idx) => {
+                if total_games == 0 {
+                    if pad == Pad::Up && banner_len > 0 {
+                        self.focus = DesktopFocus::Banner(0);
+                        return true;
+                    }
+                    if pad == Pad::Up && header_len > 0 {
+                        self.focus = DesktopFocus::Header(0);
+                        return true;
+                    }
+                    return false;
+                }
+                let cur = idx.min(total_games - 1);
+                let next = match pad {
+                    Pad::Left if cur > 0 => Some(DesktopFocus::Grid(cur - 1)),
+                    Pad::Right if cur + 1 < total_games => Some(DesktopFocus::Grid(cur + 1)),
+                    Pad::Up => {
+                        if cur >= cols {
+                            Some(DesktopFocus::Grid(cur - cols))
+                        } else if banner_len > 0 {
+                            Some(DesktopFocus::Banner(0))
+                        } else if header_len > 0 {
+                            Some(DesktopFocus::Header(0))
+                        } else {
+                            None
+                        }
+                    }
+                    Pad::Down => {
+                        let down = cur + cols;
+                        if down < total_games {
+                            Some(DesktopFocus::Grid(down))
+                        } else if cur / cols < (total_games - 1) / cols {
+                            Some(DesktopFocus::Grid(total_games - 1))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(target) = next {
+                    if let DesktopFocus::Grid(g) = target {
+                        self.last_grid = g;
+                    }
+                    self.focus = target;
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
+
+pub fn header_targets(
+    visible_stores: &[usize],
+    show_verification: bool,
+    has_downloads: bool,
+) -> Vec<HeaderTarget> {
+    let mut out = Vec::new();
+    let show_stores = visible_stores.len() > 1;
+    let verification_in_store_slot = !show_stores && show_verification;
+    if show_stores {
+        out.push(HeaderTarget::AllStores);
+        for &store in visible_stores {
+            out.push(HeaderTarget::Store(store));
+        }
+    } else if verification_in_store_slot {
+        out.push(HeaderTarget::AllVerification);
+        for badge in CompatibilityBadge::ALL {
+            out.push(HeaderTarget::Verification(badge));
+        }
+    }
+    for i in 0..4u8 {
+        out.push(HeaderTarget::Access(i));
+    }
+    out.push(HeaderTarget::Search);
+    if has_downloads {
+        out.push(HeaderTarget::Downloads);
+    }
+    for i in 0..3u8 {
+        out.push(HeaderTarget::Status(i));
+    }
+    if show_verification && !verification_in_store_slot {
+        out.push(HeaderTarget::AllVerification);
+        for badge in CompatibilityBadge::ALL {
+            out.push(HeaderTarget::Verification(badge));
+        }
+    }
+    for i in 0..3u8 {
+        out.push(HeaderTarget::Os(i));
+    }
+    out.push(HeaderTarget::Refresh);
+    out.push(HeaderTarget::Settings);
+    out
+}
+
+impl Launcher {
+    pub(crate) fn active_header_target(&self) -> Option<HeaderTarget> {
+        let idx = self.desktop_pad.focused_header()?;
+        let targets = header_targets(
+            &self.header_state.visible_stores,
+            self.header_state.show_verification,
+            self.header_state.downloads.is_some(),
+        );
+        targets.get(idx).copied()
+    }
+
+    pub(crate) fn settings_item_count(&self) -> usize {
+        let base = 5;
+        if raesir_backend::mods::nexus_account::configured() {
+            base + 1
+        } else {
+            base
+        }
+    }
+
+    pub(crate) fn handle_modal_pad(
+        &mut self,
+        pad: Pad,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.confirm.is_some() {
+            let idx = self.desktop_pad.focused_confirm().unwrap_or(0);
+            match pad {
+                Pad::Left | Pad::Right | Pad::Up | Pad::Down => {
+                    self.desktop_pad.focus = DesktopFocus::Confirm(1 - idx.min(1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::A => {
+                    if idx == 1
+                        && let Some(target) = self.confirm.take()
+                    {
+                        match target {
+                            crate::UninstallTarget::Game(key) => {
+                                self.dispatch(key, "uninstall", cx)
+                            }
+                            crate::UninstallTarget::Provider(id) => {
+                                self.uninstall_provider(id, cx)
+                            }
+                        }
+                    } else {
+                        self.confirm = None;
+                    }
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                }
+                Pad::B => {
+                    self.confirm = None;
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if self.eac_modal.is_some() {
+            let count = self.eac_action_count();
+            let idx = self.desktop_pad.focused_eac().unwrap_or(0);
+            match pad {
+                Pad::Up | Pad::Left => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Eac(DesktopPadState::step_linear(idx, count.max(1), -1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::Down | Pad::Right => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Eac(DesktopPadState::step_linear(idx, count.max(1), 1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::A => {
+                    self.activate_eac_action(idx, cx);
+                }
+                Pad::B => {
+                    self.close_eac_setup(cx);
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if self.providers_open {
+            let count = self.providers_action_count();
+            let idx = self.desktop_pad.focused_providers().unwrap_or(0);
+            match pad {
+                Pad::Up | Pad::Left => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Providers(DesktopPadState::step_linear(idx, count.max(1), -1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::Down | Pad::Right => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Providers(DesktopPadState::step_linear(idx, count.max(1), 1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::A => {
+                    self.activate_provider_action(idx, cx);
+                }
+                Pad::B => {
+                    self.providers_open = false;
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if self.menu {
+            let count = self.settings_item_count();
+            let idx = self.desktop_pad.focused_settings().unwrap_or(0);
+            match pad {
+                Pad::Up => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Settings(DesktopPadState::step_linear(idx, count, -1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::Down => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Settings(DesktopPadState::step_linear(idx, count, 1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::A => {
+                    self.activate_settings_item(idx, window, cx);
+                }
+                Pad::B | Pad::Start => {
+                    self.menu = false;
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if self.downloads_open {
+            let count = self.download_action_count();
+            let idx = self.desktop_pad.focused_downloads().unwrap_or(0);
+            match pad {
+                Pad::Up => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Downloads(DesktopPadState::step_linear(idx, count.max(1), -1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::Down => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Downloads(DesktopPadState::step_linear(idx, count.max(1), 1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::A => {
+                    self.activate_download_row(idx, cx);
+                }
+                Pad::X => {
+                    self.open_download_row_details(idx, cx);
+                }
+                Pad::B | Pad::Select => {
+                    self.close_downloads(cx);
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if let Some((key, _)) = self.game_menu.clone() {
+            let actions = self.game_menu_actions(&key);
+            let idx = self.desktop_pad.focused_game_menu().unwrap_or(0);
+            match pad {
+                Pad::Up => {
+                    self.desktop_pad.focus = DesktopFocus::GameMenu(
+                        DesktopPadState::step_linear(idx, actions.len().max(1), -1),
+                    );
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::Down => {
+                    self.desktop_pad.focus = DesktopFocus::GameMenu(
+                        DesktopPadState::step_linear(idx, actions.len().max(1), 1),
+                    );
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::A => {
+                    if let Some(&(kind, _)) = actions.get(idx) {
+                        self.game_menu = None;
+                        self.action(key, kind, cx);
+                        if self.confirm.is_some() {
+                            self.desktop_pad.enter_confirm();
+                        } else {
+                            self.desktop_pad.return_to_grid(self.visible.len());
+                        }
+                    }
+                }
+                Pad::B | Pad::X => {
+                    self.game_menu = None;
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        false
+    }
+
+    pub(crate) fn activate_settings_item(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match idx {
+            0 => {
+                let backend = self.backend.clone();
+                backend.set_automatic_game_updates(!backend.automatic_game_updates());
+                cx.background_executor()
+                    .spawn(async move { backend.save_ui() })
+                    .detach();
+                self.check_game_updates(false, cx);
+                cx.notify();
+            }
+            1 => {
+                let backend = self.backend.clone();
+                backend.set_exit_with_game(!backend.exit_with_game());
+                cx.background_executor()
+                    .spawn(async move { backend.save_ui() })
+                    .detach();
+                cx.notify();
+            }
+            2 => {
+                let backend = self.backend.clone();
+                backend.set_console_on_connect(!backend.console_on_connect());
+                cx.background_executor()
+                    .spawn(async move { backend.save_ui() })
+                    .detach();
+                cx.notify();
+            }
+            3 => {
+                self.menu = false;
+                self.toggle_console_mode(window, cx);
+            }
+            4 => {
+                self.open_providers(cx);
+                self.desktop_pad.enter_providers();
+            }
+            5 if raesir_backend::mods::nexus_account::configured() => {
+                self.trigger_nexus_account_action(cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn on_desktop_pad(
+        &mut self,
+        pad: Pad,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.desktop_pad.show();
+        let header_list = header_targets(
+            &self.header_state.visible_stores,
+            self.header_state.show_verification,
+            self.header_state.downloads.is_some(),
+        );
+        let banners = self.console_banners();
+        let banner_actions: Vec<_> = banners
+            .iter()
+            .flat_map(|b| b.actions.iter().map(|(_, a)| a.clone()))
+            .collect();
+
+        if !matches!(
+            self.desktop_pad.focus,
+            DesktopFocus::Grid(_) | DesktopFocus::Header(_) | DesktopFocus::Banner(_)
+        ) {
+            self.desktop_pad.return_to_grid(self.visible.len());
+        }
+
+        match pad {
+            Pad::Up | Pad::Down | Pad::Left | Pad::Right => {
+                if self.desktop_pad.step_main(
+                    pad,
+                    self.visible.len(),
+                    self.columns,
+                    header_list.len(),
+                    banner_actions.len(),
+                ) {
+                    if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus {
+                        let row = 1 + vis_pos / self.columns.max(1);
+                        self.rows.scroll_to_reveal_item(row);
+                    }
+                    cx.notify();
+                }
+            }
+            Pad::ScrollUp => {
+                let cur = self.rows.logical_scroll_top().item_ix;
+                self.rows.scroll_to_reveal_item(cur.saturating_sub(1));
+                cx.notify();
+            }
+            Pad::ScrollDown => {
+                let cur = self.rows.logical_scroll_top().item_ix;
+                let max = self.rows.item_count().saturating_sub(1);
+                self.rows.scroll_to_reveal_item((cur + 1).min(max));
+                cx.notify();
+            }
+            Pad::A => match self.desktop_pad.focus {
+                DesktopFocus::Grid(vis_pos) => {
+                    if let Some(&game_idx) = self.visible.get(vis_pos)
+                        && let Some(game) = self.active_games().get(game_idx)
+                    {
+                        let key = game.source.key.clone();
+                        self.open_details(&key, cx);
+                    }
+                }
+                DesktopFocus::Banner(idx) => {
+                    if let Some(action) = banner_actions.get(idx).cloned() {
+                        self.run_banner_action(action, cx);
+                    }
+                }
+                DesktopFocus::Header(idx) => {
+                    if let Some(&target) = header_list.get(idx) {
+                        self.activate_header_target(target, window, cx);
+                    }
+                }
+                _ => {}
+            },
+            Pad::X => {
+                if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus
+                    && let Some(&game_idx) = self.visible.get(vis_pos)
+                    && let Some(game) = self.active_games().get(game_idx)
+                {
+                    let key = game.source.key.clone();
+                    let actions = self.game_menu_actions(&key);
+                    if !actions.is_empty() {
+                        let center = point(
+                            px(self.header_state.viewport * 0.5 - self.zoom * 8.5),
+                            px(self.viewport_height * 0.35),
+                        );
+                        self.game_menu = Some((key, center));
+                        self.desktop_pad.enter_game_menu();
+                        cx.notify();
+                    }
+                }
+            }
+            Pad::Y => {
+                let current = self.query.clone();
+                window.focus(&self.search.focus_handle(cx), cx);
+                self.open_osk(
+                    if self.in_store_mode() {
+                        "Search stores"
+                    } else {
+                        "Search games"
+                    },
+                    osk::OskTarget::LibrarySearch,
+                    &current,
+                    cx,
+                );
+            }
+            Pad::LB | Pad::RB => {
+                let current = ShelfTab::from_filters(self.access, self.status);
+                let next = ShelfTab::step(current, if pad == Pad::LB { -1 } else { 1 });
+                let (access, status) = next.to_filters();
+                self.access = access;
+                self.status = status;
+                if access == 3 {
+                    self.os = 0;
+                }
+                self.filter(cx);
+            }
+            Pad::Start => {
+                self.menu = true;
+                self.desktop_pad.enter_settings();
+                cx.notify();
+            }
+            Pad::Select => {
+                if self.download_summary().is_some() {
+                    self.toggle_downloads(cx);
+                    if self.downloads_open {
+                        self.desktop_pad.enter_downloads();
+                    }
+                }
+            }
+            Pad::B => {
+                if !self.query.is_empty() {
+                    self.search.update(cx, |s, cx| s.emplace("", cx));
+                } else if !matches!(self.desktop_pad.focus, DesktopFocus::Grid(_)) {
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                } else {
+                    self.desktop_pad.hide();
+                    cx.notify();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn activate_header_target(
+        &mut self,
+        target: HeaderTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            HeaderTarget::AllStores => {
+                self.store = None;
+                self.filter(cx);
+            }
+            HeaderTarget::Store(idx) => {
+                self.store = Some(idx);
+                self.filter(cx);
+            }
+            HeaderTarget::Access(i) => {
+                self.access = i;
+                if i == 3 {
+                    self.status = 0;
+                    self.os = 0;
+                } else if i == 1 && self.store.is_some_and(|s| STORES[s] == "xbox") {
+                    self.status = 0;
+                }
+                self.filter(cx);
+            }
+            HeaderTarget::Search => {
+                let current = self.query.clone();
+                window.focus(&self.search.focus_handle(cx), cx);
+                self.open_osk(
+                    if self.in_store_mode() {
+                        "Search stores"
+                    } else {
+                        "Search games"
+                    },
+                    osk::OskTarget::LibrarySearch,
+                    &current,
+                    cx,
+                );
+            }
+            HeaderTarget::Downloads => {
+                self.toggle_downloads(cx);
+                if self.downloads_open {
+                    self.desktop_pad.enter_downloads();
+                }
+            }
+            HeaderTarget::Status(i) => {
+                self.status = i;
+                self.filter(cx);
+            }
+            HeaderTarget::AllVerification => {
+                self.verification = None;
+                self.filter(cx);
+            }
+            HeaderTarget::Verification(badge) => {
+                self.verification = Some(badge);
+                self.filter(cx);
+            }
+            HeaderTarget::Os(i) => {
+                self.os = i;
+                self.filter(cx);
+            }
+            HeaderTarget::Refresh => self.sync(cx),
+            HeaderTarget::Settings => {
+                self.menu = !self.menu;
+                if self.menu {
+                    self.desktop_pad.enter_settings();
+                }
+                cx.notify();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DesktopFocus, DesktopPadState, HeaderTarget, header_targets};
+    use crate::gamepad::Pad;
+
+    #[test]
+    fn desktop_focus_traverses_grid_banners_and_header() {
+        let mut pad = DesktopPadState::default();
+        pad.show();
+        assert_eq!(pad.focused_grid(), Some(0));
+        assert!(pad.step_main(Pad::Right, 10, 4, 8, 2));
+        assert_eq!(pad.focused_grid(), Some(1));
+        assert!(pad.step_main(Pad::Down, 10, 4, 8, 2));
+        assert_eq!(pad.focused_grid(), Some(5));
+        assert!(pad.step_main(Pad::Down, 10, 4, 8, 2));
+        assert_eq!(pad.focused_grid(), Some(9));
+        assert!(pad.step_main(Pad::Up, 10, 4, 8, 2));
+        assert_eq!(pad.focused_grid(), Some(5));
+        assert!(pad.step_main(Pad::Up, 10, 4, 8, 2));
+        assert_eq!(pad.focused_grid(), Some(1));
+        assert!(pad.step_main(Pad::Up, 10, 4, 8, 2));
+        assert_eq!(pad.focus, DesktopFocus::Banner(0));
+        assert!(pad.step_main(Pad::Right, 10, 4, 8, 2));
+        assert_eq!(pad.focus, DesktopFocus::Banner(1));
+        assert!(pad.step_main(Pad::Up, 10, 4, 8, 2));
+        assert_eq!(pad.focus, DesktopFocus::Header(0));
+        assert!(pad.step_main(Pad::Left, 10, 4, 8, 2));
+        assert_eq!(pad.focus, DesktopFocus::Header(7));
+        assert!(pad.step_main(Pad::Down, 10, 4, 8, 2));
+        assert_eq!(pad.focus, DesktopFocus::Banner(0));
+        assert!(pad.step_main(Pad::Down, 10, 4, 8, 2));
+        assert_eq!(pad.focused_grid(), Some(1));
+    }
+
+    #[test]
+    fn desktop_focus_hides_cleanly_on_mouse_use() {
+        let mut pad = DesktopPadState::default();
+        assert_eq!(pad.focused_grid(), None);
+        pad.show();
+        assert_eq!(pad.focused_grid(), Some(0));
+        pad.hide();
+        assert_eq!(pad.focused_grid(), None);
+        assert_eq!(pad.focused_header(), None);
+    }
+
+    #[test]
+    fn header_targets_include_all_visible_controls() {
+        let targets = header_targets(&[0, 1], true, true);
+        assert!(targets.contains(&HeaderTarget::AllStores));
+        assert!(targets.contains(&HeaderTarget::Store(0)));
+        assert!(targets.contains(&HeaderTarget::Store(1)));
+        assert!(targets.contains(&HeaderTarget::Search));
+        assert!(targets.contains(&HeaderTarget::Downloads));
+        assert!(targets.contains(&HeaderTarget::AllVerification));
+        assert!(targets.contains(&HeaderTarget::Refresh));
+        assert!(targets.contains(&HeaderTarget::Settings));
+    }
+
+    #[test]
+    fn linear_stepping_and_single_store_header_targets_behave_cleanly() {
+        assert_eq!(DesktopPadState::step_linear(0, 5, -1), 4);
+        assert_eq!(DesktopPadState::step_linear(4, 5, 1), 0);
+        assert_eq!(DesktopPadState::step_linear(0, 0, 1), 0);
+
+        let single_store = header_targets(&[0], true, false);
+        assert!(!single_store.contains(&HeaderTarget::AllStores));
+        assert!(!single_store.contains(&HeaderTarget::Downloads));
+        assert!(single_store.contains(&HeaderTarget::AllVerification));
+
+        let mut pad = DesktopPadState::default();
+        pad.show();
+        assert!(pad.step_main(Pad::Up, 0, 4, 6, 0));
+        assert_eq!(pad.focused_header(), Some(0));
+    }
+}

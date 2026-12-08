@@ -227,7 +227,7 @@ impl Player {
 }
 impl EventEmitter<Fullscreen> for Player {}
 impl Player {
-    fn toggle_pause(&self) {
+    pub(crate) fn toggle_pause(&self) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.duration > 0.
             && state.seek.target().unwrap_or(state.position) >= state.duration - 0.2
@@ -240,6 +240,9 @@ impl Player {
             self.command(&["cycle", "pause"]);
         }
     }
+    pub(crate) fn toggle_mute(&self) {
+        self.command(&["cycle", "mute"]);
+    }
     pub fn leave_fullscreen(&mut self, window: &mut Window) {
         if self.restore_window && window.is_fullscreen() {
             window.toggle_fullscreen();
@@ -250,7 +253,7 @@ impl Player {
             self.commit_drag(drag);
         }
     }
-    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.fullscreen {
             self.leave_fullscreen(window);
         } else {
@@ -312,7 +315,7 @@ impl Player {
         state.seek.request(target, Instant::now());
         state.seek.flush();
     }
-    fn seek_by(&self, seconds: f64) {
+    pub(crate) fn seek_by(&self, seconds: f64) {
         let position = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.seek.target().unwrap_or(state.position)

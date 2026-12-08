@@ -81,16 +81,16 @@ pub(super) struct State {
     generation: u64,
     expanded: HashSet<String>,
     recent_visible: usize,
-    menu_scroll: ScrollHandle,
-    show_proton: bool,
+    pub(super) menu_scroll: ScrollHandle,
+    pub(super) show_proton: bool,
     proton_available: bool,
     proton_check: Option<Task<()>>,
-    proton: ProtonState,
+    pub(super) proton: ProtonState,
 }
 
-struct ProtonState {
+pub(super) struct ProtonState {
     page: proton::Page,
-    loaded: bool,
+    pub(super) loaded: bool,
     task: Option<Task<()>>,
     error: Option<String>,
     range_error: Option<String>,
@@ -111,7 +111,7 @@ struct ReviewColumn<'a> {
 }
 
 impl State {
-    fn selected(&self) -> &[usize; 6] {
+    pub(super) fn selected(&self) -> &[usize; 6] {
         if self.show_proton {
             &self.proton.selected
         } else {
@@ -185,7 +185,12 @@ impl DetailsPage {
         }));
     }
 
-    fn request_proton_reviews(&mut self, recent: bool, append: bool, cx: &mut Context<Self>) {
+    pub(super) fn request_proton_reviews(
+        &mut self,
+        recent: bool,
+        append: bool,
+        cx: &mut Context<Self>,
+    ) {
         let state = &mut self.review_state.proton;
         if state.task.is_some() {
             return;
@@ -233,12 +238,12 @@ impl DetailsPage {
         cx.notify();
     }
 
-    fn steam_reviews(&self) -> bool {
+    pub(super) fn steam_reviews(&self) -> bool {
         self.data
             .as_ref()
             .is_some_and(|d| d.steam_reviews.is_some())
     }
-    fn review_options(&self, kind: usize) -> Vec<&'static str> {
+    pub(super) fn review_options(&self, kind: usize) -> Vec<&'static str> {
         if self.review_state.show_proton {
             match kind {
                 1 => return vec!["All devices", "PC", "Steam Deck", "Chromebook"],
@@ -261,7 +266,7 @@ impl DetailsPage {
         }
         labels
     }
-    fn select_filter(
+    pub(super) fn select_filter(
         &mut self,
         kind: usize,
         value: usize,
@@ -475,6 +480,16 @@ impl DetailsPage {
                 ),
             ]
         };
+        let focused_filter = match self.pad_focus {
+            Some(super::DetailsPadFocus::ReviewFilter(idx)) => Some(if full {
+                idx.min(5)
+            } else if idx == 0 {
+                0
+            } else {
+                3
+            }),
+            _ => None,
+        };
         div()
             .flex()
             .flex_wrap()
@@ -490,6 +505,11 @@ impl DetailsPage {
                             .w(rems(12.5))
                             .flex_none()
                             .justify_between()
+                            .when(focused_filter == Some(kind), |d| {
+                                d.border_2()
+                                    .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+                                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                            })
                             .child(icon("expand"))
                             .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
                             .on_click(cx.listener(move |this, _, window, cx| {

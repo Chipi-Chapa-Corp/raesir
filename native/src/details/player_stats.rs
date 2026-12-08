@@ -371,7 +371,11 @@ impl DetailsPage {
                     .into_any_element()
             });
         }
-        let mut block = stats_panel();
+        let achievements_focused = self.pad_focus == Some(super::DetailsPadFocus::Achievements);
+        let mut block = stats_panel().when(achievements_focused, |d| {
+            d.border_2()
+                .border_color(rgb(crate::console::glyphs::FOCUS_ACCENT))
+        });
         if let Some(seconds) = stats.playtime_seconds {
             block = block.child(
                 div()
