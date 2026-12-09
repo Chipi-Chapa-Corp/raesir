@@ -3127,11 +3127,12 @@ impl Render for DetailsPage {
             if has_media && has_notes {
                 let gallery = self.gallery(data, window, cx);
                 let notes = self.notes_and_captures_panel(true, cx);
+                let gap = if data.media.len() > 1 { 4.5 } else { 1.25 };
                 body = body.child(
                     div()
                         .flex()
                         .items_start()
-                        .gap(rems(1.25))
+                        .gap(rems(gap))
                         .w_full()
                         .child(div().flex_1().min_w_0().child(gallery))
                         .child(div().w(rems(25.)).flex_none().child(notes)),
