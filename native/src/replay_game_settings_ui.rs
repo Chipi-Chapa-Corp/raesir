@@ -1,5 +1,9 @@
 use crate::{
     Launcher,
+    game_settings_ui::{
+        GAME_SETTINGS_MODAL_WIDTH, GameSettingsTab, game_settings_header, game_settings_tab_bar,
+        store_display,
+    },
     replay_ui::{chip_button, chip_group, memory_estimate_bar, section_row},
     views::modal,
 };
@@ -52,7 +56,6 @@ impl Launcher {
             .replay_capability
             .clone()
             .or_else(|| self.backend.cached_replay_capability());
-        let captures = self.backend.replay_game_captures(&key);
         let notes = self.backend.replay_game_notes(&key);
 
         let k_mode = key.clone();
@@ -65,115 +68,51 @@ impl Launcher {
         let k_audio = key.clone();
         let k_mic = key.clone();
         let k_reset = key.clone();
+        let meta_key = key.clone();
+        let launch_key = key.clone();
 
-        modal(42., |dialog| {
+        modal(GAME_SETTINGS_MODAL_WIDTH, |dialog| {
             dialog
                 .max_h(relative(0.88))
-                .gap(rems(0.8))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(rems(0.8))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.1))
-                                .child(
-                                    div()
-                                        .text_size(rems(1.15))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .truncate()
-                                        .child(game.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.95))
-                                        .text_color(rgb(0xb4c0ba))
-                                        .child(format!(
-                                            "Per-game Instant Replay · {} capture(s) · {} note(s)",
-                                            captures.len(),
-                                            notes.len()
-                                        )),
-                                ),
-                        )
-                        .child(
-                            crate::header::button("close-replay-game-settings", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.replay_game_settings = None;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                )
-                .child({
-                    let meta_key = key.clone();
-                    let launch_key = key.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.4))
-                        .child(
-                            div()
-                                .id("replay-switch-to-metadata-settings")
-                                .px(rems(0.75))
-                                .py(rems(0.35))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_size(rems(0.95))
-                                .bg(rgba(0xffffff12))
-                                .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xc8d2cd))
-                                .child("Cover & metadata")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.replay_game_settings = None;
-                                    this.open_game_settings(&meta_key, window, cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("replay-switch-to-launch-settings")
-                                .px(rems(0.75))
-                                .py(rems(0.35))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_size(rems(0.95))
-                                .bg(rgba(0xffffff12))
-                                .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xc8d2cd))
-                                .child("Launch & compatibility")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.replay_game_settings = None;
-                                    this.open_launch_settings(launch_key.clone(), cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .px(rems(0.75))
-                                .py(rems(0.35))
-                                .rounded_full()
-                                .text_size(rems(0.95))
-                                .bg(rgba(0xffffff28))
-                                .text_color(rgb(0xf0f8f3))
-                                .child("Instant Replay"),
-                        )
-                })
+                .gap(rems(0.85))
+                .child(game_settings_header(
+                    game.title.clone(),
+                    store_display(&game.store),
+                    crate::header::button("close-replay-game-settings", "close", false).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.replay_game_settings = None;
+                            cx.notify();
+                        }),
+                    ),
+                ))
+                .child(game_settings_tab_bar(
+                    GameSettingsTab::Replay,
+                    move |this, window, cx| {
+                        this.replay_game_settings = None;
+                        this.open_game_settings(&meta_key, window, cx);
+                    },
+                    move |this, _, cx| {
+                        this.replay_game_settings = None;
+                        this.open_launch_settings(launch_key.clone(), cx);
+                    },
+                    |_, _, _| {},
+                    cx,
+                ))
                 .child(memory_estimate_bar(&resolved.options, cap.as_ref()))
                 .child(
                     div()
                         .id("replay-game-settings-scroll")
-                        .flex_1()
+                        .w_full()
+                        .max_h(rems(32.))
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&self.replay_game_settings_scroll)
-                        .flex()
-                        .flex_col()
-                        .gap(rems(0.45))
-                        .pr(rems(0.3))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.45))
+                                .pr(rems(0.3))
                         .child(section_row(
                             "Instant Replay",
                             chip_group([
@@ -380,6 +319,7 @@ impl Launcher {
                                     }),
                             ),
                         )),
+                        ),
                 )
                 .when(!notes.is_empty(), |d| {
                     d.child(
@@ -392,7 +332,6 @@ impl Launcher {
                             .gap(rems(0.35))
                             .child(
                                 div()
-                                    .text_size(rems(0.95))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(0xb4c0ba))
                                     .child("Saved notes"),
@@ -413,7 +352,6 @@ impl Launcher {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(rems(0.95))
                                             .child(note.text),
                                     )
                                     .child(

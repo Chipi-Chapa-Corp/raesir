@@ -502,9 +502,24 @@ impl Launcher {
     }
 
     pub(crate) fn has_modal_open(&self) -> bool {
-        self.game_settings.is_some()
+        self.menu
             || self.providers_open
             || self.eac_modal.is_some()
+            || self.stats_modal.is_some()
+            || self.game_settings.is_some()
+            || self.proton_modal.is_some()
+            || self.mangohud_modal.is_some()
+            || self.game_settings_modal.is_some()
+            || self.diagnostic_log_open
+            || self.replay_modal_open
+            || self.overlay_modal_open
+            || self.replay_game_settings.is_some()
+            || self.sideload_modal.is_some()
+            || self.saves_modal.is_some()
+            || self.sync_modal.is_some()
+            || self.storage_modal.is_some()
+            || self.downloads_open
+            || self.game_menu.is_some()
             || self.confirm.is_some()
     }
 
@@ -1113,25 +1128,7 @@ impl Launcher {
     fn scroll(&mut self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.details.is_some()
             || self.mods.is_some()
-            || self.menu
-            || self.providers_open
-            || self.eac_modal.is_some()
-            || self.stats_modal.is_some()
-            || self.game_settings.is_some()
-            || self.proton_modal.is_some()
-            || self.mangohud_modal.is_some()
-            || self.game_settings_modal.is_some()
-            || self.diagnostic_log_open
-            || self.replay_modal_open
-            || self.overlay_modal_open
-            || self.replay_game_settings.is_some()
-            || self.sideload_modal.is_some()
-            || self.saves_modal.is_some()
-            || self.sync_modal.is_some()
-            || self.storage_modal.is_some()
-            || self.downloads_open
-            || self.game_menu.is_some()
-            || self.confirm.is_some()
+            || self.has_modal_open()
             || self.closing
         {
             return;

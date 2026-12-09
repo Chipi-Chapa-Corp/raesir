@@ -1,5 +1,9 @@
 use crate::{
     Launcher,
+    game_settings_ui::{
+        GAME_SETTINGS_MODAL_WIDTH, GameSettingsTab, game_settings_header, game_settings_tab_bar,
+        store_display,
+    },
     icons::icon,
     views::{dialog_actions, modal, setting_switch, text_button},
 };
@@ -44,6 +48,9 @@ pub(crate) struct GameSettingsModalState {
     pub gamescope_args_input: Entity<EditableTextState>,
     pub launch_args_input: Entity<EditableTextState>,
     pub env_vars_input: Entity<EditableTextState>,
+    pub steam_launch_input: Entity<EditableTextState>,
+    pub can_edit_steam_launch: bool,
+    pub steam_launch_saving: bool,
 }
 
 fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
@@ -53,7 +60,6 @@ fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool
         .py(rems(0.35))
         .rounded_full()
         .cursor_pointer()
-        .text_size(rems(0.95))
         .bg(if selected {
             rgba(0xffffff28)
         } else {
@@ -65,6 +71,20 @@ fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool
             rgb(0xc8d2cd)
         })
         .hover(|s| s.bg(rgba(0xffffff22)))
+        .child(label.into())
+}
+
+fn action_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(rems(0.85))
+        .py(rems(0.4))
+        .rounded(rems(0.65))
+        .cursor_pointer()
+        .bg(rgba(0xffffff16))
+        .text_color(rgb(0xf0f8f3))
+        .hover(|s| s.bg(rgba(0xffffff26)))
         .child(label.into())
 }
 
@@ -134,6 +154,10 @@ impl Launcher {
         let launch_args_input =
             cx.new(|cx| EditableTextState::new(StringStorage::from(args_text), cx));
         let env_vars_input = cx.new(|cx| EditableTextState::new(StringStorage::from(env_text), cx));
+        let steam_launch_input =
+            cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let game_for_props = game.clone();
+        let props_key = game.key.clone();
 
         self.game_settings_modal = Some(GameSettingsModalState {
             game,
@@ -149,8 +173,65 @@ impl Launcher {
             gamescope_args_input,
             launch_args_input,
             env_vars_input,
+            steam_launch_input,
+            can_edit_steam_launch: false,
+            steam_launch_saving: false,
         });
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let props = cx
+                .background_executor()
+                .spawn(async move { backend.game_properties(&game_for_props) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = &mut this.game_settings_modal
+                    && state.game.key == props_key
+                {
+                    state.can_edit_steam_launch = props.can_edit_launch_options;
+                    if let Some(opts) = props.launch_options {
+                        state
+                            .steam_launch_input
+                            .update(cx, |s, cx| s.emplace(&opts, cx));
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn save_steam_launch_options(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = &mut self.game_settings_modal else {
+            return;
+        };
+        if state.steam_launch_saving {
+            return;
+        }
+        let text = state.steam_launch_input.read(cx).as_str().to_owned();
+        let game = state.game.clone();
+        state.steam_launch_saving = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.save_launch_options(&game, &text) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = &mut this.game_settings_modal {
+                    state.steam_launch_saving = false;
+                }
+                match result {
+                    Ok(()) => this.notice("Saved Steam launch options.".into(), cx),
+                    Err(err) => this.notice(err, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn save_and_close_launch_settings(&mut self, cx: &mut Context<Self>) {
@@ -319,65 +400,32 @@ impl Launcher {
             .or_else(|| state.gpus.first())
             .map(|g| g.vendor);
 
-        modal(32., |panel| {
+        let switch_key = game_key.clone();
+        let replay_game = std::sync::Arc::new(state.game.clone());
+
+        modal(GAME_SETTINGS_MODAL_WIDTH, |panel| {
             panel
-                .max_h(relative(0.86))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(rems(0.75))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(rems(1.2))
-                                        .truncate()
-                                        .child(state.game.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(rems(0.95))
-                                        .text_color(rgb(0xb4c0ba))
-                                        .child("Launch & compatibility settings"),
-                                ),
-                        )
-                        .child(
-                            crate::header::button("close-launch-settings", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.save_and_close_launch_settings(cx)
-                                }),
-                            ),
-                        ),
-                )
-                .child({
-                    let switch_key = game_key.clone();
-                    let replay_game = std::sync::Arc::new(state.game.clone());
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.4))
-                        .child(
-                            chip("switch-to-metadata-settings", "Cover & metadata", false)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.save_and_close_launch_settings(cx);
-                                    this.open_game_settings(&switch_key, window, cx);
-                                })),
-                        )
-                        .child(chip("active-launch-settings", "Launch & compatibility", true))
-                        .child(
-                            chip("launch-switch-to-replay-settings", "Instant Replay", false)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_and_close_launch_settings(cx);
-                                    this.open_replay_game_settings(replay_game.clone(), cx);
-                                })),
-                        )
-                })
+                .max_h(relative(0.88))
+                .child(game_settings_header(
+                    state.game.title.clone(),
+                    store_display(&state.game.store),
+                    crate::header::button("close-launch-settings", "close", false).on_click(
+                        cx.listener(|this, _, _, cx| this.save_and_close_launch_settings(cx)),
+                    ),
+                ))
+                .child(game_settings_tab_bar(
+                    GameSettingsTab::Launch,
+                    move |this, window, cx| {
+                        this.save_and_close_launch_settings(cx);
+                        this.open_game_settings(&switch_key, window, cx);
+                    },
+                    |_, _, _| {},
+                    move |this, _, cx| {
+                        this.save_and_close_launch_settings(cx);
+                        this.open_replay_game_settings(replay_game.clone(), cx);
+                    },
+                    cx,
+                ))
                 .child(
                     div()
                         .id("game-settings-scroll")
@@ -391,6 +439,52 @@ impl Launcher {
                                 .flex()
                                 .flex_col()
                                 .gap(rems(0.75))
+                                .when(state.can_edit_steam_launch, |d| {
+                                    let saving = state.steam_launch_saving;
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rems(0.35))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(0xb4c0ba))
+                                                    .child("Steam launch options"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(rems(0.5))
+                                                    .child(
+                                                        div().flex_1().min_w_0().child(
+                                                            compact_input(
+                                                                "gs-steam-launch-options",
+                                                                &state.steam_launch_input,
+                                                                "e.g. gamemoderun %command%",
+                                                                cx,
+                                                            ),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        text_button(
+                                                            "gs-save-steam-launch",
+                                                            if saving { "Saving…" } else { "Save" },
+                                                        )
+                                                        .bg(rgba(0xffffff22))
+                                                        .when(!saving, |b| {
+                                                            b.on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.save_steam_launch_options(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                })
                                 .when(is_linux, |d| {
                                     let key_for_manage = game_key.clone();
                                     let umu_badge = state.resolved_umu.as_ref().map(|r| {
@@ -551,19 +645,17 @@ impl Launcher {
                                                             .flex_col()
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.95))
                                                                     .text_color(rgb(0xb4c0ba))
                                                                     .child("Wine prefix"),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.95))
                                                                     .truncate()
                                                                     .child(effective_prefix),
                                                             ),
                                                     )
                                                     .child(
-                                                        chip("prefix-browse", "Browse", false)
+                                                        action_btn("prefix-browse", "Browse")
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
                                                                     this.pick_path_for_game_settings(
@@ -584,13 +676,13 @@ impl Launcher {
                                                 div()
                                                     .flex()
                                                     .flex_wrap()
-                                                    .gap(rems(0.35))
-                                                    .child(chip("prefix-winecfg", "Winecfg", false).on_click(
+                                                    .gap(rems(0.4))
+                                                    .child(action_btn("prefix-winecfg", "Winecfg").on_click(
                                                         cx.listener(|this, _, _, cx| {
                                                             this.run_wine_tool_action("winecfg", cx);
                                                         }),
                                                     ))
-                                                    .child(chip("prefix-winetricks", "Winetricks", false).on_click(
+                                                    .child(action_btn("prefix-winetricks", "Winetricks").on_click(
                                                         cx.listener(|this, _, _, cx| {
                                                             this.run_wine_tool_action(
                                                                 "winetricks",
@@ -598,7 +690,7 @@ impl Launcher {
                                                             );
                                                         }),
                                                     ))
-                                                    .child(chip("prefix-run-exe", "Run .exe", false).on_click(
+                                                    .child(action_btn("prefix-run-exe", "Run .exe").on_click(
                                                         cx.listener(|this, _, _, cx| {
                                                             this.run_wine_tool_action("run-exe", cx);
                                                         }),
@@ -617,14 +709,12 @@ impl Launcher {
                                                     .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_size(rems(0.95))
                                                             .text_color(rgb(0xb4c0ba))
                                                             .child("umu GAMEID"),
                                                     )
                                                     .when_some(umu_badge, |d, badge| {
                                                         d.child(
                                                             div()
-                                                                .text_size(rems(0.95))
                                                                 .text_color(rgb(0xdce6e1))
                                                                 .child(badge),
                                                         )
@@ -722,10 +812,9 @@ impl Launcher {
                                                                 }),
                                                             )
                                                             .child(
-                                                                chip(
+                                                                action_btn(
                                                                     "gs-mh-config",
                                                                     "Configure…",
-                                                                    false,
                                                                 )
                                                                 .on_click(cx.listener(
                                                                     move |this, _, _, cx| {
@@ -814,7 +903,6 @@ impl Launcher {
                                                             |d, why| {
                                                                 d.child(
                                                                     div()
-                                                                        .text_size(rems(0.95))
                                                                         .text_color(rgb(0xffcf70))
                                                                         .whitespace_normal()
                                                                         .child(why),
@@ -960,7 +1048,6 @@ impl Launcher {
                                                         .pb(rems(0.35))
                                                         .child(
                                                             div()
-                                                                .text_size(rems(0.95))
                                                                 .text_color(rgb(0xb4c0ba))
                                                                 .child(api_text),
                                                         )
@@ -969,7 +1056,6 @@ impl Launcher {
                                                             |d, warn| {
                                                                 d.child(
                                                                     div()
-                                                                        .text_size(rems(0.95))
                                                                         .text_color(rgb(0xffcf70))
                                                                         .whitespace_normal()
                                                                         .child(warn),
@@ -1110,7 +1196,6 @@ impl Launcher {
                                         .gap(rems(0.35))
                                         .child(
                                             div()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xb4c0ba))
                                                 .child("FPS limit"),
                                         )
@@ -1143,7 +1228,6 @@ impl Launcher {
                                         .gap(rems(0.35))
                                         .child(
                                             div()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xb4c0ba))
                                                 .child("GPU"),
                                         )
@@ -1438,7 +1522,6 @@ impl Launcher {
                                                             .gap(rems(0.25))
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.95))
                                                                     .text_color(rgb(0xb4c0ba))
                                                                     .child("Launch arguments"),
                                                             )
@@ -1456,7 +1539,6 @@ impl Launcher {
                                                             .gap(rems(0.25))
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.95))
                                                                     .text_color(rgb(0xb4c0ba))
                                                                     .child(
                                                                         "Environment variables (KEY=VALUE per line)",
@@ -1480,7 +1562,6 @@ impl Launcher {
                                                                     .flex_1()
                                                                     .min_w_0()
                                                                     .truncate()
-                                                                    .text_size(rems(0.95))
                                                                     .child(format!(
                                                                         "Pre-launch: {}",
                                                                         tuning
@@ -1494,10 +1575,9 @@ impl Launcher {
                                                                     .flex()
                                                                     .gap(rems(0.25))
                                                                     .child(
-                                                                        chip(
+                                                                        action_btn(
                                                                             "pick-pre-script",
                                                                             "Pick",
-                                                                            false,
                                                                         )
                                                                         .on_click(cx.listener(
                                                                             |this, _, _, cx| {
@@ -1519,10 +1599,9 @@ impl Launcher {
                                                                             .is_some(),
                                                                         |d| {
                                                                             d.child(
-                                                                                chip(
+                                                                                action_btn(
                                                                                     "clear-pre-script",
                                                                                     "Clear",
-                                                                                    false,
                                                                                 )
                                                                                 .on_click(cx.listener(
                                                                                     |this, _, _, cx| {
@@ -1548,7 +1627,6 @@ impl Launcher {
                                                                     .flex_1()
                                                                     .min_w_0()
                                                                     .truncate()
-                                                                    .text_size(rems(0.95))
                                                                     .child(format!(
                                                                         "Post-launch: {}",
                                                                         tuning
@@ -1562,10 +1640,9 @@ impl Launcher {
                                                                     .flex()
                                                                     .gap(rems(0.25))
                                                                     .child(
-                                                                        chip(
+                                                                        action_btn(
                                                                             "pick-post-script",
                                                                             "Pick",
-                                                                            false,
                                                                         )
                                                                         .on_click(cx.listener(
                                                                             |this, _, _, cx| {
@@ -1587,10 +1664,9 @@ impl Launcher {
                                                                             .is_some(),
                                                                         |d| {
                                                                             d.child(
-                                                                                chip(
+                                                                                action_btn(
                                                                                     "clear-post-script",
                                                                                     "Clear",
-                                                                                    false,
                                                                                 )
                                                                                 .on_click(cx.listener(
                                                                                     |this, _, _, cx| {
@@ -1617,7 +1693,6 @@ impl Launcher {
                                                                     .justify_between()
                                                                     .child(
                                                                         div()
-                                                                            .text_size(rems(0.95))
                                                                             .text_color(rgb(
                                                                                 0xb4c0ba,
                                                                             ))
@@ -1626,10 +1701,9 @@ impl Launcher {
                                                                             ),
                                                                     )
                                                                     .child(
-                                                                        chip(
+                                                                        action_btn(
                                                                             "add-companion",
                                                                             "Add…",
-                                                                            false,
                                                                         )
                                                                         .on_click(cx.listener(
                                                                             |this, _, _, cx| {
@@ -1669,22 +1743,18 @@ impl Launcher {
                                                                                     .flex_1()
                                                                                     .min_w_0()
                                                                                     .truncate()
-                                                                                    .text_size(
-                                                                                        rems(0.85),
-                                                                                    )
                                                                                     .child(
                                                                                         comp.path
                                                                                             .clone(),
                                                                                     ),
                                                                             )
                                                                             .child(
-                                                                                chip(
+                                                                                action_btn(
                                                                                     (
                                                                                         "rm-comp",
                                                                                         idx,
                                                                                     ),
                                                                                     "Remove",
-                                                                                    false,
                                                                                 )
                                                                                 .on_click(
                                                                                     cx.listener(
@@ -1714,20 +1784,22 @@ impl Launcher {
                 )
                 .child(
                     dialog_actions()
-                        .child(text_button("gs-reset", "Reset").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                let key = this
-                                    .game_settings_modal
-                                    .as_ref()
-                                    .map(|s| s.game.key.clone());
-                                if let Some(key) = key {
-                                    let _ = this
-                                        .backend
-                                        .set_game_tuning(&key, GameTuning::default());
-                                    this.open_launch_settings(key, cx);
-                                }
-                            },
-                        )))
+                        .child(
+                            text_button("gs-reset", "Reset")
+                                .bg(rgba(0xffffff14))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let key = this
+                                        .game_settings_modal
+                                        .as_ref()
+                                        .map(|s| s.game.key.clone());
+                                    if let Some(key) = key {
+                                        let _ = this
+                                            .backend
+                                            .set_game_tuning(&key, GameTuning::default());
+                                        this.open_launch_settings(key, cx);
+                                    }
+                                })),
+                        )
                         .child(
                             text_button("gs-done", "Done")
                                 .bg(rgba(0xffffff24))

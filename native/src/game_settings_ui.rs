@@ -1,12 +1,13 @@
 use crate::{
     Launcher,
-    header::{button as icon_button, spinner},
+    header::{Tooltip, button as icon_button, spinner},
     icons::icon,
     views::{modal, text_button},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
 use raesir_backend::{
+    game_props::{GameProperties, format_bytes, verify_url},
     game_settings::{
         CoverCandidate, CoverSource, GameOverride, LaunchBoxMatch, SteamMatch, parse_steam_app_id,
     },
@@ -18,10 +19,123 @@ use std::{
     sync::Arc,
 };
 
+pub(crate) const GAME_SETTINGS_MODAL_WIDTH: f32 = 44.;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GameSettingsTab {
+    General,
+    Launch,
+    Replay,
+}
+
+pub(crate) fn game_settings_header(
+    title: String,
+    store_name: String,
+    close_button: Stateful<Div>,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(rems(0.75))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(rems(0.6))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(rems(1.25))
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgb(0x9fb0a7))
+                        .child(store_name),
+                ),
+        )
+        .child(close_button)
+}
+
+pub(crate) fn game_settings_tab_bar(
+    active: GameSettingsTab,
+    on_general: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
+    on_launch: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
+    on_replay: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
+    cx: &mut Context<Launcher>,
+) -> Div {
+    let tab = |id: &'static str, label: &'static str, selected: bool| {
+        div()
+            .id(id)
+            .flex_1()
+            .py(rems(0.42))
+            .px(rems(0.6))
+            .rounded_full()
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(if selected {
+                rgba(0xffffff24)
+            } else {
+                rgba(0x00000000)
+            })
+            .text_color(if selected {
+                rgb(0xf0f8f3)
+            } else {
+                rgb(0xb4c0ba)
+            })
+            .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+            .hover(move |s| {
+                s.bg(if selected {
+                    rgba(0xffffff2c)
+                } else {
+                    rgba(0xffffff12)
+                })
+                .text_color(rgb(0xf0f8f3))
+            })
+            .child(label)
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(rems(0.2))
+        .p(rems(0.22))
+        .rounded_full()
+        .bg(rgba(0xffffff0f))
+        .child(
+            tab("gs-tab-general", "General", active == GameSettingsTab::General).when(
+                active != GameSettingsTab::General,
+                |d| d.on_click(cx.listener(move |this, _, window, cx| on_general(this, window, cx))),
+            ),
+        )
+        .child(
+            tab("gs-tab-launch", "Launch", active == GameSettingsTab::Launch).when(
+                active != GameSettingsTab::Launch,
+                |d| d.on_click(cx.listener(move |this, _, window, cx| on_launch(this, window, cx))),
+            ),
+        )
+        .child(
+            tab("gs-tab-replay", "Replay", active == GameSettingsTab::Replay).when(
+                active != GameSettingsTab::Replay,
+                |d| d.on_click(cx.listener(move |this, _, window, cx| on_replay(this, window, cx))),
+            ),
+        )
+}
+
 pub(crate) struct GameSettingsState {
+    pub game: LibraryGame,
     pub game_key: String,
     pub store_title: String,
     pub store_name: String,
+    pub properties: Option<GameProperties>,
     pub original_steam_appid: Option<u32>,
     pub overrides: GameOverride,
     pub title_input: Entity<EditableTextState>,
@@ -51,54 +165,22 @@ pub(crate) struct GameSettingsState {
     pub task: Option<Task<()>>,
 }
 
-fn section_card(title: &'static str, badge: Option<(&'static str, bool)>, body: Div) -> Div {
+fn section_card(title: &'static str, body: Div) -> Div {
     div()
         .flex_none()
         .flex()
         .flex_col()
-        .gap(rems(0.6))
-        .p(rems(0.85))
+        .gap(rems(0.65))
+        .p(rems(0.95))
         .rounded(rems(0.9))
         .bg(rgba(0xffffff0f))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(rems(0.5))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(rems(1.02))
-                        .child(title),
-                )
-                .when_some(badge, |d, (label, accent)| {
-                    d.child(
-                        div()
-                            .px(rems(0.55))
-                            .py(rems(0.15))
-                            .rounded_full()
-                            .text_size(rems(0.95))
-                            .bg(if accent {
-                                rgba(0xffffff24)
-                            } else {
-                                rgba(0xffffff14)
-                            })
-                            .text_color(if accent {
-                                rgb(0xf0f8f3)
-                            } else {
-                                rgb(0xc8d2cd)
-                            })
-                            .child(label),
-                    )
-                }),
-        )
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
         .child(body)
 }
 
 fn field_label(label: &'static str) -> Div {
     div()
-        .text_color(rgb(0xc8d2cd))
+        .text_color(rgb(0xb4c0ba))
         .child(label)
 }
 
@@ -147,7 +229,7 @@ fn action_pill(id: impl Into<ElementId>, label: impl Into<SharedString>, primary
     }
 }
 
-fn store_display(store: &str) -> String {
+pub(crate) fn store_display(store: &str) -> String {
     raesir_backend::store_search::store_display_name(store).to_owned()
 }
 
@@ -205,10 +287,14 @@ impl Launcher {
         self.menu = false;
         self.game_menu = None;
         self.close_downloads(cx);
+        let game_for_props = game.clone();
+        let props_key = game.key.clone();
         self.game_settings = Some(GameSettingsState {
-            game_key: game.key.clone(),
+            game,
+            game_key: props_key.clone(),
             store_title: original.title,
-            store_name: store_display(&game.store),
+            store_name: store_display(&game_for_props.store),
+            properties: None,
             original_steam_appid,
             overrides,
             title_input,
@@ -237,6 +323,23 @@ impl Launcher {
             scroll: ScrollHandle::new(),
             task: None,
         });
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let props = cx
+                .background_executor()
+                .spawn(async move { backend.game_properties(&game_for_props) })
+                .await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = &mut this.game_settings
+                    && state.game_key == props_key
+                {
+                    state.properties = Some(props);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
         let _ = window;
         cx.notify();
     }
@@ -979,63 +1082,44 @@ impl Launcher {
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
+                            .flex_wrap()
+                            .items_center()
                             .gap(rems(0.45))
                             .child(
-                                div()
-                                    .text_size(rems(0.95))
-                                    .text_color(rgb(0xb4c0ba))
-                                    .whitespace_normal()
-                                    .child("Pick a portrait cover from SteamGridDB, LaunchBox, or a local image."),
+                                action_pill("gs-cover-sgdb", "SteamGridDB", false)
+                                    .when(!cover_applying, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_cover_search(CoverSource::SteamGridDb, cx);
+                                        }))
+                                    }),
                             )
                             .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(rems(0.35))
-                                    .child(
-                                        action_pill("gs-cover-sgdb", "SteamGridDB", false)
-                                            .when(!cover_applying, |d| {
-                                                d.on_click(cx.listener(|this, _, _, cx| {
-                                                    this.start_cover_search(
-                                                        CoverSource::SteamGridDb,
-                                                        cx,
-                                                    );
-                                                }))
-                                            }),
-                                    )
-                                    .child(
-                                        action_pill("gs-cover-launchbox", "LaunchBox", false)
-                                            .when(!cover_applying, |d| {
-                                                d.on_click(cx.listener(|this, _, _, cx| {
-                                                    this.start_cover_search(
-                                                        CoverSource::LaunchBox,
-                                                        cx,
-                                                    );
-                                                }))
-                                            }),
-                                    )
-                                    .child(
-                                        action_pill("gs-cover-local", "Local file…", false)
-                                            .when(!cover_applying, |d| {
-                                                d.on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pick_local_cover(cx);
-                                                }))
-                                            }),
-                                    )
-                                    .when(has_custom_cover, |d| {
-                                        d.child(
-                                            action_pill("gs-cover-reset", "Reset", false)
-                                                .bg(rgba(0xff8f8f22))
-                                                .when(!cover_applying, |d| {
-                                                    d.on_click(cx.listener(|this, _, _, cx| {
-                                                        this.reset_game_cover(cx);
-                                                    }))
-                                                }),
-                                        )
+                                action_pill("gs-cover-launchbox", "LaunchBox", false)
+                                    .when(!cover_applying, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_cover_search(CoverSource::LaunchBox, cx);
+                                        }))
                                     }),
-                            ),
+                            )
+                            .child(
+                                action_pill("gs-cover-local", "Local file…", false)
+                                    .when(!cover_applying, |d| {
+                                        d.on_click(cx.listener(|this, _, _, cx| {
+                                            this.pick_local_cover(cx);
+                                        }))
+                                    }),
+                            )
+                            .when(has_custom_cover, |d| {
+                                d.child(
+                                    action_pill("gs-cover-reset", "Reset", false)
+                                        .bg(rgba(0xff8f8f22))
+                                        .when(!cover_applying, |d| {
+                                            d.on_click(cx.listener(|this, _, _, cx| {
+                                                this.reset_game_cover(cx);
+                                            }))
+                                        }),
+                                )
+                            }),
                     ),
             )
             .when_some(cover_source, |d, source| {
@@ -1139,7 +1223,6 @@ impl Launcher {
                                     .items_center()
                                     .gap(rems(0.5))
                                     .py(rems(0.4))
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .child(spinner("gs-cover-spinner", 1.1))
                                     .child(if cover_applying {
@@ -1207,18 +1290,72 @@ impl Launcher {
                 )
             });
 
-        section_card(
-            "Cover art",
-            Some((
-                if has_custom_cover {
-                    "Custom"
-                } else {
-                    "Store default"
-                },
-                has_custom_cover,
-            )),
-            body,
-        )
+        section_card("Cover art", body)
+    }
+
+    fn properties_section(&self) -> Option<Div> {
+        let state = self.game_settings.as_ref()?;
+        let props = state.properties.as_ref()?;
+        let verify = verify_url(&state.game).filter(|_| props.can_verify);
+        if props.install_path.is_none()
+            && props.size_bytes.is_none()
+            && props.build_id.is_none()
+            && props.cloud_status.is_none()
+            && verify.is_none()
+        {
+            return None;
+        }
+        let prop_row = |id: &'static str, label: &'static str, value: String| {
+            let tip = value.clone();
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(rems(1.))
+                .child(div().flex_none().text_color(rgb(0xb4c0ba)).child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_right()
+                        .child(value),
+                )
+                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
+        };
+        let mut body = div().flex().flex_col().gap(rems(0.45));
+        if let Some(path) = &props.install_path {
+            body = body.child(prop_row("gs-prop-install-path", "Install location", path.clone()));
+        }
+        if let Some(bytes) = props.size_bytes {
+            body = body.child(prop_row("gs-prop-disk-size", "Size on disk", format_bytes(bytes)));
+        }
+        if let Some(build) = &props.build_id {
+            let branch = props.branch.as_deref().unwrap_or("Default");
+            body = body.child(prop_row(
+                "gs-prop-build",
+                "Build & branch",
+                format!("{build} · {branch}"),
+            ));
+        }
+        if let Some(cloud) = &props.cloud_status {
+            body = body.child(prop_row("gs-prop-cloud", "Cloud saves", cloud.clone()));
+        }
+        if let Some(url) = verify {
+            body = body.child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .pt(rems(0.2))
+                    .child(
+                        action_pill("gs-prop-verify", "Verify files", false)
+                            .child(icon("check"))
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    ),
+            );
+        }
+        Some(section_card("Installation", body))
     }
 
     fn metadata_section(&self, cx: &mut Context<Self>) -> Div {
@@ -1301,10 +1438,7 @@ impl Launcher {
                                             format!("{} · {}", item.name, item.app_id),
                                         )
                                         .w_full()
-                                        .px(rems(0.65))
-                                        .py(rems(0.35))
                                         .bg(rgba(0xffffff0e))
-                                        .text_size(rems(0.95))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(state) = &mut this.game_settings {
                                                 state
@@ -1336,7 +1470,6 @@ impl Launcher {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(rems(0.95))
                                     .text_color(if state.overrides.launchbox_url.is_some() {
                                         rgb(0xf0f8f3)
                                     } else {
@@ -1398,10 +1531,7 @@ impl Launcher {
                                         };
                                         text_button(("gs-lb-match", idx), label)
                                             .w_full()
-                                            .px(rems(0.65))
-                                            .py(rems(0.35))
                                             .bg(rgba(0xffffff0e))
-                                            .text_size(rems(0.95))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(state) = &mut this.game_settings {
                                                     state.overrides.launchbox_url =
@@ -1445,23 +1575,11 @@ impl Launcher {
                     ),
             );
 
-        section_card(
-            "Metadata",
-            Some((
-                if has_override { "Overridden" } else { "Auto" },
-                has_override,
-            )),
-            body,
-        )
+        section_card("Metadata", body)
     }
 
     fn hltb_section(&self, cx: &mut Context<Self>) -> Div {
         let state = self.game_settings.as_ref().expect("game settings open");
-        let (badge_label, badge_accent) = match &state.overrides.hltb {
-            Some(HltbOverride::Game { .. }) => ("Manual", true),
-            Some(HltbOverride::None) => ("Hidden", false),
-            None => ("Auto", false),
-        };
         let summary = match &state.overrides.hltb {
             Some(HltbOverride::None) => "Marked as not on HowLongToBeat.".to_owned(),
             _ => match &state.hltb_entry {
@@ -1485,7 +1603,6 @@ impl Launcher {
             .gap(rems(0.5))
             .child(
                 div()
-                    .text_size(rems(0.95))
                     .text_color(rgb(0xc8d8d0))
                     .whitespace_normal()
                     .child(summary),
@@ -1556,7 +1673,6 @@ impl Launcher {
                                     .child(
                                         div()
                                             .flex_none()
-                                            .text_size(rems(0.95))
                                             .text_color(rgb(0xdce6e1))
                                             .child(times),
                                     )
@@ -1589,138 +1705,74 @@ impl Launcher {
                     }),
             );
 
-        section_card("HowLongToBeat", Some((badge_label, badge_accent)), body)
+        section_card("HowLongToBeat", body)
     }
 
     pub(crate) fn game_settings_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.game_settings.is_none() {
             return div().into_any_element();
         }
+        let properties_section = self.properties_section();
         let cover_section = self.cover_section(cx);
         let metadata_section = self.metadata_section(cx);
         let hltb_section = self.hltb_section(cx);
         let state = self.game_settings.as_ref().expect("game settings open");
-        let subtitle = format!(
-            "{} · {}",
-            state
-                .overrides
-                .title
-                .as_deref()
-                .unwrap_or(&state.store_title),
-            state.store_name
-        );
+        let title = state
+            .overrides
+            .title
+            .clone()
+            .unwrap_or_else(|| state.store_title.clone());
+        let store_name = state.store_name.clone();
         let game_key = state.game_key.clone();
         let error = state.error.clone();
         let status = state.status.clone();
         let scroll = state.scroll.clone();
 
-        modal(32., |panel| {
+        let launch_key = game_key.clone();
+        let replay_key = game_key.clone();
+
+        modal(GAME_SETTINGS_MODAL_WIDTH, |panel| {
             panel
-                .max_h(relative(0.86))
+                .max_h(relative(0.88))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .flex()
-                        .items_start()
-                        .justify_between()
-                        .gap(rems(0.75))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.15))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(rems(1.3))
-                                        .child("Game settings"),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(rems(0.95))
-                                        .text_color(rgb(0xb4c0ba))
-                                        .child(subtitle),
-                                ),
-                        )
-                        .child(
-                            icon_button("close-game-settings", "close", false).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.close_game_settings(window, cx);
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.4))
-                        .child(
-                            div()
-                                .px(rems(0.75))
-                                .py(rems(0.35))
-                                .rounded_full()
-                                .text_size(rems(0.95))
-                                .bg(rgba(0xffffff28))
-                                .text_color(rgb(0xf0f8f3))
-                                .child("Cover & metadata"),
-                        )
-                        .child({
-                            let launch_key = game_key.clone();
-                            div()
-                                .id("switch-to-launch-settings")
-                                .px(rems(0.75))
-                                .py(rems(0.35))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_size(rems(0.95))
-                                .bg(rgba(0xffffff12))
-                                .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xc8d2cd))
-                                .child("Launch & compatibility")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let key = launch_key.clone();
-                                    this.close_game_settings(window, cx);
-                                    this.open_launch_settings(key, cx);
-                                }))
-                        })
-                        .child(
-                            div()
-                                .id("switch-to-replay-settings")
-                                .px(rems(0.75))
-                                .py(rems(0.35))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_size(rems(0.95))
-                                .bg(rgba(0xffffff12))
-                                .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xc8d2cd))
-                                .child("Instant Replay")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let key = game_key.clone();
-                                    this.close_game_settings(window, cx);
-                                    if let Some(game) = this
-                                        .games
-                                        .iter()
-                                        .find(|g| g.source.key == key)
-                                        .map(|g| Arc::new(g.source.clone()))
-                                    {
-                                        this.open_replay_game_settings(game, cx);
-                                    }
-                                })),
-                        ),
-                )
+                .child(game_settings_header(
+                    title,
+                    store_name,
+                    icon_button("close-game-settings", "close", false).on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.close_game_settings(window, cx);
+                        }),
+                    ),
+                ))
+                .child(game_settings_tab_bar(
+                    GameSettingsTab::General,
+                    |_, _, _| {},
+                    move |this, window, cx| {
+                        this.close_game_settings(window, cx);
+                        this.open_launch_settings(launch_key.clone(), cx);
+                    },
+                    move |this, window, cx| {
+                        let key = replay_key.clone();
+                        this.close_game_settings(window, cx);
+                        if let Some(game) = this
+                            .games
+                            .iter()
+                            .find(|g| g.source.key == key)
+                            .map(|g| Arc::new(g.source.clone()))
+                        {
+                            this.open_replay_game_settings(game, cx);
+                        }
+                    },
+                    cx,
+                ))
                 .when_some(error, |d, error| {
                     d.child(
                         div()
-                            .px(rems(0.8))
-                            .py(rems(0.5))
+                            .px(rems(0.85))
+                            .py(rems(0.55))
                             .rounded(rems(0.7))
                             .bg(rgba(0xff6b6b2c))
                             .text_color(rgb(0xffb4b4))
-                            .text_size(rems(0.95))
                             .whitespace_normal()
                             .child(error),
                     )
@@ -1728,12 +1780,11 @@ impl Launcher {
                 .when_some(status, |d, note| {
                     d.child(
                         div()
-                            .px(rems(0.8))
-                            .py(rems(0.5))
+                            .px(rems(0.85))
+                            .py(rems(0.55))
                             .rounded(rems(0.7))
                             .bg(rgba(0xffffff16))
                             .text_color(rgb(0xf0f8f3))
-                            .text_size(rems(0.95))
                             .whitespace_normal()
                             .child(note),
                     )
@@ -1750,7 +1801,8 @@ impl Launcher {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(rems(0.65))
+                                .gap(rems(0.75))
+                                .children(properties_section)
                                 .child(cover_section)
                                 .child(metadata_section)
                                 .child(hltb_section),

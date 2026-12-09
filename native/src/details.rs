@@ -2179,19 +2179,6 @@ impl DetailsPage {
                 }),
             );
         }
-        let show_properties = self.mod_context.is_none()
-            && (show_folder || self.game.store == "steam" || self.game.in_library);
-        if show_properties {
-            actions = actions.child(
-                action_button(
-                    "details-properties",
-                    "cogged-wheel-system-symbolic",
-                    "Game properties",
-                )
-                .size(rems(3.3))
-                .on_click(cx.listener(|this, _, window, cx| this.open_properties(window, cx))),
-            );
-        }
         let show_add_note = self.mod_context.is_none() && !self.show_notes_and_captures();
         if show_add_note {
             actions = actions.child(
@@ -2395,7 +2382,6 @@ impl DetailsPage {
             .when(
                 show_mods
                     || show_folder
-                    || show_properties
                     || show_add_note
                     || show_saves
                     || show_primary
@@ -3258,7 +3244,6 @@ impl Render for DetailsPage {
         }
         let dropdown = self.review_menu(window, cx);
         let achievements = self.achievements_popup(cx);
-        let properties_modal = self.properties_popup(cx);
         let specs_modal = self.specs_popup(cx);
         let capture_modal = self.capture_popup(cx);
         let playtime = self.playtime_popup(cx);
@@ -3312,7 +3297,6 @@ impl Render for DetailsPage {
             })
             .child(dropdown)
             .child(achievements)
-            .child(properties_modal)
             .child(specs_modal)
             .child(capture_modal)
             .child(playtime)

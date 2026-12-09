@@ -4196,13 +4196,6 @@ impl Backend {
         )
     }
 
-    pub fn replay_game_captures(
-        &self,
-        game_key: &str,
-    ) -> Vec<raesir_backend::replay::library::GameCapture> {
-        raesir_backend::replay::library::captures_for_game(&self.data, game_key)
-    }
-
     pub fn replay_game_notes(&self, game_key: &str) -> Vec<raesir_backend::replay::library::GameNote> {
         raesir_backend::replay::library::notes_for_game(&self.data, game_key)
     }

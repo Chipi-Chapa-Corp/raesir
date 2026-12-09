@@ -2,7 +2,7 @@ use super::*;
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
 use raesir_backend::{
     details::{CommunityItem, CriticScore, Details, DlcItem, NewsItem, OpenCritic},
-    game_props::{GameCapture, GameNotes, GameProperties, format_bytes, verify_url},
+    game_props::{GameCapture, GameNotes, GameProperties, format_bytes},
     hardware::{FitVerdict, PerformanceFit},
 };
 use std::path::PathBuf;
@@ -26,15 +26,11 @@ pub(super) struct ExtrasState {
     pub capture_pending: HashSet<String>,
     pub active_capture: Option<(String, String)>,
     pub active_capture_image: Option<Arc<RenderImage>>,
-    pub properties_open: bool,
     pub specs_open: bool,
     pub modal_focus: FocusHandle,
     pub note_editing: bool,
     pub note_input: Entity<EditableTextState>,
     pub note_status: Option<String>,
-    pub launch_input: Entity<EditableTextState>,
-    pub launch_saving: bool,
-    pub launch_status: Option<String>,
     pub load_task: Option<Task<()>>,
     pub save_task: Option<Task<()>>,
 }
@@ -50,15 +46,11 @@ impl ExtrasState {
             capture_pending: HashSet::new(),
             active_capture: None,
             active_capture_image: None,
-            properties_open: false,
             specs_open: false,
             modal_focus: cx.focus_handle(),
             note_editing: false,
             note_input: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
             note_status: None,
-            launch_input: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
-            launch_saving: false,
-            launch_status: None,
             load_task: None,
             save_task: None,
         }
@@ -187,12 +179,6 @@ impl DetailsPage {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some(opts) = &properties.launch_options {
-                    let opts = opts.clone();
-                    this.extras
-                        .launch_input
-                        .update(cx, |state, cx| state.emplace(&opts, cx));
-                }
                 if !notes.local_text.is_empty() {
                     let text = notes.local_text.clone();
                     this.extras
@@ -244,9 +230,7 @@ impl DetailsPage {
     }
 
     pub(super) fn has_extra_modal_open(&self) -> bool {
-        self.extras.properties_open
-            || self.extras.specs_open
-            || self.extras.active_capture.is_some()
+        self.extras.specs_open || self.extras.active_capture.is_some()
     }
 
     pub(super) fn show_notes_and_captures(&self) -> bool {
@@ -261,17 +245,7 @@ impl DetailsPage {
         self.extras.note_editing || has_notes || !self.extras.captures.is_empty()
     }
 
-    pub(super) fn open_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.extras.specs_open = false;
-        self.extras.active_capture = None;
-        self.extras.properties_open = true;
-        self.extras.launch_status = None;
-        window.focus(&self.extras.modal_focus, cx);
-        cx.notify();
-    }
-
     pub(super) fn open_specs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.extras.properties_open = false;
         self.extras.active_capture = None;
         self.extras.specs_open = true;
         window.focus(&self.extras.modal_focus, cx);
@@ -279,7 +253,6 @@ impl DetailsPage {
     }
 
     fn open_capture(&mut self, path: String, title: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.extras.properties_open = false;
         self.extras.specs_open = false;
         self.extras.active_capture = Some((path.clone(), title));
         self.extras.active_capture_image = self.extras.capture_images.get(&path).cloned();
@@ -309,7 +282,6 @@ impl DetailsPage {
     }
 
     pub(super) fn close_extra_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.extras.properties_open = false;
         self.extras.specs_open = false;
         self.extras.active_capture = None;
         self.extras.active_capture_image = None;
@@ -699,42 +671,6 @@ impl DetailsPage {
         }));
     }
 
-    fn save_launch_options(&mut self, cx: &mut Context<Self>) {
-        if self.extras.launch_saving {
-            return;
-        }
-        let text = self.extras.launch_input.read(cx).as_str().to_owned();
-        self.extras.launch_saving = true;
-        self.extras.launch_status = None;
-        cx.notify();
-        let backend = self.backend.clone();
-        let game = self.game.clone();
-        self.extras.save_task = Some(cx.spawn(async move |this, cx| {
-            let updated = text.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move { backend.save_launch_options(&game, &text) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.extras.launch_saving = false;
-                match result {
-                    Ok(()) => {
-                        if let Some(props) = &mut this.extras.properties {
-                            let trimmed = updated.trim();
-                            props.launch_options = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-                        }
-                        this.extras.launch_status = Some("Saved to Steam".into());
-                    }
-                    Err(error) => {
-                        this.extras.launch_status = Some(error);
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
     pub(super) fn news_section(&self, items: &[NewsItem]) -> Div {
         div()
             .flex()
@@ -858,125 +794,6 @@ impl DetailsPage {
                     )
                     .child(icon("external"))
             }))
-    }
-
-    pub(super) fn properties_popup(&self, cx: &mut Context<Self>) -> AnyElement {
-        if !self.extras.properties_open {
-            return div().into_any_element();
-        }
-        let props = self.extras.properties.clone().unwrap_or_default();
-        let verify = verify_url(&self.game).filter(|_| props.can_verify);
-        let install_path = props.install_path.clone();
-
-        let prop_row = |id: &'static str, label: &'static str, value: String| {
-            let tip = value.clone();
-            div()
-                .id(id)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(rems(1.))
-                .px(rems(0.9))
-                .py(rems(0.65))
-                .rounded(rems(0.9))
-                .bg(rgba(0xffffff0f))
-                .child(muted(label).flex_none())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_right()
-                        .child(value),
-                )
-                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
-        };
-
-        let mut rows = div().flex().flex_col().gap(rems(0.6));
-        if let Some(path) = &install_path {
-            rows = rows.child(prop_row("prop-install-path", "Install location", path.clone()));
-        }
-        if let Some(bytes) = props.size_bytes {
-            rows = rows.child(prop_row("prop-disk-size", "Size on disk", format_bytes(bytes)));
-        }
-        if let Some(build) = &props.build_id {
-            let branch = props.branch.as_deref().unwrap_or("Default");
-            rows = rows.child(prop_row(
-                "prop-build",
-                "Build & branch",
-                format!("{build} · {branch}"),
-            ));
-        }
-        if let Some(cloud) = &props.cloud_status {
-            rows = rows.child(prop_row("prop-cloud", "Cloud saves", cloud.clone()));
-        }
-        if props.can_edit_launch_options {
-            rows = rows.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(0.45))
-                    .pt(rems(0.25))
-                    .child(muted("Steam launch options"))
-                    .child(styled_input(
-                        "steam-launch-options",
-                        &self.extras.launch_input,
-                        "e.g. gamemoderun %command%",
-                    )),
-            );
-        }
-        if install_path.is_none()
-            && props.size_bytes.is_none()
-            && props.build_id.is_none()
-            && props.cloud_status.is_none()
-            && !props.can_edit_launch_options
-        {
-            rows = rows.child(muted(
-                "Install this game to inspect local files, size, and properties.",
-            ));
-        }
-
-        let has_footer = verify.is_some()
-            || props.can_edit_launch_options
-            || self.extras.launch_status.is_some();
-        if has_footer {
-            let mut left = div().flex().items_center().gap(rems(0.65));
-            if let Some(url) = verify {
-                left = left.child(
-                    text_button("props-verify", "Verify files")
-                        .child(icon("check"))
-                        .on_click(move |_, _, cx| cx.open_url(&url)),
-                );
-            }
-            if let Some(status) = self.extras.launch_status.clone() {
-                left = left.child(muted(status));
-            }
-            let footer = div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(rems(0.75))
-                .pt(rems(0.35))
-                .child(left)
-                .when(props.can_edit_launch_options, |d| {
-                    d.child(
-                        primary_button(
-                            "save-launch-options",
-                            if self.extras.launch_saving {
-                                "Saving…"
-                            } else {
-                                "Save"
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.save_launch_options(cx))),
-                    )
-                });
-            rows = rows.child(footer);
-        }
-
-        self.blurred_modal("properties-popup", 42., "Game properties", rows.into_any_element(), cx)
     }
 
     pub(super) fn specs_popup(&self, cx: &mut Context<Self>) -> AnyElement {
