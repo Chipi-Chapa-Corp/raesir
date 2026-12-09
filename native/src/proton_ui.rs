@@ -1,10 +1,11 @@
 use crate::{
     Launcher,
+    header::button_tooltip,
     icons::icon,
-    views::{modal, setting_switch, text_button},
+    views::{modal, setting_switch},
 };
 use gpui::{prelude::*, *};
-use raesir_backend::proton::{ProtonRelease, ProtonSource, RunnerOrigin};
+use raesir_backend::proton::{InstalledBuild, ProtonRelease, ProtonSource, RunnerOrigin};
 
 pub(crate) struct ProtonModalState {
     pub selected_source: ProtonSource,
@@ -28,24 +29,67 @@ impl ProtonModalState {
     }
 }
 
-fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
+fn source_tab_label(source: ProtonSource) -> &'static str {
+    match source {
+        ProtonSource::GeProton => "GE",
+        ProtonSource::ProtonCachyos => "CachyOS",
+        ProtonSource::UmuProton => "UMU",
+        ProtonSource::DwProton => "DW",
+        ProtonSource::ProtonEm => "EM",
+        ProtonSource::ProtonSarek => "Sarek",
+    }
+}
+
+fn installed_meta(build: &InstalledBuild) -> String {
+    let mut parts = vec![build.origin.label().to_owned()];
+    let lower = build.name.to_ascii_lowercase();
+    let kind_label = build.kind.label();
+    if !lower.contains(&kind_label.to_ascii_lowercase()) {
+        parts.push(kind_label.to_owned());
+    }
+    if let Some(tag) = &build.upstream_tag
+        && tag != &build.name
+    {
+        parts.push(tag.clone());
+    }
+    parts.join(" · ")
+}
+
+fn release_meta(rel: &ProtonRelease) -> Option<String> {
+    if rel.is_latest_channel && !rel.tag.is_empty() {
+        Some(rel.tag.clone())
+    } else if !rel.date.is_empty() {
+        Some(rel.date.clone())
+    } else {
+        None
+    }
+}
+
+fn row_action_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
-        .px(rems(0.65))
-        .py(rems(0.35))
-        .rounded_full()
+        .flex_none()
+        .px(rems(0.85))
+        .py(rems(0.4))
+        .rounded(rems(0.65))
         .cursor_pointer()
-        .bg(if selected {
-            rgba(0xffffff28)
+        .bg(if primary {
+            rgba(0xffffff22)
         } else {
-            rgba(0xffffff12)
+            rgba(0xffffff16)
         })
-        .text_color(if selected {
-            rgb(0xf0f8f3)
-        } else {
-            rgb(0xc8d2cd)
+        .text_color(rgb(0xf0f8f3))
+        .hover(move |s| {
+            s.bg(if primary {
+                rgba(0xffffff30)
+            } else {
+                rgba(0xffffff24)
+            })
         })
-        .hover(|s| s.bg(rgba(0xffffff22)))
         .child(label.into())
 }
 
@@ -226,9 +270,9 @@ impl Launcher {
         let default_name = cfg.default_proton.clone();
         let selected_source = state.selected_source;
 
-        modal(30., |panel| {
+        modal(42., |panel| {
             panel
-                .max_h(relative(0.85))
+                .max_h(relative(0.86))
                 .child(
                     div()
                         .flex()
@@ -241,15 +285,33 @@ impl Launcher {
                                 .child("Wine & Proton"),
                         )
                         .child(
-                            crate::header::button("close-proton-modal", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| this.close_proton_manager(cx)),
-                            ),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.35))
+                                .child(
+                                    button_tooltip(
+                                        crate::header::button("proton-refresh", "sync", false),
+                                        "Refresh",
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.load_proton_releases(selected_source, true, cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    crate::header::button("close-proton-modal", "close", false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.close_proton_manager(cx)
+                                        })),
+                                ),
                         ),
                 )
                 .child(
                     setting_switch(
                         "proton-auto-update-latest",
-                        "Auto-update -latest builds",
+                        "Auto-update latest builds",
                         cfg.auto_update_latest,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -264,7 +326,7 @@ impl Launcher {
                     div()
                         .id("proton-modal-scroll")
                         .w_full()
-                        .max_h(rems(32.))
+                        .max_h(rems(34.))
                         .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&state.scroll)
@@ -272,202 +334,216 @@ impl Launcher {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(rems(0.9))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(rems(0.4))
-                                        .child(
-                                            div()
-                                                .text_size(rems(0.95))
-                                                .text_color(rgb(0xaabdb4))
-                                                .child(format!("Installed ({})", installed.len())),
-                                        )
-                                        .when(installed.is_empty(), |d| {
-                                            d.child(
-                                                div()
-                                                    .text_size(rems(0.95))
-                                                    .text_color(rgb(0x889990))
-                                                    .child("No Proton or Wine builds detected yet."),
-                                            )
-                                        })
-                                        .children(installed.iter().enumerate().map(|(idx, build)| {
-                                            let is_default = default_name.as_deref()
-                                                == Some(build.name.as_str())
-                                                || default_name.as_deref()
-                                                    == Some(build.id().as_str());
-                                            let name_for_default = build.name.clone();
-                                            let name_for_remove = build.name.clone();
-                                            let subtitle = match &build.upstream_tag {
-                                                Some(tag) => format!(
-                                                    "{} · {} · {}",
-                                                    build.origin.label(),
-                                                    build.kind.label(),
-                                                    tag
-                                                ),
-                                                None => format!(
-                                                    "{} · {}",
-                                                    build.origin.label(),
-                                                    build.kind.label()
-                                                ),
-                                            };
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(rems(0.5))
-                                                .px(rems(0.75))
-                                                .py(rems(0.5))
-                                                .rounded(rems(0.8))
-                                                .bg(rgba(0xffffff0d))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .child(
-                                                            div()
-                                                                .text_size(rems(1.))
-                                                                .truncate()
-                                                                .child(build.name.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(rems(0.95))
-                                                                .text_color(rgb(0xb4c0ba))
-                                                                .child(subtitle),
-                                                        ),
-                                                )
-                                                .child(
+                                .gap(rems(0.85))
+                                .when(!installed.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rems(0.4))
+                                            .children(installed.iter().enumerate().map(
+                                                |(idx, build)| {
+                                                    let is_default = default_name.as_deref()
+                                                        == Some(build.name.as_str())
+                                                        || default_name.as_deref()
+                                                            == Some(build.id().as_str());
+                                                    let name_for_default = build.name.clone();
+                                                    let name_for_remove = build.name.clone();
+                                                    let meta = installed_meta(build);
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(rems(0.35))
-                                                        .flex_none()
+                                                        .justify_between()
+                                                        .gap(rems(0.75))
+                                                        .px(rems(0.85))
+                                                        .py(rems(0.55))
+                                                        .rounded(rems(0.8))
+                                                        .bg(rgba(0xffffff0f))
                                                         .child(
-                                                            chip(
-                                                                ("proton-default", idx),
-                                                                if is_default {
-                                                                    "Default"
-                                                                } else {
-                                                                    "Set default"
-                                                                },
-                                                                is_default,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    let next = if is_default {
-                                                                        None
-                                                                    } else {
-                                                                        Some(
-                                                                            name_for_default
-                                                                                .clone(),
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(rems(0.6))
+                                                                .child(
+                                                                    div()
+                                                                        .truncate()
+                                                                        .font_weight(
+                                                                            FontWeight::MEDIUM,
                                                                         )
-                                                                    };
-                                                                    if let Err(err) = this
-                                                                        .backend
-                                                                        .set_default_proton(next)
-                                                                    {
-                                                                        this.notice(err, cx);
-                                                                    }
-                                                                    cx.notify();
-                                                                },
-                                                            )),
+                                                                        .child(build.name.clone()),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .text_color(rgb(0x9fb0a7))
+                                                                        .child(meta),
+                                                                ),
                                                         )
-                                                        .when(
-                                                            build.origin == RunnerOrigin::Managed,
-                                                            |d| {
-                                                                d.child(
-                                                                    text_button(
-                                                                        ("proton-remove", idx),
-                                                                        "",
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(rems(0.45))
+                                                                .flex_none()
+                                                                .when(
+                                                                    build.origin
+                                                                        == RunnerOrigin::Managed,
+                                                                    |d| {
+                                                                        d.child(button_tooltip(
+                                                                            div()
+                                                                                .id((
+                                                                                    "proton-remove",
+                                                                                    idx,
+                                                                                ))
+                                                                                .size(rems(2.15))
+                                                                                .rounded_full()
+                                                                                .bg(rgba(
+                                                                                    0xffffff14,
+                                                                                ))
+                                                                                .hover(|s| {
+                                                                                    s.bg(rgba(
+                                                                                        0xffffff24,
+                                                                                    ))
+                                                                                })
+                                                                                .cursor_pointer()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .justify_center()
+                                                                                .child(
+                                                                                    icon("trash")
+                                                                                        .size(rems(
+                                                                                            1.0,
+                                                                                        )),
+                                                                                )
+                                                                                .on_click(
+                                                                                    cx.listener(
+                                                                                        move |this, _, _, cx| {
+                                                                                            this.remove_proton_build(
+                                                                                                name_for_remove.clone(),
+                                                                                                cx,
+                                                                                            );
+                                                                                        },
+                                                                                    ),
+                                                                                ),
+                                                                            "Remove",
+                                                                        ))
+                                                                    },
+                                                                )
+                                                                .child(
+                                                                    row_action_button(
+                                                                        ("proton-default", idx),
+                                                                        if is_default {
+                                                                            "Default"
+                                                                        } else {
+                                                                            "Set default"
+                                                                        },
+                                                                        is_default,
                                                                     )
-                                                                    .px(rems(0.45))
-                                                                    .py(rems(0.35))
-                                                                    .child(
-                                                                        icon("trash")
-                                                                            .size(rems(1.0)),
-                                                                    )
+                                                                    .when(is_default, |d| {
+                                                                        d.font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                    })
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
-                                                                            this.remove_proton_build(
-                                                                                name_for_remove
-                                                                                    .clone(),
-                                                                                cx,
-                                                                            );
+                                                                            let next = if is_default {
+                                                                                None
+                                                                            } else {
+                                                                                Some(
+                                                                                    name_for_default
+                                                                                        .clone(),
+                                                                                )
+                                                                            };
+                                                                            if let Err(err) = this
+                                                                                .backend
+                                                                                .set_default_proton(
+                                                                                    next,
+                                                                                )
+                                                                            {
+                                                                                this.notice(err, cx);
+                                                                            }
+                                                                            cx.notify();
                                                                         },
                                                                     )),
-                                                                )
-                                                            },
-                                                        ),
-                                                )
-                                        })),
-                                )
+                                                                ),
+                                                        )
+                                                },
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
-                                        .pt(rems(0.6))
-                                        .border_t_1()
-                                        .border_color(rgba(0xffffff1a))
+                                        .when(!installed.is_empty(), |d| {
+                                            d.pt(rems(0.7))
+                                                .border_t_1()
+                                                .border_color(rgba(0xffffff18))
+                                        })
                                         .flex()
                                         .flex_col()
                                         .gap(rems(0.55))
                                         .child(
                                             div()
+                                                .w_full()
                                                 .flex()
                                                 .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_size(rems(0.95))
-                                                        .text_color(rgb(0xaabdb4))
-                                                        .child("Download builds"),
-                                                )
-                                                .child(
-                                                    text_button("proton-refresh", "Refresh")
-                                                        .bg(rgba(0xffffff14))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.load_proton_releases(
-                                                                    selected_source,
-                                                                    true,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap(rems(0.35))
+                                                .gap(rems(0.2))
+                                                .p(rems(0.22))
+                                                .rounded_full()
+                                                .bg(rgba(0xffffff0f))
                                                 .children(
                                                     ProtonSource::offered()
                                                         .into_iter()
                                                         .enumerate()
                                                         .map(|(idx, src)| {
-                                                            chip(
-                                                                ("proton-source", idx),
-                                                                src.label(),
-                                                                src == selected_source,
+                                                            let active = src == selected_source;
+                                                            button_tooltip(
+                                                                div()
+                                                                    .id(("proton-source", idx))
+                                                                    .flex_1()
+                                                                    .py(rems(0.4))
+                                                                    .px(rems(0.4))
+                                                                    .rounded_full()
+                                                                    .cursor_pointer()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .bg(if active {
+                                                                        rgba(0xffffff24)
+                                                                    } else {
+                                                                        rgba(0x00000000)
+                                                                    })
+                                                                    .text_color(if active {
+                                                                        rgb(0xf0f8f3)
+                                                                    } else {
+                                                                        rgb(0xb4c0ba)
+                                                                    })
+                                                                    .when(active, |d| {
+                                                                        d.font_weight(
+                                                                            FontWeight::MEDIUM,
+                                                                        )
+                                                                    })
+                                                                    .hover(move |s| {
+                                                                        s.bg(if active {
+                                                                            rgba(0xffffff2c)
+                                                                        } else {
+                                                                            rgba(0xffffff12)
+                                                                        })
+                                                                        .text_color(rgb(0xf0f8f3))
+                                                                    })
+                                                                    .child(source_tab_label(src))
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.load_proton_releases(
+                                                                                src, false, cx,
+                                                                            );
+                                                                        },
+                                                                    )),
+                                                                src.description(),
                                                             )
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.load_proton_releases(
-                                                                        src, false, cx,
-                                                                    );
-                                                                },
-                                                            ))
                                                         }),
                                                 ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(rems(0.95))
-                                                .text_color(rgb(0xb4c0ba))
-                                                .child(selected_source.description()),
                                         )
                                         .when(state.loading, |d| {
                                             d.child(
@@ -475,7 +551,8 @@ impl Launcher {
                                                     .flex()
                                                     .items_center()
                                                     .gap(rems(0.5))
-                                                    .py(rems(0.5))
+                                                    .py(rems(0.6))
+                                                    .text_color(rgb(0xb4c0ba))
                                                     .child(crate::header::spinner(
                                                         "proton-loading",
                                                         1.1,
@@ -486,7 +563,6 @@ impl Launcher {
                                         .when_some(state.error.clone(), |d, err| {
                                             d.child(
                                                 div()
-                                                    .text_size(rems(0.95))
                                                     .text_color(rgb(0xffcf70))
                                                     .whitespace_normal()
                                                     .child(err),
@@ -505,46 +581,45 @@ impl Launcher {
                                                     self.backend.has_proton_update(rel);
                                                 let rel_clone = rel.clone();
                                                 let version_cancel = rel.version.clone();
-                                                let meta = if rel.is_latest_channel {
-                                                    format!("Tracks newest ({})", rel.tag)
-                                                } else if !rel.date.is_empty() {
-                                                    rel.date.clone()
-                                                } else {
-                                                    rel.source.label().to_owned()
-                                                };
+                                                let meta = release_meta(rel);
                                                 div()
                                                     .flex()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(rems(0.5))
-                                                    .px(rems(0.75))
-                                                    .py(rems(0.45))
-                                                    .rounded(rems(0.75))
-                                                    .bg(rgba(0xffffff0a))
+                                                    .gap(rems(0.75))
+                                                    .px(rems(0.85))
+                                                    .py(rems(0.55))
+                                                    .rounded(rems(0.8))
+                                                    .bg(rgba(0xffffff0c))
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
                                                             .flex()
-                                                            .flex_col()
+                                                            .items_center()
+                                                            .gap(rems(0.6))
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.96))
                                                                     .truncate()
+                                                                    .font_weight(
+                                                                        FontWeight::MEDIUM,
+                                                                    )
                                                                     .child(rel.version.clone()),
                                                             )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(rems(0.95))
-                                                                    .text_color(rgb(0xb4c0ba))
-                                                                    .child(meta),
-                                                            ),
+                                                            .when_some(meta, |d, meta| {
+                                                                d.child(
+                                                                    div()
+                                                                        .flex_none()
+                                                                        .text_color(rgb(0x9fb0a7))
+                                                                        .child(meta),
+                                                                )
+                                                            }),
                                                     )
                                                     .child(if let Some(job) = active {
-                                                        chip(
+                                                        row_action_button(
                                                             ("proton-cancel", idx),
                                                             format!(
-                                                                "{} Cancel",
+                                                                "{} · Cancel",
                                                                 job.progress.label()
                                                             ),
                                                             false,
@@ -558,21 +633,23 @@ impl Launcher {
                                                                 cx.notify();
                                                             },
                                                         ))
+                                                        .into_any_element()
                                                     } else if is_installed && !has_update {
-                                                        chip(
-                                                            ("proton-installed", idx),
-                                                            "Installed",
-                                                            true,
-                                                        )
+                                                        div()
+                                                            .flex_none()
+                                                            .px(rems(0.6))
+                                                            .text_color(rgb(0x9fb0a7))
+                                                            .child("Installed")
+                                                            .into_any_element()
                                                     } else {
-                                                        chip(
+                                                        row_action_button(
                                                             ("proton-install", idx),
                                                             if has_update {
                                                                 "Update"
                                                             } else {
                                                                 "Install"
                                                             },
-                                                            rel.is_latest_channel,
+                                                            true,
                                                         )
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
@@ -582,6 +659,7 @@ impl Launcher {
                                                                 );
                                                             },
                                                         ))
+                                                        .into_any_element()
                                                     })
                                             },
                                         )),
@@ -590,5 +668,79 @@ impl Launcher {
                 )
         })
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{installed_meta, release_meta, source_tab_label};
+    use raesir_backend::proton::{
+        InstalledBuild, ProtonRelease, ProtonSource, RunnerKind, RunnerOrigin,
+    };
+    use std::path::PathBuf;
+
+    #[test]
+    fn installed_meta_skips_redundant_kind_and_same_tag() {
+        let steam = InstalledBuild {
+            name: "Proton - Experimental".into(),
+            kind: RunnerKind::Proton,
+            origin: RunnerOrigin::Steam,
+            root: PathBuf::from("/tmp/proton"),
+            bin: PathBuf::from("/tmp/proton/proton"),
+            is_latest_channel: false,
+            upstream_tag: None,
+        };
+        assert_eq!(installed_meta(&steam), "Steam");
+
+        let custom = InstalledBuild {
+            name: "GE-Proton-latest".into(),
+            kind: RunnerKind::Proton,
+            origin: RunnerOrigin::Managed,
+            root: PathBuf::from("/tmp/ge"),
+            bin: PathBuf::from("/tmp/ge/proton"),
+            is_latest_channel: true,
+            upstream_tag: Some("GE-Proton11-17".into()),
+        };
+        assert_eq!(installed_meta(&custom), "Raesir · GE-Proton11-17");
+
+        let wine = InstalledBuild {
+            name: "System 9.0".into(),
+            kind: RunnerKind::Wine,
+            origin: RunnerOrigin::System,
+            root: PathBuf::from("/usr"),
+            bin: PathBuf::from("/usr/bin/wine"),
+            is_latest_channel: false,
+            upstream_tag: None,
+        };
+        assert_eq!(installed_meta(&wine), "System · Wine");
+    }
+
+    #[test]
+    fn release_meta_is_concise() {
+        let latest = ProtonRelease {
+            source: ProtonSource::GeProton,
+            version: "GE-Proton-latest".into(),
+            tag: "GE-Proton11-17".into(),
+            download_url: String::new(),
+            size_bytes: 0,
+            checksum_url: None,
+            release_url: String::new(),
+            date: "2026-12-06".into(),
+            is_latest_channel: true,
+        };
+        assert_eq!(release_meta(&latest).as_deref(), Some("GE-Proton11-17"));
+
+        let dated = ProtonRelease {
+            is_latest_channel: false,
+            ..latest
+        };
+        assert_eq!(release_meta(&dated).as_deref(), Some("2026-12-06"));
+    }
+
+    #[test]
+    fn source_tabs_drop_repeated_proton_prefix() {
+        for src in ProtonSource::offered() {
+            assert!(!source_tab_label(src).contains("Proton"));
+        }
     }
 }
