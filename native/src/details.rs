@@ -2376,14 +2376,16 @@ impl DetailsPage {
             if let Some(players) = data.current_players {
                 badges = badges.child(self.online_players_bubble(players));
             }
-            if !data.genres.is_empty() {
-                badges = badges.child(bubble().child(data.genres.join(" · ")));
+            let genre_bubble = self.genre_bubble(data);
+            let has_genres = genre_bubble.is_some();
+            if let Some(bubble) = genre_bubble {
+                badges = badges.child(bubble);
             }
             if data.score().is_some()
                 || data.metacritic.is_some()
                 || data.opencritic.is_some()
                 || data.current_players.is_some()
-                || !data.genres.is_empty()
+                || has_genres
             {
                 detail_badges = Some(badges);
             }

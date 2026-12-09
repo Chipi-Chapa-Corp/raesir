@@ -379,31 +379,34 @@ impl DetailsPage {
             .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
     }
 
-    pub(super) fn about_metadata(&self, data: &Details) -> Option<Div> {
-        let mut features = Vec::new();
-        if let Some(ctrl) = &data.controller_support {
-            features.push(ctrl.clone());
-        }
-        for cap in data.capabilities.iter().take(6) {
-            if !features.contains(cap) {
-                features.push(cap.clone());
-            }
-        }
-        let mut tags = Vec::new();
-        for tag in data.tags.iter().take(8).chain(data.poll_tags.iter().take(4)) {
-            if !tags.contains(tag) {
-                tags.push(tag.clone());
-            }
-        }
-        if features.is_empty() && tags.is_empty() && data.disclosures.is_empty() {
+    pub(super) fn genre_bubble(&self, data: &Details) -> Option<Stateful<Div>> {
+        let (labels, extra_tags) = genre_pill_content(data);
+        if labels.is_empty() {
             return None;
         }
-        let mut block = div().flex().flex_col().gap(rems(0.4));
-        if !features.is_empty() {
-            block = block.child(muted(features.join(" · ")));
+        let pill = bubble().id("details-genres").child(labels.join(" · "));
+        if extra_tags.is_empty() {
+            Some(pill)
+        } else {
+            let tip = extra_tags.join(" · ");
+            Some(pill.tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()))
         }
-        if !tags.is_empty() {
-            block = block.child(muted(tags.join(" · ")).text_size(rems(1.)));
+    }
+
+    pub(super) fn about_metadata(&self, data: &Details) -> Option<Div> {
+        let features = concise_features(data);
+        if features.is_empty() && data.disclosures.is_empty() {
+            return None;
+        }
+        let mut block = div().flex().flex_col().gap(rems(0.6));
+        if !features.is_empty() {
+            block = block.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(rems(0.45))
+                    .children(features.into_iter().map(feature_pill)),
+            );
         }
         for disc in &data.disclosures {
             block = block.child(
@@ -411,8 +414,8 @@ impl DetailsPage {
                     .flex()
                     .items_center()
                     .gap(rems(0.45))
-                    .text_size(rems(1.))
                     .text_color(rgb(0xe6c58d))
+                    .whitespace_normal()
                     .child(icon("age").text_color(rgb(0xe6c58d)))
                     .child(format!("{}: {}", disc.kind, disc.text)),
             );
@@ -490,7 +493,7 @@ impl DetailsPage {
             .child(heading("System requirements"))
             .when_some(fit, |d, fit| {
                 let (icon_name, color) = match fit.verdict {
-                    FitVerdict::Great => ("check", rgb(0x9ff4bc)),
+                    FitVerdict::Great => ("check", rgb(0xf0f8f3)),
                     FitVerdict::Playable => ("check", rgb(0xb5c9bf)),
                     FitVerdict::BelowMinimum => ("warning", rgb(0xe6c58d)),
                 };
@@ -499,7 +502,6 @@ impl DetailsPage {
                         .flex()
                         .items_center()
                         .gap(rems(0.45))
-                        .text_size(rems(1.05))
                         .text_color(color)
                         .child(icon(icon_name).text_color(color))
                         .child(fit.label.clone()),
@@ -593,7 +595,7 @@ impl DetailsPage {
                         .p(rems(0.85))
                         .rounded(rems(0.9))
                         .bg(rgba(0x10101080))
-                        .child(muted(title).text_size(rems(0.95)))
+                        .child(muted(title))
                         .when(!steam_note.content.is_empty(), |d| {
                             d.child(paragraph(steam_note.content.clone()))
                         }),
@@ -645,7 +647,7 @@ impl DetailsPage {
                                         .py(rems(0.15))
                                         .rounded_full()
                                         .bg(rgba(0x000000b3))
-                                        .text_size(rems(0.8))
+                                        .text_size(rems(0.95))
                                         .child("Clip"),
                                 )
                             })
@@ -816,9 +818,8 @@ impl DetailsPage {
                                         .flex()
                                         .items_center()
                                         .gap(rems(0.35))
-                                        .text_size(rems(1.))
-                                        .text_color(rgb(0x9ff4bc))
-                                        .child(icon("check").text_color(rgb(0x9ff4bc)))
+                                        .text_color(rgb(0xdce6e1))
+                                        .child(icon("check").text_color(rgb(0xdce6e1)))
                                         .child("Owned"),
                                 )
                             })
@@ -888,7 +889,6 @@ impl DetailsPage {
                         .whitespace_nowrap()
                         .text_ellipsis()
                         .text_right()
-                        .text_size(rems(1.1))
                         .child(value),
                 )
                 .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
@@ -1044,7 +1044,13 @@ impl DetailsPage {
                             .text_size(rems(1.15))
                             .child("Accessibility"),
                     )
-                    .child(muted(data.accessibility.join(" · "))),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(rems(0.45))
+                            .children(data.accessibility.iter().cloned().map(feature_pill)),
+                    ),
             );
         }
 
@@ -1172,5 +1178,146 @@ impl DetailsPage {
             }),
         )
         .into_any_element()
+    }
+}
+
+fn feature_pill(label: String) -> Div {
+    div()
+        .px(rems(0.8))
+        .py(rems(0.32))
+        .rounded_full()
+        .bg(rgba(0xffffff12))
+        .text_color(rgb(0xdce6e1))
+        .child(label)
+}
+
+fn normalize_label(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn concise_features(data: &Details) -> Vec<String> {
+    let mut raw = Vec::new();
+    if let Some(ctrl) = &data.controller_support {
+        raw.push(ctrl.clone());
+    }
+    for cap in &data.capabilities {
+        let norm = normalize_label(cap);
+        if !norm.is_empty() && !raw.iter().any(|existing| normalize_label(existing) == norm) {
+            raw.push(cap.clone());
+        }
+    }
+
+    let has_specific_coop = raw.iter().any(|f| {
+        let n = normalize_label(f);
+        n != "coop" && n.contains("coop")
+    });
+    let has_specific_pvp = raw.iter().any(|f| {
+        let n = normalize_label(f);
+        n != "pvp" && n.contains("pvp")
+    });
+    let has_specific_mp = has_specific_coop
+        || has_specific_pvp
+        || raw.iter().any(|f| {
+            let n = normalize_label(f);
+            n == "coop" || n == "pvp" || n == "mmo"
+        });
+
+    raw.into_iter()
+        .filter(|f| {
+            let n = normalize_label(f);
+            if has_specific_coop && n == "coop" {
+                return false;
+            }
+            if has_specific_pvp && n == "pvp" {
+                return false;
+            }
+            if has_specific_mp && n == "multiplayer" {
+                return false;
+            }
+            true
+        })
+        .take(6)
+        .collect()
+}
+
+fn genre_pill_content(data: &Details) -> (Vec<String>, Vec<String>) {
+    let mut all_tags = Vec::new();
+    for tag in data.tags.iter().chain(data.poll_tags.iter()) {
+        let norm = normalize_label(tag);
+        if !norm.is_empty() && !all_tags.iter().any(|t: &String| normalize_label(t) == norm) {
+            all_tags.push(tag.clone());
+        }
+    }
+    if !data.genres.is_empty() {
+        let genre_norms: Vec<String> = data.genres.iter().map(|g| normalize_label(g)).collect();
+        let extra = all_tags
+            .into_iter()
+            .filter(|t| !genre_norms.contains(&normalize_label(t)))
+            .take(8)
+            .collect();
+        (data.genres.clone(), extra)
+    } else {
+        let primary: Vec<String> = all_tags.iter().take(4).cloned().collect();
+        let extra: Vec<String> = all_tags.into_iter().skip(4).take(8).collect();
+        (primary, extra)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{concise_features, genre_pill_content};
+    use raesir_backend::details::Details;
+
+    #[test]
+    fn concise_features_drops_redundant_umbrella_modes() {
+        let mut details = Details::default();
+        details.controller_support = Some("Full controller support".into());
+        details.capabilities = vec![
+            "Single-player".into(),
+            "Multi-player".into(),
+            "Co-op".into(),
+            "Online Co-op".into(),
+            "Steam Cloud".into(),
+            "Family Sharing".into(),
+        ];
+        assert_eq!(
+            concise_features(&details),
+            vec![
+                "Full controller support",
+                "Single-player",
+                "Online Co-op",
+                "Steam Cloud",
+                "Family Sharing",
+            ]
+        );
+    }
+
+    #[test]
+    fn genre_pill_deduplicates_tags_into_tooltip_or_fallback() {
+        let mut with_genres = Details::default();
+        with_genres.genres = vec!["Action".into(), "RPG".into()];
+        with_genres.tags = vec![
+            "RPG".into(),
+            "Open World Survival Craft".into(),
+            "Survival".into(),
+        ];
+        let (labels, extra) = genre_pill_content(&with_genres);
+        assert_eq!(labels, vec!["Action", "RPG"]);
+        assert_eq!(extra, vec!["Open World Survival Craft", "Survival"]);
+
+        let mut tags_only = Details::default();
+        tags_only.tags = vec![
+            "Survival".into(),
+            "Crafting".into(),
+            "Open World".into(),
+            "Co-op".into(),
+            "Base Building".into(),
+        ];
+        let (labels, extra) = genre_pill_content(&tags_only);
+        assert_eq!(labels, vec!["Survival", "Crafting", "Open World", "Co-op"]);
+        assert_eq!(extra, vec!["Base Building"]);
     }
 }
