@@ -32,7 +32,7 @@ class BrandingTests(unittest.TestCase):
         self.assertEqual(manifest["command"], "raesir")
         desktop = config(ROOT / "build" / f"{APP_ID}.desktop")["Desktop Entry"]
         self.assertEqual(desktop["Name"], "Raesir")
-        self.assertEqual(desktop["Exec"], "raesir")
+        self.assertEqual(desktop["Exec"], "raesir %u")
         self.assertEqual(desktop["Icon"], APP_ID)
         self.assertEqual(desktop["StartupWMClass"], APP_ID)
         appstream = ET.parse(ROOT / "build" / f"{APP_ID}.metainfo.xml")
