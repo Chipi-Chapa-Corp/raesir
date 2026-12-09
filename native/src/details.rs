@@ -2159,26 +2159,6 @@ impl DetailsPage {
                     "Play".into()
                 }
             });
-        let game_folder = raesir_backend::mods::local_game_folder(&self.game);
-        let show_folder = game_folder.is_some();
-        if let Some(path) = game_folder {
-            actions = actions.child(
-                action_button(
-                    "details-game-folder",
-                    "document-open-symbolic",
-                    "Open game folder",
-                )
-                .size(rems(3.3))
-                .on_click(move |_, _, cx| {
-                    if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
-                        #[cfg(windows)]
-                        cx.open_url(&path.to_string_lossy());
-                        #[cfg(not(windows))]
-                        cx.reveal_path(&path);
-                    }
-                }),
-            );
-        }
         let show_add_note = self.mod_context.is_none() && !self.show_notes_and_captures();
         if show_add_note {
             actions = actions.child(
@@ -2381,7 +2361,6 @@ impl DetailsPage {
             .child(title)
             .when(
                 show_mods
-                    || show_folder
                     || show_add_note
                     || show_saves
                     || show_primary

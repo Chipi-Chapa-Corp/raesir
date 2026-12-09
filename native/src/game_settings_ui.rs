@@ -1,6 +1,6 @@
 use crate::{
     Launcher,
-    header::{Tooltip, button as icon_button, spinner},
+    header::{Tooltip, button as icon_button, button_tooltip, spinner},
     icons::icon,
     views::{modal, text_button},
 };
@@ -1295,12 +1295,21 @@ impl Launcher {
 
     fn properties_section(&self) -> Option<Div> {
         let state = self.game_settings.as_ref()?;
-        let props = state.properties.as_ref()?;
-        let verify = verify_url(&state.game).filter(|_| props.can_verify);
-        if props.install_path.is_none()
-            && props.size_bytes.is_none()
-            && props.build_id.is_none()
-            && props.cloud_status.is_none()
+        let props = state.properties.as_ref();
+        let folder_path = props
+            .and_then(|p| p.install_path.as_deref().map(std::path::PathBuf::from))
+            .or_else(|| raesir_backend::mods::local_game_folder(&state.game));
+        let verify = props
+            .filter(|p| p.can_verify)
+            .and_then(|_| verify_url(&state.game));
+        let size_bytes = props.and_then(|p| p.size_bytes);
+        let build_id = props.and_then(|p| p.build_id.as_deref());
+        let branch = props.and_then(|p| p.branch.as_deref());
+        let cloud_status = props.and_then(|p| p.cloud_status.as_deref());
+        if folder_path.is_none()
+            && size_bytes.is_none()
+            && build_id.is_none()
+            && cloud_status.is_none()
             && verify.is_none()
         {
             return None;
@@ -1325,22 +1334,78 @@ impl Launcher {
                 .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
         };
         let mut body = div().flex().flex_col().gap(rems(0.45));
-        if let Some(path) = &props.install_path {
-            body = body.child(prop_row("gs-prop-install-path", "Install location", path.clone()));
+        if let Some(path) = folder_path {
+            let display = path.to_string_lossy().into_owned();
+            let tip = display.clone();
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.75))
+                    .child(
+                        div()
+                            .id("gs-prop-install-path")
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(rems(1.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(rgb(0xb4c0ba))
+                                    .child("Install location"),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_right()
+                                    .child(display),
+                            )
+                            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()),
+                    )
+                    .child(button_tooltip(
+                        div()
+                            .id("gs-prop-open-folder")
+                            .size(rems(2.15))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgba(0xffffff16))
+                            .hover(|s| s.bg(rgba(0xffffff26)))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("document-open-symbolic").size(rems(1.05)))
+                            .on_click(move |_, _, cx| {
+                                if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
+                                    #[cfg(windows)]
+                                    cx.open_url(&path.to_string_lossy());
+                                    #[cfg(not(windows))]
+                                    cx.reveal_path(&path);
+                                }
+                            }),
+                        "Open game folder",
+                    )),
+            );
         }
-        if let Some(bytes) = props.size_bytes {
+        if let Some(bytes) = size_bytes {
             body = body.child(prop_row("gs-prop-disk-size", "Size on disk", format_bytes(bytes)));
         }
-        if let Some(build) = &props.build_id {
-            let branch = props.branch.as_deref().unwrap_or("Default");
+        if let Some(build) = build_id {
+            let branch = branch.unwrap_or("Default");
             body = body.child(prop_row(
                 "gs-prop-build",
                 "Build & branch",
                 format!("{build} · {branch}"),
             ));
         }
-        if let Some(cloud) = &props.cloud_status {
-            body = body.child(prop_row("gs-prop-cloud", "Cloud saves", cloud.clone()));
+        if let Some(cloud) = cloud_status {
+            body = body.child(prop_row("gs-prop-cloud", "Cloud saves", cloud.to_owned()));
         }
         if let Some(url) = verify {
             body = body.child(
