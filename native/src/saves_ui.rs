@@ -83,19 +83,10 @@ impl Launcher {
                         modal.resolved_name = name;
                         modal.snapshots = list;
                         modal.error = None;
-                        if modal.status.is_none() {
-                            modal.status = ludusavi_status.version.or_else(|| {
-                                ludusavi_status
-                                    .binary
-                                    .is_none()
-                                    .then(|| "Ludusavi will download on first backup".into())
-                            });
-                        }
                     }
                     Err(err) => {
                         modal.snapshots.clear();
                         if ludusavi_status.binary.is_none() {
-                            modal.status = Some("Ludusavi will download on first backup".into());
                             modal.error = None;
                         } else {
                             modal.error = Some(err);
@@ -240,7 +231,7 @@ impl Launcher {
             .or_else(|| state.status.clone());
         let is_error = state.error.is_some();
 
-        modal(30., |panel| {
+        modal(38., |panel| {
             panel
                 .child(
                     div()
@@ -254,6 +245,7 @@ impl Launcher {
                                 .min_w_0()
                                 .truncate()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(rems(1.25))
                                 .child(format!("Saves · {title}")),
                         )
                         .child(
@@ -263,12 +255,7 @@ impl Launcher {
                         ),
                 )
                 .when_some(subtitle, |d, line| {
-                    d.child(
-                        div()
-                            .text_size(rems(0.95))
-                            .text_color(rgb(0xaabbb2))
-                            .child(line),
-                    )
+                    d.child(div().text_color(rgb(0xaabbb2)).child(line))
                 })
                 .child(
                     div()
@@ -276,12 +263,7 @@ impl Launcher {
                         .items_center()
                         .justify_between()
                         .gap(rems(0.5))
-                        .child(
-                            div()
-                                .text_size(rems(0.95))
-                                .text_color(rgb(0xc8d2cd))
-                                .child("While playing"),
-                        )
+                        .child(div().text_color(rgb(0xc8d2cd)).child("While playing"))
                         .child(div().flex().items_center().gap(rems(0.25)).children(
                             [(None, "Off"), (Some(15), "15m"), (Some(30), "30m"), (Some(60), "60m")]
                                 .into_iter()
@@ -307,7 +289,7 @@ impl Launcher {
                     div()
                         .id("save-snapshots-list")
                         .w_full()
-                        .max_h(rems(14.))
+                        .max_h(rems(16.))
                         .overflow_y_scroll()
                         .track_scroll(&state.scroll)
                         .flex()
@@ -317,7 +299,6 @@ impl Launcher {
                             d.child(
                                 div()
                                     .py(rems(0.6))
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xaabbb2))
                                     .child("Checking snapshots…"),
                             )
@@ -326,7 +307,6 @@ impl Launcher {
                             d.child(
                                 div()
                                     .py(rems(0.6))
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xaabbb2))
                                     .child("No save snapshots yet."),
                             )
@@ -339,9 +319,9 @@ impl Launcher {
                                 .items_center()
                                 .justify_between()
                                 .gap(rems(0.6))
-                                .px(rems(0.7))
-                                .py(rems(0.5))
-                                .rounded(rems(0.7))
+                                .px(rems(0.75))
+                                .py(rems(0.55))
+                                .rounded(rems(0.75))
                                 .bg(rgba(0xffffff0f))
                                 .child(
                                     div()
@@ -349,7 +329,7 @@ impl Launcher {
                                         .min_w_0()
                                         .flex()
                                         .flex_col()
-                                        .gap(rems(0.1))
+                                        .gap(rems(0.15))
                                         .child(
                                             div()
                                                 .truncate()
@@ -358,7 +338,6 @@ impl Launcher {
                                         )
                                         .child(
                                             div()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xb4c0ba))
                                                 .child(match &snap.os {
                                                     Some(os) if !when.is_empty() => format!("{when} · {os}"),
@@ -381,7 +360,6 @@ impl Launcher {
                 .when_some(status_line, |d, line| {
                     d.child(
                         div()
-                            .text_size(rems(0.95))
                             .text_color(if is_error {
                                 rgb(0xffb4b4)
                             } else {

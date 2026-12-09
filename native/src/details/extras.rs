@@ -619,7 +619,6 @@ impl DetailsPage {
                                         .py(rems(0.15))
                                         .rounded_full()
                                         .bg(rgba(0x000000b3))
-                                        .text_size(rems(0.95))
                                         .child("Clip"),
                                 )
                             })

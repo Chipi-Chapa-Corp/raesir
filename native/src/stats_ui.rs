@@ -441,7 +441,6 @@ impl Launcher {
                                         .py(rems(0.35))
                                         .rounded_full()
                                         .cursor_pointer()
-                                        .text_size(rems(0.95))
                                         .font_weight(if active {
                                             FontWeight::SEMIBOLD
                                         } else {
@@ -495,7 +494,6 @@ impl Launcher {
                                     .child(
                                         div()
                                             .px(rems(0.4))
-                                            .text_size(rems(0.95))
                                             .text_color(rgb(0xdbe8e1))
                                             .child(stats.label.clone()),
                                     )
@@ -598,7 +596,6 @@ impl Launcher {
                                                 .when(!stats.top_games.is_empty(), |d| {
                                                     d.child(
                                                         div()
-                                                            .text_size(rems(0.95))
                                                             .text_color(rgb(0xb4c0ba))
                                                             .child(format!(
                                                                 "{} played",
@@ -610,7 +607,6 @@ impl Launcher {
                                         .child(if stats.top_games.is_empty() {
                                             div()
                                                 .py(rems(0.6))
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xaabdb4))
                                                 .child("No sessions recorded in this period yet.")
                                                 .into_any_element()
@@ -678,7 +674,6 @@ impl Launcher {
                                                                             |d| {
                                                                                 d.child(
                                                                                     div()
-                                                                                        .text_size(rems(0.95))
                                                                                         .text_color(rgb(0xb4c0ba))
                                                                                         .child(format!(
                                                                                             "{}",
@@ -729,7 +724,6 @@ impl Launcher {
                                                                                                         .py(rems(0.15))
                                                                                                         .rounded_full()
                                                                                                         .bg(rgba(0xffffff22))
-                                                                                                        .text_size(rems(0.95))
                                                                                                         .text_color(rgb(0xf0f8f3))
                                                                                                         .child("Beaten"),
                                                                                                 )
@@ -841,7 +835,6 @@ impl Launcher {
                             .when(target > 0, |d| {
                                 d.child(
                                     div()
-                                        .text_size(rems(0.95))
                                         .text_color(rgb(0xdce6e1))
                                         .child(format!(
                                             "{beaten_count} / {target} ({:.0}%)",
@@ -864,7 +857,6 @@ impl Launcher {
                                     .bg(rgba(0xffffff14))
                                     .hover(|s| s.bg(rgba(0xffffff26)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.95))
                                     .child(format!("{preset} games"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.update_yearly_goal_target(year, Some(preset), cx);
@@ -922,7 +914,6 @@ impl Launcher {
                                     .bg(rgba(0xffffff12))
                                     .hover(|s| s.bg(rgba(0xffffff22)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.95))
                                     .child(if picker_open { "Done" } else { "Mark beaten" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(state) = this.stats_modal.as_mut() {
@@ -940,7 +931,6 @@ impl Launcher {
                                     .bg(rgba(0xffffff12))
                                     .hover(|s| s.bg(rgba(0xff8f8f26)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .child("Clear")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -953,14 +943,6 @@ impl Launcher {
                             .into_any_element()
                     }),
             )
-            .when(target == 0, |d| {
-                d.child(
-                    div()
-                        .text_size(rems(0.95))
-                        .text_color(rgb(0xb4c0ba))
-                        .child("Optional: track how many games you beat this year."),
-                )
-            })
             .when(target > 0, |d| {
                 d.child(
                     div()
@@ -993,7 +975,6 @@ impl Launcher {
                                     .py(rems(0.35))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .text_size(rems(0.95))
                                     .bg(if beaten {
                                         rgba(0xffffff28)
                                     } else {
@@ -1255,7 +1236,6 @@ impl Launcher {
                                                                             .py(rems(0.3))
                                                                             .rounded_full()
                                                                             .cursor_pointer()
-                                                                            .text_size(rems(0.95))
                                                                             .bg(if selected {
                                                                                 rgba(0xffffff28)
                                                                             } else {
@@ -1316,13 +1296,8 @@ impl Launcher {
                                         )
                                         .child(
                                             div()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xb4c0ba))
-                                                .child(format!(
-                                                    "{} / {} · Drag or use ← →",
-                                                    slide + 1,
-                                                    REVIEW_SLIDES
-                                                )),
+                                                .child(format!("{} / {}", slide + 1, REVIEW_SLIDES)),
                                         )
                                         .child(
                                             text_button(
@@ -1379,7 +1354,6 @@ fn stat_tile(label: &'static str, value: String, sub: Option<String>) -> Div {
         .gap(rems(0.2))
         .child(
             div()
-                .text_size(rems(0.95))
                 .text_color(rgb(0xb4c0ba))
                 .child(label),
         )
@@ -1393,7 +1367,6 @@ fn stat_tile(label: &'static str, value: String, sub: Option<String>) -> Div {
         .when_some(sub, |d, text| {
             d.child(
                 div()
-                    .text_size(rems(0.95))
                     .text_color(rgb(0x98a8a0))
                     .child(text),
             )
@@ -1431,7 +1404,6 @@ fn stats_activity_chart(stats: &PeriodStats) -> Div {
                 .when_some(stats.peak_bucket_label.clone(), |d, peak| {
                     d.child(
                         div()
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xb4c0ba))
                             .child(format!("Peak {peak}")),
                     )
@@ -1498,7 +1470,6 @@ fn stats_activity_chart(stats: &PeriodStats) -> Div {
                         .flex_1()
                         .min_w_0()
                         .text_center()
-                        .text_size(rems(0.95))
                         .text_color(if bucket.is_current {
                             rgb(0xf0f8f3)
                         } else {
@@ -1540,7 +1511,6 @@ fn milestones_and_habits_card(stats: &PeriodStats) -> Div {
                 .when_some(habit_line, |d, text| {
                     d.child(
                         div()
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xb4c0ba))
                             .child(text),
                     )
@@ -1558,7 +1528,6 @@ fn milestones_and_habits_card(stats: &PeriodStats) -> Div {
                             .py(rems(0.3))
                             .rounded_full()
                             .bg(rgba(0xffffff18))
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xe8f0ec))
                             .child(m.label.clone())
                     })),
@@ -1568,7 +1537,6 @@ fn milestones_and_habits_card(stats: &PeriodStats) -> Div {
 
 fn review_eyebrow(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(rems(0.95))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(0xb4c0ba))
         .child(text.into())
@@ -1590,7 +1558,6 @@ fn review_slide_overview(review: &YearInReview) -> Div {
         )
         .child(
             div()
-                .text_size(rems(1.1))
                 .text_color(rgb(0xdbe8e1))
                 .whitespace_normal()
                 .child(if review.total_seconds == 0 {
@@ -1696,7 +1663,6 @@ fn review_slide_top_game(
                 )
                 .child(
                     div()
-                        .text_size(rems(1.))
                         .text_color(rgb(0xdbe8e1))
                         .whitespace_normal()
                         .child(if top.session_count > 0 {
@@ -1711,7 +1677,6 @@ fn review_slide_top_game(
                 .when_some(review.longest_session.as_ref(), |d, longest| {
                     d.child(
                         div()
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xb4c0ba))
                             .child(format!(
                                 "Longest single session: {} ({})",
@@ -1903,7 +1868,6 @@ fn review_slide_rhythm(review: &YearInReview) -> Div {
                             div()
                                 .flex_1()
                                 .text_center()
-                                .text_size(rems(0.95))
                                 .text_color(rgb(0xb4c0ba))
                                 .child(b.label.clone())
                         })),
@@ -2028,14 +1992,8 @@ fn review_slide_summary(
             div()
                 .flex()
                 .items_center()
-                .justify_between()
+                .justify_end()
                 .pt(rems(0.25))
-                .child(
-                    div()
-                        .text_size(rems(0.95))
-                        .text_color(rgb(0xb4c0ba))
-                        .child("Save a 1200×675 translucent share card"),
-                )
                 .child(
                     text_button(
                         "export-review-png",
@@ -2071,13 +2029,11 @@ fn review_metric_pill(label: &'static str, value: String) -> Div {
         .gap(rems(0.15))
         .child(
             div()
-                .text_size(rems(0.95))
                 .text_color(rgb(0xb4c0ba))
                 .child(label),
         )
         .child(
             div()
-                .text_size(rems(1.1))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(0xf0f8f3))
                 .truncate()

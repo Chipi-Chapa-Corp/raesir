@@ -296,7 +296,7 @@ impl ModBrowser {
                 true,
             ),
         };
-        modal(30., |panel| {
+        modal(38., |panel| {
             panel
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                     if event.keystroke.key == "enter" {

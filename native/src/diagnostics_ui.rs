@@ -160,7 +160,6 @@ impl Launcher {
                                     .gap(rems(0.25))
                                     .child(
                                         div()
-                                            .text_size(rems(0.95))
                                             .text_color(rgb(0xffcf70))
                                             .whitespace_normal()
                                             .child(finding.summary.clone()),
@@ -168,7 +167,6 @@ impl Launcher {
                                     .when(!finding.detail.is_empty(), |d| {
                                         d.child(
                                             div()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xc8d2cd))
                                                 .whitespace_normal()
                                                 .child(finding.detail.clone()),
@@ -186,7 +184,6 @@ impl Launcher {
                         .p(rems(0.75))
                         .rounded(rems(0.8))
                         .bg(rgba(0x00000066))
-                        .text_size(rems(0.95))
                         .text_color(rgb(0xd4e2da))
                         .whitespace_normal()
                         .child(log_text),
@@ -194,7 +191,6 @@ impl Launcher {
                 .when_some(report.log_path.clone(), |d, path| {
                     d.child(
                         div()
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xb4c0ba))
                             .whitespace_normal()
                             .child(format!("Saved to {}", path.display())),

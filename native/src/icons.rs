@@ -75,6 +75,7 @@ pub fn assets() -> AssetRegistry {
         asset!("wallet", "adwaita/wallet-symbolic.svg"),
         asset!("game-pass", "game-pass.svg"),
         asset!("installed", "adwaita/document-save-symbolic.svg"),
+        asset!("floppy-symbolic", "adwaita/floppy-symbolic.svg"),
         asset!("not-installed", "adwaita/document-save-crossed-symbolic.svg"),
         asset!("edit-copy-symbolic", "adwaita/edit-copy-symbolic.svg"),
         asset!(
@@ -204,10 +205,12 @@ mod tests {
     #[test]
     fn edit_clear_symbolic_asset_is_registered() {
         let registry = assets();
-        let bytes = registry
-            .load("edit-clear-symbolic")
-            .expect("edit-clear-symbolic should be registered");
-        let svg = std::str::from_utf8(&bytes).expect("SVG asset should be UTF-8");
-        assert!(svg.contains("<svg"));
+        for name in ["edit-clear-symbolic", "floppy-symbolic"] {
+            let bytes = registry
+                .load(name)
+                .unwrap_or_else(|| panic!("{name} should be registered"));
+            let svg = std::str::from_utf8(&bytes).expect("SVG asset should be UTF-8");
+            assert!(svg.contains("<svg"));
+        }
     }
 }

@@ -1274,7 +1274,6 @@ impl Launcher {
                                                         .py(rems(0.08))
                                                         .rounded(rems(0.3))
                                                         .bg(rgba(0x000000aa))
-                                                        .text_size(rems(0.95))
                                                         .text_color(rgb(0xdcece4))
                                                         .child(dims),
                                                 )

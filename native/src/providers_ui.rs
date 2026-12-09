@@ -841,7 +841,6 @@ impl Launcher {
                                                         .px(rems(0.55))
                                                         .py(rems(0.15))
                                                         .rounded_full()
-                                                        .text_size(rems(0.95))
                                                         .bg(if status.detected {
                                                             rgba(0xffffff22)
                                                         } else {
@@ -860,7 +859,6 @@ impl Launcher {
                                                             .px(rems(0.55))
                                                             .py(rems(0.15))
                                                             .rounded_full()
-                                                            .text_size(rems(0.95))
                                                             .bg(rgba(0xffffff16))
                                                             .text_color(rgb(0xd7e3dd))
                                                             .child(user),
@@ -895,7 +893,6 @@ impl Launcher {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xb4c0ba))
                                                 .child(path_text),
                                         )
@@ -1282,7 +1279,6 @@ impl Launcher {
                                     .px(rems(0.55))
                                     .py(rems(0.15))
                                     .rounded_full()
-                                    .text_size(rems(0.95))
                                     .bg(if signed_in {
                                         rgba(0xffffff22)
                                     } else {
@@ -1301,7 +1297,6 @@ impl Launcher {
                                         .px(rems(0.55))
                                         .py(rems(0.15))
                                         .rounded_full()
-                                        .text_size(rems(0.95))
                                         .bg(rgba(0xf3ce6822))
                                         .text_color(rgb(0xf3ce68))
                                         .child(pts),
@@ -1320,7 +1315,6 @@ impl Launcher {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xb4c0ba))
                             .child(subtitle),
                     )
@@ -1563,7 +1557,6 @@ impl Launcher {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .child(status_text),
                             ),
@@ -1619,7 +1612,6 @@ impl Launcher {
                                         .px(rems(0.6))
                                         .py(rems(0.2))
                                         .rounded_full()
-                                        .text_size(rems(0.95))
                                         .bg(rgba(0xffffff16))
                                         .text_color(rgb(0xdce6e1))
                                         .child("Detected"),
@@ -1654,7 +1646,6 @@ fn inline_input(
                 .min_w_0()
                 .whitespace_nowrap()
                 .overflow_x_scroll()
-                .text_size(rems(1.0))
                 .line_height(rems(1.5))
                 .caret_color(rgb_to_hsla(rgb(0xf0f8f3)))
                 .selection_color(rgb_to_hsla(rgba(0xffffff40)))

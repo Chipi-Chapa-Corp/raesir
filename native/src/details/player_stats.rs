@@ -531,7 +531,7 @@ impl DetailsPage {
                                 d.child(div().whitespace_nowrap().child(hours(seconds)))
                             })
                             .when_some(last_label, |d, label| {
-                                d.child(muted(label).text_size(rems(0.95)))
+                                d.child(muted(label))
                             }),
                     )
                     .child(icon("next").size(rems(0.95)).text_color(rgb(0xaabdb4)))
@@ -691,7 +691,6 @@ impl DetailsPage {
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xd7e3dd))
                                     .truncate()
                                     .child(title),
@@ -703,7 +702,6 @@ impl DetailsPage {
                                         .py(rems(0.08))
                                         .rounded_full()
                                         .bg(rgba(0xffffff16))
-                                        .text_size(rems(0.75))
                                         .text_color(rgb(0xb4c0ba))
                                         .child("DLC"),
                                 )
@@ -1067,20 +1065,19 @@ impl DetailsPage {
                                             .py(rems(0.4))
                                             .rounded_full()
                                             .cursor_pointer()
-                                            .text_size(rems(0.95))
                                             .bg(if beaten {
-                                                rgba(0x9ff4bc29)
+                                                rgba(0xffffff28)
                                             } else {
                                                 rgba(0xffffff12)
                                             })
                                             .text_color(if beaten {
-                                                rgb(0x9ff4bc)
+                                                rgb(0xf0f8f3)
                                             } else {
                                                 rgb(0xd8e6df)
                                             })
                                             .hover(|s| {
                                                 s.bg(if beaten {
-                                                    rgba(0x9ff4bc38)
+                                                    rgba(0xffffff32)
                                                 } else {
                                                     rgba(0xffffff20)
                                                 })
@@ -1166,7 +1163,6 @@ impl DetailsPage {
                                     .flex_none()
                                     .child(
                                         div()
-                                            .text_size(rems(0.95))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(0xc8dad1))
                                             .child("Recent sessions"),
@@ -1214,7 +1210,6 @@ impl DetailsPage {
                                                         .bg(rgba(0xffffff0c))
                                                         .child(
                                                             div()
-                                                                .text_size(rems(0.95))
                                                                 .text_color(rgb(0xdbe8e1))
                                                                 .child(format_session_timestamp(
                                                                     session.started_at,
@@ -1224,9 +1219,8 @@ impl DetailsPage {
                                                         .child(
                                                             div()
                                                                 .flex_none()
-                                                                .text_size(rems(0.95))
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_color(rgb(0x9ff4bc))
+                                                                .text_color(rgb(0xf0f8f3))
                                                                 .child(format_duration(
                                                                     session.duration_seconds,
                                                                 )),
@@ -1255,13 +1249,11 @@ fn playtime_metric(label: &'static str, value: String, sublabel: Option<String>)
         .gap(rems(0.1))
         .child(
             div()
-                .text_size(rems(0.8))
                 .text_color(rgb(0xaabdb4))
                 .child(label),
         )
         .child(
             div()
-                .text_size(rems(1.1))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(0xf0f8f3))
                 .child(value),
@@ -1269,7 +1261,6 @@ fn playtime_metric(label: &'static str, value: String, sublabel: Option<String>)
         .when_some(sublabel, |d, text| {
             d.child(
                 div()
-                    .text_size(rems(0.75))
                     .text_color(rgb(0x8fa69b))
                     .child(text),
             )
@@ -1320,7 +1311,6 @@ fn playtime_sparkline(history: &GameSessionHistory) -> Div {
                 .justify_between()
                 .child(
                     div()
-                        .text_size(rems(0.9))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(0xc8dad1))
                         .child("Last 14 days"),
@@ -1328,7 +1318,6 @@ fn playtime_sparkline(history: &GameSessionHistory) -> Div {
                 .when_some(peak, |d, text| {
                     d.child(
                         div()
-                            .text_size(rems(0.8))
                             .text_color(rgb(0xaabdb4))
                             .child(text),
                     )
@@ -1382,7 +1371,6 @@ fn playtime_sparkline(history: &GameSessionHistory) -> Div {
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(rems(0.75))
                 .text_color(rgb(0x8fa69b))
                 .child(axis_start)
                 .child(axis_mid)

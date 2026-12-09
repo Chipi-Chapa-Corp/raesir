@@ -155,7 +155,7 @@ impl Launcher {
             .map(|i| i.leftover_count)
             .unwrap_or(0);
 
-        modal(36., |panel| {
+        modal(42., |panel| {
             panel
                 .max_h(relative(0.86))
                 .child(
@@ -333,7 +333,6 @@ impl Launcher {
                                                                 } else {
                                                                     rgba(0xffffff16)
                                                                 })
-                                                                .text_size(rems(0.95))
                                                                 .text_color(if removable {
                                                                     rgb(0xffcf70)
                                                                 } else {
@@ -345,7 +344,6 @@ impl Launcher {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(rems(0.95))
                                                         .text_color(rgb(0xb4c0ba))
                                                         .child(item.subtitle.clone()),
                                                 ),

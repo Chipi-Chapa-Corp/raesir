@@ -337,7 +337,7 @@ impl Launcher {
             });
         let is_error = state.error.is_some();
 
-        modal(32., |panel| {
+        modal(40., |panel| {
             panel
                 .child(
                     div()
@@ -614,7 +614,6 @@ impl Launcher {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(rems(0.95))
                                                     .text_color(rgb(0xb4c0ba))
                                                     .child(meta),
                                             ),
@@ -634,7 +633,6 @@ impl Launcher {
                 .when_some(status_text, |d, line| {
                     d.child(
                         div()
-                            .text_size(rems(0.95))
                             .text_color(if is_error {
                                 rgb(0xffb4b4)
                             } else {

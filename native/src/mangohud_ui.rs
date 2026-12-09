@@ -178,7 +178,7 @@ impl Launcher {
         let font_pct = (cfg.font_scale * 100.0).round() as i32;
         let opacity_pct = (cfg.opacity * 100.0).round() as i32;
 
-        modal(30., |panel| {
+        modal(40., |panel| {
             panel
                 .max_h(relative(0.85))
                 .child(

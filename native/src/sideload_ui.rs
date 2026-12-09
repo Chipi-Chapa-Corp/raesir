@@ -972,7 +972,6 @@ impl Launcher {
                         .gap(rems(0.75))
                         .child(
                             div()
-                                .text_size(rems(0.95))
                                 .text_color(rgb(0xb4c0ba))
                                 .truncate()
                                 .child(format!(
@@ -1102,7 +1101,6 @@ impl Launcher {
                                                     .flex()
                                                     .items_center()
                                                     .gap(rems(0.35))
-                                                    .text_size(rems(0.95))
                                                     .text_color(rgb(0xb4c0ba))
                                                     .child(spinner("detect-emu-spin", 0.95))
                                                     .child("Detecting…"),
@@ -1163,7 +1161,6 @@ impl Launcher {
                                                 .when_some(console_tag, |d, tag| {
                                                     d.child(
                                                         div()
-                                                            .text_size(rems(0.95))
                                                             .text_color(rgb(0xb4c0ba))
                                                             .child(tag),
                                                     )
@@ -1471,7 +1468,6 @@ impl Launcher {
                 .when_some(state.error.clone(), |d, err| {
                     d.child(
                         div()
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xffc4ab))
                             .whitespace_normal()
                             .child(err),
@@ -1487,7 +1483,6 @@ impl Launcher {
                         .child(if show_srm {
                             text_button("import-srm", "Import from SRM")
                                 .bg(rgba(0xffffff12))
-                                .text_size(rems(0.95))
                                 .when(!state.busy, |b| {
                                     b.on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_srm_import(cx);

@@ -53,7 +53,6 @@ pub(crate) fn section_row(label: &'static str, controls: impl IntoElement) -> Di
         .py(rems(0.35))
         .child(
             div()
-                .text_size(rems(0.95))
                 .text_color(rgb(0xd8e6de))
                 .child(label),
         )
@@ -100,13 +99,11 @@ pub(crate) fn memory_estimate_bar(
             .gap(rems(0.1))
             .child(
                 div()
-                    .text_size(rems(0.95))
                     .text_color(rgb(0xb4c0ba))
                     .child(label),
             )
             .child(
                 div()
-                    .text_size(rems(0.95))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(0xf0f8f3))
                     .child(value),
@@ -603,13 +600,11 @@ impl Launcher {
                                         .gap(rems(0.1))
                                         .child(
                                             div()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xd8e6de))
                                                 .child("Save directory"),
                                         )
                                         .child(
                                             div()
-                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xb4c0ba))
                                                 .truncate()
                                                 .child(save_dir_text),
@@ -680,7 +675,6 @@ impl Launcher {
                         .bg(rgba(0xffffff0f))
                         .px(rems(0.9))
                         .py(rems(0.55))
-                        .text_size(rems(0.95))
                         .text_color(rgb(0xb8cbc1))
                         .child(format!(
                             "Trigger: {} · Save clip: {}",

@@ -56,7 +56,6 @@ fn step_row(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(rems(0.88))
         .font_weight(FontWeight::BOLD)
         .bg(match state {
             StepState::Done => rgb(0x9ff4bc).into(),
@@ -159,8 +158,7 @@ fn bios_trail(step: &BiosInstruction) -> Div {
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(rems(0.3))
-        .text_size(rems(0.9));
+        .gap(rems(0.3));
 
     for (idx, segment) in step.path.iter().enumerate() {
         if idx > 0 {
@@ -194,7 +192,6 @@ fn bios_trail(step: &BiosInstruction) -> Div {
                 .rounded_full()
                 .bg(rgba(0x9ff4bc22))
                 .text_color(rgb(0x9ff4bc))
-                .text_size(rems(0.84))
                 .font_weight(FontWeight::MEDIUM)
                 .child(step.value),
         )
@@ -426,7 +423,6 @@ impl Launcher {
                                     |d, summary| {
                                         d.child(
                                             div()
-                                                .text_size(rems(0.92))
                                                 .text_color(rgb(0xaabdb4))
                                                 .child(summary),
                                         )
@@ -454,7 +450,6 @@ impl Launcher {
                             .rounded(rems(0.75))
                             .bg(rgba(0xff6b6b2c))
                             .text_color(rgb(0xffb4b4))
-                            .text_size(rems(0.92))
                             .whitespace_normal()
                             .child(error),
                     )
@@ -467,7 +462,6 @@ impl Launcher {
                             .rounded(rems(0.75))
                             .bg(rgba(0x9ff4bc1c))
                             .text_color(rgb(0x9ff4bc))
-                            .text_size(rems(0.92))
                             .whitespace_normal()
                             .child(note),
                     )
@@ -561,7 +555,6 @@ impl Launcher {
                                                         .child(
                                                             div()
                                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                                .text_size(rems(1.08))
                                                                 .child("Apply kernel boot settings"),
                                                         )
                                                         .when(kernel_applied, |d| {
@@ -571,7 +564,6 @@ impl Launcher {
                                                                     .py(rems(0.1))
                                                                     .rounded_full()
                                                                     .bg(rgba(0x9ff4bc22))
-                                                                    .text_size(rems(0.84))
                                                                     .text_color(rgb(0x9ff4bc))
                                                                     .child("Staged"),
                                                             )
@@ -585,7 +577,6 @@ impl Launcher {
                                                             .rounded(rems(0.85))
                                                             .bg(rgba(0x00000042))
                                                             .font_family("monospace")
-                                                            .text_size(rems(0.86))
                                                             .line_height(rems(1.4))
                                                             .text_color(rgb(0xdce8e1))
                                                             .whitespace_normal()
@@ -595,7 +586,6 @@ impl Launcher {
                                                 .when(kernel_applied, |d| {
                                                     d.child(
                                                         div()
-                                                            .text_size(rems(0.92))
                                                             .text_color(rgb(0xaabdb4))
                                                             .whitespace_normal()
                                                             .child(format!(
@@ -703,13 +693,11 @@ impl Launcher {
                                                         .flex()
                                                         .items_center()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_size(rems(1.08))
                                                         .child(title),
                                                 )
                                                 .when(!to_bios, |d| {
                                                     d.child(
                                                         div()
-                                                            .text_size(rems(0.95))
                                                             .text_color(rgb(0xaabdb4))
                                                             .whitespace_normal()
                                                             .child("Restart your PC so the new kernel boot settings take effect."),
@@ -790,7 +778,6 @@ impl Launcher {
                                                         .flex()
                                                         .items_center()
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_size(rems(1.08))
                                                         .child("Kernel requirements"),
                                                 )
                                                 .children(feature_checks.iter().map(|check| {
@@ -799,7 +786,6 @@ impl Launcher {
                                                         .py(rems(0.7))
                                                         .rounded(rems(0.9))
                                                         .bg(rgba(0xffffff0d))
-                                                        .text_size(rems(0.92))
                                                         .text_color(rgb(0xaabdb4))
                                                         .whitespace_normal()
                                                         .child(format!(

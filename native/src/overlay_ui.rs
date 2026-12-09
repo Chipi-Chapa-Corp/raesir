@@ -202,7 +202,6 @@ impl OverlayCapsule {
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(rems(0.98))
                             .child(title),
                     ),
             )
@@ -221,7 +220,6 @@ impl OverlayCapsule {
                         .bg(rgba(0xffffff14))
                         .px(rems(0.6))
                         .py(rems(0.22))
-                        .text_size(rems(0.95))
                         .text_color(if bat.percent <= 20 && !bat.charging {
                             rgb(0xffa7a7)
                         } else {
@@ -380,8 +378,7 @@ impl OverlayCapsule {
                                     .state(self.note_input.downgrade())
                                     .placeholder("Quick note for this game…")
                                     .placeholder_color(rgb(0x9fb3a8))
-                                    .caret_color(rgb_to_hsla(rgb(0xf0f8f3)))
-                                    .text_size(rems(0.95)),
+                                    .caret_color(rgb_to_hsla(rgb(0xf0f8f3))),
                             ),
                     )
                     .child(chip_button("ov-save-note", "Note", false).on_click(
@@ -526,7 +523,6 @@ impl OverlayCapsule {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(rems(0.95))
                             .text_color(if app.is_game {
                                 rgb(0xf0f8f3)
                             } else {
@@ -619,7 +615,6 @@ impl OverlayCapsule {
                             d.child(
                                 div()
                                     .truncate()
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .child(player.artist.clone()),
                             )
@@ -841,7 +836,6 @@ impl OverlayCapsule {
                                 d.child(
                                     div()
                                         .truncate()
-                                        .text_size(rems(0.95))
                                         .text_color(rgb(0xb4c0ba))
                                         .child(desc.to_owned()),
                                 )
@@ -854,7 +848,6 @@ impl OverlayCapsule {
                             .into_any_element()
                     } else {
                         div()
-                            .text_size(rems(0.95))
                             .text_color(rgb(0xb4c0ba))
                             .child(format!("{pct}%"))
                             .into_any_element()
@@ -1003,7 +996,6 @@ impl Render for OverlayToastView {
                                 d.child(
                                     div()
                                         .truncate()
-                                        .text_size(rems(0.95))
                                         .text_color(rgb(0xb4c0ba))
                                         .child(sub),
                                 )

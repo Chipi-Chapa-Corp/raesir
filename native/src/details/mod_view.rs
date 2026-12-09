@@ -520,7 +520,6 @@ impl DetailsPage {
                                 .id(("mod-compat-note", card_id))
                                 .w_full()
                                 .px(rems(0.35))
-                                .text_size(rems(0.9))
                                 .line_height(rems(1.3))
                                 .text_color(rgb(0xa9b5b0))
                                 .whitespace_normal()

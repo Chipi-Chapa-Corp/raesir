@@ -220,7 +220,6 @@ impl ModBrowser {
                         .when_some(subtitle, |d, subtitle| {
                             d.child(
                                 div()
-                                    .text_size(rems(1.))
                                     .text_color(rgb(0xaabdb4))
                                     .child(subtitle),
                             )
@@ -253,7 +252,6 @@ impl ModBrowser {
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(rems(0.95))
                                                     .text_color(rgb(0xaabdb4))
                                                     .child(pick_hint(pick)),
                                             ),
@@ -290,7 +288,6 @@ impl ModBrowser {
                                                     d.child(
                                                         div()
                                                             .flex_none()
-                                                            .text_size(rems(0.9))
                                                             .text_color(rgb(0xaabdb4))
                                                             .child(tag),
                                                     )
@@ -339,7 +336,6 @@ impl ModBrowser {
                                 .when(!choice.description.is_empty(), |d| {
                                     d.child(
                                         div()
-                                            .text_size(rems(1.))
                                             .whitespace_normal()
                                             .child(choice.description.clone()),
                                     )

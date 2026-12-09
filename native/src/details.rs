@@ -2245,11 +2245,11 @@ impl DetailsPage {
         }
         let saves_owner = self.owner.clone();
         let saves_key = self.game.key.clone();
-        let show_saves =
-            raesir_backend::catalog::local(&self.game.installations) || self.game.in_library;
+        let show_saves = self.backend.save_settings().enabled
+            && (raesir_backend::catalog::local(&self.game.installations) || self.game.in_library);
         if show_saves {
             actions = actions.child(
-                action_button("details-saves", "installed", "Saves…")
+                action_button("details-saves", "floppy-symbolic", "Saves…")
                     .size(rems(3.3))
                     .on_click(move |_, _, cx| {
                         saves_owner
@@ -2371,7 +2371,6 @@ impl DetailsPage {
             .when_some(action_error, |d, error| {
                 d.child(
                     div()
-                        .text_size(rems(0.95))
                         .text_color(rgb(0xe6c58d))
                         .whitespace_normal()
                         .child(error),
@@ -2698,20 +2697,18 @@ impl DetailsPage {
                                             .when_some(discount, |d, pct| {
                                                 d.child(
                                                     div()
-                                                        .px(rems(0.45))
+                                                        .px(rems(0.5))
                                                         .py(rems(0.18))
                                                         .rounded_full()
-                                                        .bg(rgba(0x9ff4bc28))
-                                                        .text_size(rems(0.9))
+                                                        .bg(rgba(0xffffff1a))
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0x9ff4bc))
+                                                        .text_color(rgb(0xf0f8f3))
                                                         .child(pct),
                                                 )
                                             })
                                             .when_some(original, |d, orig| {
                                                 d.child(
                                                     div()
-                                                        .text_size(rems(0.95))
                                                         .text_color(rgb(0x9fb2a8))
                                                         .line_through()
                                                         .child(orig),
@@ -2719,7 +2716,6 @@ impl DetailsPage {
                                             })
                                             .child(
                                                 div()
-                                                    .text_size(rems(1.0))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(0xf0f8f3))
                                                     .child(current),

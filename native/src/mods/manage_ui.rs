@@ -15,7 +15,6 @@ impl Render for DragPreview {
         pill()
             .px(rems(0.9))
             .py(rems(0.45))
-            .text_size(rems(0.95))
             .shadow_lg()
             .child(self.0.clone())
     }
@@ -113,7 +112,6 @@ impl ModBrowser {
             .cursor_pointer()
             .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
             .hover(|s| s.bg(rgba(0x303030cc)))
-            .text_size(rems(0.95))
             .text_color(rgb(0xffd89b))
             .child(format!("Overwrite ({count})"))
             .child(icon("expand").size(rems(1.)))
@@ -178,7 +176,6 @@ impl ModBrowser {
                 div()
                     .px(rems(0.75))
                     .py(rems(0.35))
-                    .text_size(rems(0.95))
                     .text_color(rgb(0xb4c0ba))
                     .child(summary_text),
             )
@@ -287,7 +284,6 @@ impl ModBrowser {
                 .px(rems(0.8))
                 .gap(rems(0.6))
                 .cursor_pointer()
-                .text_size(rems(0.95))
                 .child(label)
                 .child(switch_pill(enabled))
                 .tooltip(|_, cx| {
@@ -440,7 +436,6 @@ impl ModBrowser {
                 .py(rems(0.2))
                 .rounded_full()
                 .cursor_pointer()
-                .text_size(rems(0.95))
                 .font_weight(FontWeight::MEDIUM)
                 .bg(if overridden {
                     rgba(0x4a3310d9)
@@ -505,7 +500,6 @@ impl ModBrowser {
                         .when(!subtitle.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .whitespace_normal()
                                     .child(subtitle),
@@ -545,7 +539,6 @@ impl ModBrowser {
                                         .flex()
                                         .flex_wrap()
                                         .gap(rems(0.6))
-                                        .text_size(rems(0.95))
                                         .child(
                                             div()
                                                 .text_color(rgb(0xf0f8f3))
@@ -631,7 +624,6 @@ impl ModBrowser {
                                 div()
                                     .w(rems(2.4))
                                     .flex_none()
-                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .child(format!("#{}", idx + 1)),
                             )
@@ -658,7 +650,6 @@ impl ModBrowser {
                                                         .py(rems(0.1))
                                                         .rounded_full()
                                                         .bg(rgba(0xffffff1a))
-                                                        .text_size(rems(0.95))
                                                         .text_color(rgb(0xdce6e1))
                                                         .child("Master"),
                                                 )
@@ -666,7 +657,6 @@ impl ModBrowser {
                                     )
                                     .child(
                                         div()
-                                            .text_size(rems(0.95))
                                             .text_color(rgb(0xb4c0ba))
                                             .child(entry.mod_name.clone()),
                                     ),

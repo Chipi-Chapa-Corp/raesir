@@ -469,11 +469,10 @@ impl Launcher {
                             .child(div().min_w_0().flex().flex_col().gap(rems(0.15)).py(rems(0.35))
                                 .child(div().text_size(rems(1.125)).child(title))
                                 .when_some(metadata, |d, text| d.child(
-                                    div().text_size(rems(0.95)).text_color(rgb(0xb2c7bc)).whitespace_normal().child(text)
+                                    div().text_color(rgb(0xb2c7bc)).whitespace_normal().child(text)
                                 ))
                                 .when_some(failure, |d, error| d.child(
                                     div().id(format!("mount-failure-{}", volume.device))
-                                        .text_size(rems(0.95))
                                         .text_color(rgb(0xffcf70))
                                         .aria_description(error.clone())
                                         .child("Automatic mount failed")
@@ -877,7 +876,6 @@ impl Launcher {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(rems(0.95))
                                 .text_color(rgb(0xd8c39b))
                                 .whitespace_normal()
                                 .child(wrap_warning_paths(&warning))
@@ -928,7 +926,9 @@ impl Launcher {
             (
                 "saves",
                 "Saves…",
-                self.library_scope() != 2 && (local || game.source.in_library),
+                self.backend.save_settings().enabled
+                    && self.library_scope() != 2
+                    && (local || game.source.in_library),
             ),
             (
                 "move",
