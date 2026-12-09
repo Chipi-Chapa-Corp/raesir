@@ -8,13 +8,16 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
+#[cfg(target_os = "linux")]
+use raesir_backend::overlay::linux_tools::{
+    FPS_LIMIT_PRESETS, MangoHudOverride, set_live_fps_limit, set_mangohud_override,
+};
 use raesir_backend::{
     model::LibraryGame,
     overlay::{
         audio::{self, AudioState},
         config::OverlayEdge,
         controller::{ConnectedController, InputWatcher, read_batteries},
-        linux_tools::{FPS_LIMIT_PRESETS, MangoHudOverride, set_live_fps_limit, set_mangohud_override},
         media::{self, MediaCommand, MediaPlayer},
         state::{
             GamepadButton, InputOptions, OverlayEvent, OverlayToast, ToastKind, ToastQueue,
@@ -389,7 +392,7 @@ impl OverlayCapsule {
         let audio_card = self.render_audio_card(cx);
         let media_card = self.render_media_card(cx);
 
-        let mut stack = div()
+        let stack = div()
             .flex()
             .flex_col()
             .gap(rems(0.65))
@@ -398,9 +401,7 @@ impl OverlayCapsule {
             .when_some(media_card, |d, card| d.child(card));
 
         #[cfg(target_os = "linux")]
-        {
-            stack = stack.child(self.render_linux_perf_card(cx));
-        }
+        let stack = stack.child(self.render_linux_perf_card(cx));
 
         stack
     }
@@ -1121,7 +1122,7 @@ fn configure_windows_overlay_window(window: &Window, interactive: bool) {
         SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT,
     };
-    let Ok(handle) = window.window_handle() else {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
     let RawWindowHandle::Win32(win32) = handle.as_raw() else {
