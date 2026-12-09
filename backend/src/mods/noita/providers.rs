@@ -348,6 +348,6 @@ fn recipe_package(recipe: &recipes::Recipe) -> Package {
         downloads: 0,
         deprecated: false,
         categories: recipe.categories.clone(),
-        source: "Raesir catalog".into(),
+        source: "Raesir".into(),
     }
 }

@@ -457,7 +457,12 @@ impl Manager {
         } else {
             None
         };
-        let thunder = if noita.is_none() {
+        let sneakout = if sneakout::matches(game) {
+            Some(self.sneakout_update_plan(source, refreshed)?)
+        } else {
+            None
+        };
+        let thunder = if noita.is_none() && sneakout.is_none() {
             let before = modlist::read(source).map_err(|e| e.to_string())?;
             if !before.iter().any(|m| m.online_source) {
                 return Ok((Vec::new(), Vec::new()));
@@ -525,6 +530,9 @@ impl Manager {
                 .collect();
             return Ok((Vec::new(), manual));
         }
+        if sneakout.as_ref().is_some_and(|p| p.is_empty()) {
+            return Ok((Vec::new(), Vec::new()));
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err("Deferred: Application is closing".into());
         }
@@ -547,6 +555,8 @@ impl Manager {
                     .map(|(package, message)| ProfileIssue::manual(package, message))
                     .collect(),
             )
+        } else if let Some(plan) = sneakout {
+            (plan.apply(self, pending.path(), cancel)?, Vec::new())
         } else {
             let (index, desired, skipped) = thunder.unwrap();
             (

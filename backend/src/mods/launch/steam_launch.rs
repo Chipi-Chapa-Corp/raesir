@@ -43,12 +43,12 @@ impl Manager {
             return Err("This profile has no enabled mods".into());
         }
         let profile_path = if mode == LaunchMode::Vanilla {
-            game_dir.as_path()
+            game_dir.clone()
         } else {
-            profile.map_or(game_dir.as_path(), |p| p.path.as_path())
+            profile.map_or_else(|| game_dir.clone(), |p| p.path.clone())
         };
         let revision_lease = if mode == LaunchMode::Modded {
-            Some(self.revision_lease(profile_path)?)
+            Some(self.revision_lease(&profile_path)?)
         } else {
             None
         };
@@ -56,7 +56,7 @@ impl Manager {
             let staged = self.stage_dir(&game_dir);
             restore_session(&staged)?;
             if mode == LaunchMode::Modded {
-                self.stage_deadlock(profile_path, &game_dir, &staged)?;
+                self.stage_deadlock(&profile_path, &game_dir, &staged)?;
             }
             let result = crate::actions::launch_with_args(report, &game.key, extra_args);
             if let Err(error) = result {
@@ -64,6 +64,46 @@ impl Manager {
                 return Err(error);
             }
             return Ok(self.monitor_steam_launch(game_dir, staged, lease, revision_lease, None, None));
+        }
+        if sneakout::matches(game) {
+            let exe = game_dir.join(sneakout::EXECUTABLE);
+            if !exe.is_file() {
+                return Err(format!("Missing {}", sneakout::EXECUTABLE));
+            }
+            let runtime = if cfg!(target_os = "linux") {
+                Runtime::Proton
+            } else {
+                Runtime::Native
+            };
+            let mut args = Self::sneakout_launch_args(&game_dir, runtime, mode, extra_args);
+            if cfg!(target_os = "linux") {
+                args.push(format!("--raesir-program={}", exe.display()));
+                args.push("--raesir-proton".into());
+                if mode == LaunchMode::Modded {
+                    args.push("--raesir-dll=winhttp=n,b".into());
+                    args.push("--raesir-no-xim".into());
+                }
+            }
+            let staged = self.stage_dir(&game_dir);
+            restore_session(&staged)?;
+            let overlay_guard = if mode == LaunchMode::Modded {
+                self.stage_or_overlay_sneakout(&profile_path, &game_dir, runtime, &staged)?
+            } else {
+                None
+            };
+            return self.finish_steam_launch(
+                report,
+                game,
+                &root,
+                appid,
+                &profile_path,
+                game_dir,
+                staged,
+                &args,
+                lease,
+                revision_lease,
+                overlay_guard,
+            );
         }
         let schema = ECOSYSTEM
             .game(slug)
@@ -86,7 +126,7 @@ impl Manager {
             mode,
         )
         .with_extra_args(extra_args.to_vec());
-        let plan = loader_plan(profile_path, slug, &context)?;
+        let plan = loader_plan(&profile_path, slug, &context)?;
         let mut args = plan.args;
         if cfg!(target_os = "linux") {
             args.push(format!("--raesir-program={}", exe.display()));
@@ -97,7 +137,7 @@ impl Manager {
         let mut detected_dlls = Vec::new();
         if mode == LaunchMode::Modded {
             let exe_dirs = dll_overrides::exe_dirs(&game_dir);
-            detected_dlls = dll_overrides::detect_proxy_dlls(&[profile_path], &exe_dirs);
+            detected_dlls = dll_overrides::detect_proxy_dlls(&[&profile_path], &exe_dirs);
         }
         let existing_dll = plan
             .env
@@ -126,21 +166,51 @@ impl Manager {
         let staged = self.stage_dir(&game_dir);
         restore_session(&staged)?;
         let overlay_guard = if mode == LaunchMode::Modded {
-            self.stage_or_overlay(game, profile_path, &game_dir, &context, &staged)?
+            self.stage_or_overlay(game, &profile_path, &game_dir, &context, &staged)?
         } else {
             None
         };
+        self.finish_steam_launch(
+            report,
+            game,
+            &root,
+            appid,
+            &profile_path,
+            game_dir,
+            staged,
+            &args,
+            lease,
+            revision_lease,
+            overlay_guard,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_steam_launch(
+        &self,
+        report: &Report,
+        game: &LibraryGame,
+        root: &Path,
+        appid: u32,
+        profile_path: &Path,
+        game_dir: PathBuf,
+        staged: PathBuf,
+        args: &[String],
+        lease: GameLease,
+        revision_lease: Option<GameLease>,
+        overlay_guard: Option<overlay::OverlayMount>,
+    ) -> Result<LaunchTask, String> {
         fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
         let result = if cfg!(target_os = "linux") {
             (|| {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                crate::client_control::ensure_steam_ready(&root, appid, &game_dir)?;
+                crate::client_control::ensure_steam_ready(root, appid, &game_dir)?;
                 let wrapper = root.join("raesir/wrappers/launch.sh");
                 write_wrapper(&wrapper)?;
-                let original = steam::call(&root, Request::Read { appid })?;
+                let original = steam::call(root, Request::Read { appid })?;
                 let installed = wrap_options(original.as_deref().unwrap_or(""), &wrapper)?;
                 let session = SteamSession {
-                    root: root.clone(),
+                    root: root.to_path_buf(),
                     appid,
                     original: original.clone(),
                     installed: installed.clone(),
@@ -149,18 +219,18 @@ impl Manager {
                 };
                 crate::storage::write_json(&staged.join("steam.json"), &session)?;
                 steam::call(
-                    &root,
+                    root,
                     Request::Set {
                         appid,
                         expected: original,
                         value: Some(installed),
                     },
                 )?;
-                steam::launch_app(&root, appid, &args, None, false)?;
+                steam::launch_app(root, appid, args, None, false)?;
                 Ok::<_, String>(())
             })()
         } else {
-            crate::actions::launch_with_args(report, &game.key, &args).map(|_| ())
+            crate::actions::launch_with_args(report, &game.key, args).map(|_| ())
         };
         if let Err(error) = result {
             drop(overlay_guard);
@@ -364,6 +434,10 @@ while [ "$RAESIR_REMAINING" -gt 0 ]; do
       WINEDLLOVERRIDES="${RAESIR_ARGUMENT#--raesir-dll=}${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
       export WINEDLLOVERRIDES
       ;;
+    --raesir-no-xim)
+      XMODIFIERS="@im=none"
+      export XMODIFIERS
+      ;;
     --raesir-env=*)
       RAESIR_ENV="${RAESIR_ARGUMENT#--raesir-env=}"
       [ -f "$RAESIR_ENV" ] || exit 78
@@ -445,6 +519,10 @@ while [ "$RAESIR_REMAINING" -gt 0 ]; do
     --raesir-dll=*)
       WINEDLLOVERRIDES="${RAESIR_ARGUMENT#--raesir-dll=}${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
       export WINEDLLOVERRIDES
+      ;;
+    --raesir-no-xim)
+      XMODIFIERS="@im=none"
+      export XMODIFIERS
       ;;
     *) set -- "$@" "$RAESIR_ARGUMENT" ;;
   esac

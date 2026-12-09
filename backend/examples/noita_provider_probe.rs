@@ -41,7 +41,7 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    for source in ["Raesir catalog", "ModWorkshop", "Nexus Mods"] {
+    for source in ["Raesir", "ModWorkshop", "Nexus Mods"] {
         println!(
             "{source}: {}",
             snapshot

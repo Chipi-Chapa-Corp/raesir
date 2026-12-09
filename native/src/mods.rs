@@ -73,6 +73,7 @@ impl Row {
 
 pub(crate) fn related_mod_source(id: &str) -> &'static str {
     match id.split_once(':').map(|(source, _)| source) {
+        Some("raesir" | "recipe") => "Raesir",
         Some("nexus") => "Nexus Mods",
         Some("workshop") => "Steam Workshop",
         Some("modworkshop") => "ModWorkshop",
@@ -693,7 +694,7 @@ impl ModBrowser {
         match id.split_once(':') {
             Some(("gamebanana", _)) => mods::check_gamebanana_install(&self.game),
             Some(("workshop", _)) => mods::check_workshop_management(&self.game),
-            Some(("recipe", _)) => Ok(()),
+            Some(("raesir" | "recipe", _)) => Ok(()),
             Some(("nexus" | "modworkshop", _)) if mods::has_managed_nexus(&self.game) => Ok(()),
             Some(("nexus", _)) => {
                 mods::check_modde_install(&self.game)?;
@@ -1227,8 +1228,8 @@ impl ModBrowser {
                     "GameBanana",
                     Some(format!("https://gamebanana.com/{kind}/{id}")),
                 )
-            } else if m.id.starts_with("recipe:") {
-                ("Raesir catalog", None)
+            } else if m.id.starts_with("raesir:") || m.id.starts_with("recipe:") {
+                ("Raesir", None)
             } else if m.local {
                 ("Local", None)
             } else if let Some(rest) = m.id.strip_prefix("hexium:") {
@@ -1968,7 +1969,8 @@ impl ModBrowser {
     }
 
     fn source_filters(&self, cx: &mut Context<Self>) -> Div {
-        const SOURCES: [&str; 6] = [
+        const SOURCES: [&str; 7] = [
+            "Raesir",
             "Nexus Mods",
             "GameBanana",
             "Steam Workshop",

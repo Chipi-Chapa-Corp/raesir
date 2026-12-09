@@ -11,6 +11,10 @@ pub fn assets() -> AssetRegistry {
         };
     }
     [
+        (
+            "source-raesir",
+            Cow::Borrowed(include_bytes!("../../build/icon.png").as_slice()),
+        ),
         asset!("source-gamebanana", "mod-sources/gamebanana.png"),
         asset!("source-hexium", "mod-sources/hexium.png"),
         asset!("source-nexus", "mod-sources/nexus.png"),
@@ -148,6 +152,7 @@ pub fn icon(name: &'static str) -> Svg {
 
 pub fn mod_source_icon(source: &str) -> AnyElement {
     let asset = match source {
+        "Raesir" => "source-raesir",
         "GameBanana" => "source-gamebanana",
         "Hexium" => "source-hexium",
         "Nexus Mods" => "source-nexus",

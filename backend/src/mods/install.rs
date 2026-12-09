@@ -17,6 +17,9 @@ impl Manager {
         {
             return self.uninstall_deadlock(game, package);
         }
+        if sneakout::matches(game) {
+            return self.uninstall_sneakout(game, package);
+        }
         if recipes::for_game(game).is_some() {
             return self.noita_uninstall(game, package);
         }
@@ -62,6 +65,9 @@ impl Manager {
     pub fn install(&self, game: &LibraryGame, package: &str) -> Result<Snapshot, String> {
         if deadlock::matches(game) && package.starts_with("gamebanana:") {
             return self.install_deadlock(game, package, || false);
+        }
+        if sneakout::matches(game) {
+            return self.install_sneakout(game, package);
         }
         if recipes::for_game(game).is_some() {
             return self.noita_install(game, package);

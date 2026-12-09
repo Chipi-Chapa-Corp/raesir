@@ -99,6 +99,8 @@ impl Manager {
                     super::noita::installed(&path).unwrap_or_default()
                 } else if community == deadlock::DOMAIN {
                     deadlock::installed(&path).unwrap_or_default()
+                } else if community == sneakout::DOMAIN {
+                    sneakout::installed(&path).unwrap_or_default()
                 } else if community == stardew::DOMAIN {
                     stardew::installed(&path).unwrap_or_default()
                 } else {

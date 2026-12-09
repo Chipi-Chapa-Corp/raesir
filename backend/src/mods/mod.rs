@@ -39,6 +39,7 @@ mod profiles;
 mod providers;
 pub mod recipes;
 mod requirements;
+mod sneakout;
 mod stardew;
 pub(crate) mod steam;
 mod updates;
@@ -287,6 +288,9 @@ pub fn community(game: &LibraryGame) -> Option<&'static str> {
     }
     if deadlock::matches(game) {
         return Some(deadlock::DOMAIN);
+    }
+    if sneakout::matches(game) {
+        return Some(sneakout::DOMAIN);
     }
     if let Some(recipe) = recipes::for_game(game) {
         return Some(&recipe.id);
@@ -617,6 +621,9 @@ impl Manager {
             (self.stardew_profile_packages()?, Vec::new(), None)
         } else if deadlock::matches(game) {
             (Arc::default(), Vec::new(), None)
+        } else if sneakout::matches(game) {
+            let (packages, warnings) = self.sneakout_catalog(game, refresh)?;
+            (packages, warnings, None)
         } else {
             let (ts_packages, mut warnings) =
                 if let Some(packages) = self.cached_thunderstore_packages(community, refresh) {

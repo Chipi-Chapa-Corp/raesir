@@ -27,6 +27,9 @@ impl Manager {
         if stardew::matches(game) {
             return self.stardew_details(game, id);
         }
+        if sneakout::matches(game) {
+            return self.sneakout_details(game, id);
+        }
         let slug = community(game).ok_or("Thunderstore does not list this game")?;
         let (index, _) = self.catalog(slug, false)?;
         let package = index

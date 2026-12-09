@@ -191,6 +191,15 @@ impl Manager {
         if recipes::for_game(game).is_some() || stardew::matches(game) || deadlock::matches(game) {
             return Ok(Vec::new());
         }
+        if sneakout::matches(game) {
+            let has_doorstop = local_game_folder(game)
+                .is_some_and(|dir| dir.join(".doorstop_version").is_file());
+            return Ok(if has_doorstop {
+                vec!["--doorstop-enabled".into(), "false".into()]
+            } else {
+                Vec::new()
+            });
+        }
         let Some(slug) = community(game) else {
             return Ok(Vec::new());
         };
@@ -894,7 +903,7 @@ fn restore(root: &Path) -> Result<(), String> {
     }
 }
 
-fn disable_doorstop(text: &str) -> String {
+pub(super) fn disable_doorstop(text: &str) -> String {
     text.lines()
         .map(|line| {
             if line
