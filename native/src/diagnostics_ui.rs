@@ -80,8 +80,8 @@ impl Launcher {
                             if fixing { "Fixing…" } else { "Fix & retry" },
                         )
                         .when(!fixing, |btn| {
-                            btn.bg(rgba(0x9ff4bc2e))
-                                .text_color(rgb(0x9ff4bc))
+                            btn.bg(rgba(0xffffff24))
+                                .text_color(rgb(0xf0f8f3))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.apply_diagnostic_fix_and_retry(
                                         report_for_fix.clone(),
@@ -168,7 +168,7 @@ impl Launcher {
                                     .when(!finding.detail.is_empty(), |d| {
                                         d.child(
                                             div()
-                                                .text_size(rems(0.84))
+                                                .text_size(rems(0.95))
                                                 .text_color(rgb(0xc8d2cd))
                                                 .whitespace_normal()
                                                 .child(finding.detail.clone()),
@@ -186,7 +186,7 @@ impl Launcher {
                         .p(rems(0.75))
                         .rounded(rems(0.8))
                         .bg(rgba(0x00000066))
-                        .text_size(rems(0.85))
+                        .text_size(rems(0.95))
                         .text_color(rgb(0xd4e2da))
                         .whitespace_normal()
                         .child(log_text),
@@ -194,8 +194,8 @@ impl Launcher {
                 .when_some(report.log_path.clone(), |d, path| {
                     d.child(
                         div()
-                            .text_size(rems(0.8))
-                            .text_color(rgb(0x9fb2a8))
+                            .text_size(rems(0.95))
+                            .text_color(rgb(0xb4c0ba))
                             .whitespace_normal()
                             .child(format!("Saved to {}", path.display())),
                     )
@@ -205,8 +205,8 @@ impl Launcher {
                         .when_some(primary_fix, |d, fix| {
                             d.child(
                                 text_button("diagnostic-modal-fix", fix.label())
-                                    .bg(rgba(0x9ff4bc28))
-                                    .text_color(rgb(0x9ff4bc))
+                                    .bg(rgba(0xffffff24))
+                                    .text_color(rgb(0xf0f8f3))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_diagnostic_fix_and_retry(
                                             report_for_fix.clone(),

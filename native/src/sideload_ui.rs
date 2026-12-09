@@ -1,7 +1,7 @@
 use crate::{
     Launcher,
     header::{button, button_tooltip, spinner},
-    views::{dialog_actions, modal, text_button},
+    views::{choice_chip, dialog_actions, modal, text_button},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -73,13 +73,16 @@ fn input_field(
         .id(box_id)
         .flex_1()
         .min_w_0()
-        .rounded(rems(0.75))
-        .px(rems(0.75))
-        .py(rems(0.35))
+        .min_h(rems(2.65))
+        .flex()
+        .items_center()
+        .rounded(rems(0.7))
+        .px(rems(0.85))
+        .py(rems(0.5))
         .bg(if active {
             rgba(0xffffff20)
         } else {
-            rgba(0xffffff10)
+            rgba(0xffffff12)
         })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             window.focus(&focus, cx);
@@ -96,7 +99,6 @@ fn input_field(
                 .min_w_0()
                 .whitespace_nowrap()
                 .overflow_x_scroll()
-                .text_size(rems(1.05))
                 .line_height(rems(1.5))
                 .text_color(rgb(0xf0f8f3)),
         )
@@ -104,8 +106,7 @@ fn input_field(
 
 fn field_label(label: &'static str) -> Div {
     div()
-        .text_size(rems(0.92))
-        .text_color(rgb(0xb4c6bd))
+        .text_color(rgb(0xc8d2cd))
         .child(label)
 }
 
@@ -266,7 +267,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn select_emulator_in_modal(&mut self, def_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn select_emulator_in_modal(&mut self, def_id: &str, cx: &mut Context<Self>) {
         let Some(modal) = &mut self.sideload_modal else {
             return;
         };
@@ -971,8 +972,8 @@ impl Launcher {
                         .gap(rems(0.75))
                         .child(
                             div()
-                                .text_size(rems(0.92))
-                                .text_color(rgb(0xa4b8ae))
+                                .text_size(rems(0.95))
+                                .text_color(rgb(0xb4c0ba))
                                 .truncate()
                                 .child(format!(
                                     "{} · {} — {}",
@@ -1101,9 +1102,9 @@ impl Launcher {
                                                     .flex()
                                                     .items_center()
                                                     .gap(rems(0.35))
-                                                    .text_size(rems(0.88))
-                                                    .text_color(rgb(0x9cb0a6))
-                                                    .child(spinner("detect-emu-spin", 0.9))
+                                                    .text_size(rems(0.95))
+                                                    .text_color(rgb(0xb4c0ba))
+                                                    .child(spinner("detect-emu-spin", 0.95))
                                                     .child("Detecting…"),
                                             )
                                         }),
@@ -1112,7 +1113,7 @@ impl Launcher {
                                     div()
                                         .flex()
                                         .flex_wrap()
-                                        .gap(rems(0.35))
+                                        .gap(rems(0.4))
                                         .children(definitions().iter().enumerate().map(|(i, def)| {
                                             let selected = state.selected_emulator == def.id;
                                             let installed = state
@@ -1133,16 +1134,15 @@ impl Launcher {
                                                 .id(("emu-chip", i))
                                                 .flex()
                                                 .items_center()
-                                                .gap(rems(0.35))
-                                                .px(rems(0.65))
-                                                .py(rems(0.35))
+                                                .gap(rems(0.4))
+                                                .px(rems(0.75))
+                                                .py(rems(0.4))
                                                 .rounded_full()
                                                 .cursor_pointer()
-                                                .text_size(rems(0.95))
                                                 .bg(if selected {
-                                                    rgba(0x9ff4bc2e)
+                                                    rgba(0xffffff28)
                                                 } else {
-                                                    rgba(0xffffff10)
+                                                    rgba(0xffffff12)
                                                 })
                                                 .hover(|s| s.bg(rgba(0xffffff22)))
                                                 .when(installed, |d| {
@@ -1150,7 +1150,7 @@ impl Launcher {
                                                         div()
                                                             .size(rems(0.45))
                                                             .rounded_full()
-                                                            .bg(rgb(0x9ff4bc)),
+                                                            .bg(rgb(0xf0f8f3)),
                                                     )
                                                 })
                                                 .child(
@@ -1163,8 +1163,8 @@ impl Launcher {
                                                 .when_some(console_tag, |d, tag| {
                                                     d.child(
                                                         div()
-                                                            .text_size(rems(0.82))
-                                                            .text_color(rgb(0x9cb0a6))
+                                                            .text_size(rems(0.95))
+                                                            .text_color(rgb(0xb4c0ba))
                                                             .child(tag),
                                                     )
                                                 })
@@ -1179,27 +1179,70 @@ impl Launcher {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(rems(0.35))
+                                    .gap(rems(0.4))
                                     .child(field_label("Console:"))
                                     .children(profiles.iter().enumerate().map(|(i, p)| {
                                         let active = state.selected_profile == p.id;
                                         let pid = p.id;
-                                        text_button(("emu-profile", i), p.name)
-                                            .py(rems(0.3))
-                                            .px(rems(0.65))
-                                            .rounded_full()
-                                            .text_size(rems(0.92))
-                                            .bg(if active {
-                                                rgba(0x9ff4bc28)
-                                            } else {
-                                                rgba(0xffffff10)
-                                            })
+                                        choice_chip(("emu-profile", i), p.name, active)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.select_profile_in_modal(pid, cx);
                                             }))
                                     })),
                             )
                         })
+                        .when(
+                            detected_selected.is_none()
+                                && raesir_backend::emulation::installable(&state.selected_emulator),
+                            |d| {
+                                let emu_id = state.selected_emulator.clone();
+                                let emu_name = selected_def
+                                    .map_or("emulator", |def| def.name)
+                                    .to_owned();
+                                let installing = self
+                                    .emulator_task
+                                    .as_ref()
+                                    .is_some_and(|(id, _, _)| id == &emu_id);
+                                let busy_any = self.emulator_task.is_some();
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(rems(0.6))
+                                        .px(rems(0.85))
+                                        .py(rems(0.55))
+                                        .rounded(rems(0.75))
+                                        .bg(rgba(0xffffff10))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_color(rgb(0xdce6e1))
+                                                .child(format!("{emu_name} is not installed yet")),
+                                        )
+                                        .child(
+                                            text_button(
+                                                "install-selected-emu",
+                                                if installing {
+                                                    "Installing…"
+                                                } else {
+                                                    "Install"
+                                                },
+                                            )
+                                            .bg(rgba(0xffffff22))
+                                            .when(!busy_any, |b| {
+                                                b.on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.install_emulator_provider(
+                                                        emu_id.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                            }),
+                                        ),
+                                )
+                            },
+                        )
                         .when_some(detected_selected, |d, det| {
                             let info = det
                                 .flatpak_id
@@ -1211,18 +1254,17 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(rems(0.5))
-                                    .px(rems(0.75))
-                                    .py(rems(0.45))
+                                    .gap(rems(0.6))
+                                    .px(rems(0.85))
+                                    .py(rems(0.5))
                                     .rounded(rems(0.75))
-                                    .bg(rgba(0x9ff4bc14))
+                                    .bg(rgba(0xffffff12))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(rems(0.9))
-                                            .text_color(rgb(0xbff5d0))
+                                            .text_color(rgb(0xdce6e1))
                                             .child(format!("Detected ({}) · {info}", det.source)),
                                     )
                                     .child(
@@ -1234,9 +1276,7 @@ impl Launcher {
                                                 "Customize"
                                             },
                                         )
-                                        .py(rems(0.25))
-                                        .px(rems(0.55))
-                                        .text_size(rems(0.88))
+                                        .bg(rgba(0xffffff14))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(m) = &mut this.sideload_modal {
                                                 m.customize_emulator = !m.customize_emulator;
@@ -1393,7 +1433,6 @@ impl Launcher {
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
-                                                        .text_size(rems(0.92))
                                                         .child(format!(
                                                             "{} — {}",
                                                             folder.name, folder.directory
@@ -1472,8 +1511,8 @@ impl Launcher {
                                 )
                                 .child(
                                     text_button("submit-sideload", submit_label)
-                                        .bg(rgba(0x9ff4bc28))
-                                        .text_color(rgb(0xdcfce7))
+                                        .bg(rgba(0xffffff24))
+                                        .text_color(rgb(0xf0f8f3))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .when(state.busy, |b| {
                                             b.child(spinner("sideload-submit-spin", 1.1))

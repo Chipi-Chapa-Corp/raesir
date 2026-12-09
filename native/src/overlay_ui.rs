@@ -192,7 +192,7 @@ impl OverlayCapsule {
                             .flex_none()
                             .rounded_full()
                             .bg(if recording {
-                                rgb(0x9ff4bc)
+                                rgb(0xf0f8f3)
                             } else {
                                 rgb(0x6e8077)
                             }),
@@ -221,7 +221,7 @@ impl OverlayCapsule {
                         .bg(rgba(0xffffff14))
                         .px(rems(0.6))
                         .py(rems(0.22))
-                        .text_size(rems(0.8))
+                        .text_size(rems(0.95))
                         .text_color(if bat.percent <= 20 && !bat.charging {
                             rgb(0xffa7a7)
                         } else {
@@ -341,8 +341,7 @@ impl OverlayCapsule {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(rems(0.88))
-                            .text_color(rgb(0xc8dad0))
+                            .text_color(rgb(0xdce6e1))
                             .cursor_pointer()
                             .child("Buffer active this session")
                             .child(switch_pill(!paused))
@@ -369,6 +368,9 @@ impl OverlayCapsule {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .min_h(rems(2.3))
+                            .flex()
+                            .items_center()
                             .rounded_full()
                             .bg(rgba(0xffffff12))
                             .px(rems(0.75))
@@ -379,7 +381,7 @@ impl OverlayCapsule {
                                     .placeholder("Quick note for this game…")
                                     .placeholder_color(rgb(0x9fb3a8))
                                     .caret_color(rgb_to_hsla(rgb(0xf0f8f3)))
-                                    .text_size(rems(0.88)),
+                                    .text_size(rems(0.95)),
                             ),
                     )
                     .child(chip_button("ov-save-note", "Note", false).on_click(
@@ -452,7 +454,6 @@ impl OverlayCapsule {
                             )
                             .child(
                                 div()
-                                    .text_size(rems(0.9))
                                     .text_color(rgb(0xe8f2ec))
                                     .child(format!("Master {vol}%")),
                             ),
@@ -525,11 +526,11 @@ impl OverlayCapsule {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_size(rems(0.84))
+                            .text_size(rems(0.95))
                             .text_color(if app.is_game {
-                                rgb(0x9ff4bc)
+                                rgb(0xf0f8f3)
                             } else {
-                                rgb(0xc3d5cb)
+                                rgb(0xc8d2cd)
                             })
                             .child(format!("{} · {}%", app.name, app_vol)),
                     )
@@ -611,7 +612,6 @@ impl OverlayCapsule {
                         .child(
                             div()
                                 .truncate()
-                                .text_size(rems(0.88))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(title),
                         )
@@ -619,8 +619,8 @@ impl OverlayCapsule {
                             d.child(
                                 div()
                                     .truncate()
-                                    .text_size(rems(0.78))
-                                    .text_color(rgb(0x9fb3a8))
+                                    .text_size(rems(0.95))
+                                    .text_color(rgb(0xb4c0ba))
                                     .child(player.artist.clone()),
                             )
                         }),
@@ -707,8 +707,7 @@ impl OverlayCapsule {
                     .gap(rems(0.5))
                     .child(
                         div()
-                            .text_size(rems(0.88))
-                            .text_color(rgb(0xd8e6de))
+                            .text_color(rgb(0xdce6e1))
                             .child("FPS limit"),
                     )
                     .child(
@@ -760,8 +759,7 @@ impl OverlayCapsule {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .text_size(rems(0.88))
-                    .text_color(rgb(0xd8e6de))
+                    .text_color(rgb(0xdce6e1))
                     .cursor_pointer()
                     .child("Show MangoHud")
                     .child(switch_pill(!hidden))
@@ -791,8 +789,7 @@ impl OverlayCapsule {
                 .border_1()
                 .border_color(rgba(0xffffff16))
                 .justify_center()
-                .text_size(rems(0.9))
-                .text_color(rgb(0x9fb3a8))
+                .text_color(rgb(0xb4c0ba))
                 .child("No achievements loaded for this game.");
         };
 
@@ -816,7 +813,7 @@ impl OverlayCapsule {
                     .gap(rems(0.55))
                     .rounded(rems(0.85))
                     .bg(if ach.unlocked {
-                        rgba(0x9ff4bc1a)
+                        rgba(0xffffff1a)
                     } else {
                         rgba(0xffffff0b)
                     })
@@ -832,10 +829,9 @@ impl OverlayCapsule {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(rems(0.88))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if ach.unlocked {
-                                        rgb(0xeaf8ef)
+                                        rgb(0xf0f8f3)
                                     } else {
                                         rgb(0xc6d4cc)
                                     })
@@ -845,8 +841,8 @@ impl OverlayCapsule {
                                 d.child(
                                     div()
                                         .truncate()
-                                        .text_size(rems(0.76))
-                                        .text_color(rgb(0x92a69c))
+                                        .text_size(rems(0.95))
+                                        .text_color(rgb(0xb4c0ba))
                                         .child(desc.to_owned()),
                                 )
                             }),
@@ -854,12 +850,12 @@ impl OverlayCapsule {
                     .child(if ach.unlocked {
                         icon("check")
                             .size(rems(1.))
-                            .text_color(rgb(0x9ff4bc))
+                            .text_color(rgb(0xf0f8f3))
                             .into_any_element()
                     } else {
                         div()
-                            .text_size(rems(0.78))
-                            .text_color(rgb(0x95a89e))
+                            .text_size(rems(0.95))
+                            .text_color(rgb(0xb4c0ba))
                             .child(format!("{pct}%"))
                             .into_any_element()
                     })
@@ -959,9 +955,9 @@ impl Render for OverlayToastView {
             .gap(rems(0.45))
             .children(items.into_iter().map(|toast| {
                 let accent = match toast.kind {
-                    ToastKind::AchievementUnlocked => rgb(0x9ff4bc),
-                    ToastKind::ReplaySaved => rgb(0x9bd7ff),
-                    ToastKind::ScreenshotSaved | ToastKind::NoteSaved => rgb(0xdcece4),
+                    ToastKind::AchievementUnlocked => rgb(0xf0f8f3),
+                    ToastKind::ReplaySaved => rgb(0xdce6e1),
+                    ToastKind::ScreenshotSaved | ToastKind::NoteSaved => rgb(0xdce6e1),
                     ToastKind::Error => rgb(0xff9b9b),
                 };
                 let icon_name = match toast.kind {
@@ -1001,15 +997,14 @@ impl Render for OverlayToastView {
                                 div()
                                     .truncate()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(rems(0.92))
                                     .child(toast.title),
                             )
                             .when_some(toast.subtitle, |d, sub| {
                                 d.child(
                                     div()
                                         .truncate()
-                                        .text_size(rems(0.8))
-                                        .text_color(rgb(0xaabdb4))
+                                        .text_size(rems(0.95))
+                                        .text_color(rgb(0xb4c0ba))
                                         .child(sub),
                                 )
                             }),

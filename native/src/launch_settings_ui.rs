@@ -49,20 +49,20 @@ pub(crate) struct GameSettingsModalState {
 fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .px(rems(0.6))
-        .py(rems(0.26))
+        .px(rems(0.75))
+        .py(rems(0.35))
         .rounded_full()
         .cursor_pointer()
-        .text_size(rems(0.86))
+        .text_size(rems(0.95))
         .bg(if selected {
-            rgba(0x9ff4bc2e)
+            rgba(0xffffff28)
         } else {
             rgba(0xffffff12)
         })
         .text_color(if selected {
-            rgb(0x9ff4bc)
+            rgb(0xf0f8f3)
         } else {
-            rgb(0xdce6e0)
+            rgb(0xc8d2cd)
         })
         .hover(|s| s.bg(rgba(0xffffff22)))
         .child(label.into())
@@ -77,9 +77,12 @@ fn compact_input(
     let focus = state.focus_handle(cx);
     div()
         .w_full()
-        .px(rems(0.7))
-        .py(rems(0.4))
-        .rounded(rems(0.65))
+        .min_h(rems(2.65))
+        .flex()
+        .items_center()
+        .px(rems(0.85))
+        .py(rems(0.45))
+        .rounded(rems(0.7))
         .bg(rgba(0x0000004d))
         .border_1()
         .border_color(rgba(0xffffff1c))
@@ -95,8 +98,7 @@ fn compact_input(
                 .selection_color(rgb_to_hsla(rgba(0xffffff40)))
                 .caret_blink_interval_500ms()
                 .w_full()
-                .text_size(rems(0.92))
-                .line_height(rems(1.4))
+                .line_height(rems(1.45))
                 .text_color(rgb(0xf0f8f3)),
         )
 }
@@ -340,8 +342,8 @@ impl Launcher {
                                 )
                                 .child(
                                     div()
-                                        .text_size(rems(0.85))
-                                        .text_color(rgb(0xaabdb4))
+                                        .text_size(rems(0.95))
+                                        .text_color(rgb(0xb4c0ba))
                                         .child("Launch & compatibility settings"),
                                 ),
                         )
@@ -408,9 +410,6 @@ impl Launcher {
                                                     .child(
                                                         text_button("runner-dropdown-btn", runner_label)
                                                             .bg(rgba(0xffffff12))
-                                                            .px(rems(0.75))
-                                                            .py(rems(0.35))
-                                                            .text_size(rems(0.92))
                                                             .child(
                                                                 icon(if state.runner_dropdown_open {
                                                                     "collapse"
@@ -444,10 +443,9 @@ impl Launcher {
                                                                 "runner-opt-auto",
                                                                 "Automatic (Default)",
                                                             )
-                                                            .py(rems(0.35))
-                                                            .text_size(rems(0.9))
                                                             .when(tuning.runner.is_none(), |b| {
-                                                                b.text_color(rgb(0x9ff4bc))
+                                                                b.bg(rgba(0xffffff1a))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
                                                             })
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 this.mutate_game_settings(
@@ -478,10 +476,11 @@ impl Launcher {
                                                                             build.origin.label()
                                                                         ),
                                                                     )
-                                                                    .py(rems(0.35))
-                                                                    .text_size(rems(0.9))
                                                                     .when(selected, |b| {
-                                                                        b.text_color(rgb(0x9ff4bc))
+                                                                        b.bg(rgba(0xffffff1a))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
                                                                     })
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
@@ -511,9 +510,8 @@ impl Launcher {
                                                                         "runner-manage-builds",
                                                                         "Manage builds…",
                                                                     )
-                                                                    .py(rems(0.35))
-                                                                    .text_size(rems(0.9))
-                                                                    .text_color(rgb(0x9ff4bc))
+                                                                    .text_color(rgb(0xf0f8f3))
+                                                                    .font_weight(FontWeight::MEDIUM)
                                                                     .on_click(cx.listener(
                                                                         move |this, _, _, cx| {
                                                                             this.save_and_close_launch_settings(cx);
@@ -553,13 +551,13 @@ impl Launcher {
                                                             .flex_col()
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.86))
-                                                                    .text_color(rgb(0xaabdb4))
+                                                                    .text_size(rems(0.95))
+                                                                    .text_color(rgb(0xb4c0ba))
                                                                     .child("Wine prefix"),
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.84))
+                                                                    .text_size(rems(0.95))
                                                                     .truncate()
                                                                     .child(effective_prefix),
                                                             ),
@@ -619,15 +617,15 @@ impl Launcher {
                                                     .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_size(rems(0.88))
-                                                            .text_color(rgb(0xaabdb4))
+                                                            .text_size(rems(0.95))
+                                                            .text_color(rgb(0xb4c0ba))
                                                             .child("umu GAMEID"),
                                                     )
                                                     .when_some(umu_badge, |d, badge| {
                                                         d.child(
                                                             div()
-                                                                .text_size(rems(0.82))
-                                                                .text_color(rgb(0x9ff4bc))
+                                                                .text_size(rems(0.95))
+                                                                .text_color(rgb(0xdce6e1))
                                                                 .child(badge),
                                                         )
                                                     }),
@@ -816,7 +814,7 @@ impl Launcher {
                                                             |d, why| {
                                                                 d.child(
                                                                     div()
-                                                                        .text_size(rems(0.84))
+                                                                        .text_size(rems(0.95))
                                                                         .text_color(rgb(0xffcf70))
                                                                         .whitespace_normal()
                                                                         .child(why),
@@ -962,8 +960,8 @@ impl Launcher {
                                                         .pb(rems(0.35))
                                                         .child(
                                                             div()
-                                                                .text_size(rems(0.84))
-                                                                .text_color(rgb(0x9fb2a8))
+                                                                .text_size(rems(0.95))
+                                                                .text_color(rgb(0xb4c0ba))
                                                                 .child(api_text),
                                                         )
                                                         .when_some(
@@ -971,7 +969,7 @@ impl Launcher {
                                                             |d, warn| {
                                                                 d.child(
                                                                     div()
-                                                                        .text_size(rems(0.84))
+                                                                        .text_size(rems(0.95))
                                                                         .text_color(rgb(0xffcf70))
                                                                         .whitespace_normal()
                                                                         .child(warn),
@@ -1112,8 +1110,8 @@ impl Launcher {
                                         .gap(rems(0.35))
                                         .child(
                                             div()
-                                                .text_size(rems(0.88))
-                                                .text_color(rgb(0xaabdb4))
+                                                .text_size(rems(0.95))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child("FPS limit"),
                                         )
                                         .child(div().flex().flex_wrap().gap(rems(0.3)).children(
@@ -1145,8 +1143,8 @@ impl Launcher {
                                         .gap(rems(0.35))
                                         .child(
                                             div()
-                                                .text_size(rems(0.88))
-                                                .text_color(rgb(0xaabdb4))
+                                                .text_size(rems(0.95))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child("GPU"),
                                         )
                                         .when(is_linux, |d| {
@@ -1440,8 +1438,8 @@ impl Launcher {
                                                             .gap(rems(0.25))
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.86))
-                                                                    .text_color(rgb(0xaabdb4))
+                                                                    .text_size(rems(0.95))
+                                                                    .text_color(rgb(0xb4c0ba))
                                                                     .child("Launch arguments"),
                                                             )
                                                             .child(compact_input(
@@ -1458,8 +1456,8 @@ impl Launcher {
                                                             .gap(rems(0.25))
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.86))
-                                                                    .text_color(rgb(0xaabdb4))
+                                                                    .text_size(rems(0.95))
+                                                                    .text_color(rgb(0xb4c0ba))
                                                                     .child(
                                                                         "Environment variables (KEY=VALUE per line)",
                                                                     ),
@@ -1482,7 +1480,7 @@ impl Launcher {
                                                                     .flex_1()
                                                                     .min_w_0()
                                                                     .truncate()
-                                                                    .text_size(rems(0.88))
+                                                                    .text_size(rems(0.95))
                                                                     .child(format!(
                                                                         "Pre-launch: {}",
                                                                         tuning
@@ -1550,7 +1548,7 @@ impl Launcher {
                                                                     .flex_1()
                                                                     .min_w_0()
                                                                     .truncate()
-                                                                    .text_size(rems(0.88))
+                                                                    .text_size(rems(0.95))
                                                                     .child(format!(
                                                                         "Post-launch: {}",
                                                                         tuning
@@ -1619,9 +1617,9 @@ impl Launcher {
                                                                     .justify_between()
                                                                     .child(
                                                                         div()
-                                                                            .text_size(rems(0.86))
+                                                                            .text_size(rems(0.95))
                                                                             .text_color(rgb(
-                                                                                0xaabdb4,
+                                                                                0xb4c0ba,
                                                                             ))
                                                                             .child(
                                                                                 "Companion programs",
@@ -1732,8 +1730,8 @@ impl Launcher {
                         )))
                         .child(
                             text_button("gs-done", "Done")
-                                .bg(rgba(0x9ff4bc28))
-                                .text_color(rgb(0x9ff4bc))
+                                .bg(rgba(0xffffff24))
+                                .text_color(rgb(0xf0f8f3))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_and_close_launch_settings(cx)
                                 })),

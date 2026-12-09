@@ -75,17 +75,17 @@ fn section_card(title: &'static str, badge: Option<(&'static str, bool)>, body: 
                 .when_some(badge, |d, (label, accent)| {
                     d.child(
                         div()
-                            .px(rems(0.5))
-                            .py(rems(0.12))
+                            .px(rems(0.55))
+                            .py(rems(0.15))
                             .rounded_full()
-                            .text_size(rems(0.85))
+                            .text_size(rems(0.95))
                             .bg(if accent {
-                                rgba(0x9ff4bc22)
+                                rgba(0xffffff24)
                             } else {
-                                rgba(0xffffff16)
+                                rgba(0xffffff14)
                             })
                             .text_color(if accent {
-                                rgb(0x9ff4bc)
+                                rgb(0xf0f8f3)
                             } else {
                                 rgb(0xc8d2cd)
                             })
@@ -98,8 +98,7 @@ fn section_card(title: &'static str, badge: Option<(&'static str, bool)>, body: 
 
 fn field_label(label: &'static str) -> Div {
     div()
-        .text_size(rems(0.9))
-        .text_color(rgb(0xb4c0ba))
+        .text_color(rgb(0xc8d2cd))
         .child(label)
 }
 
@@ -111,9 +110,12 @@ fn compact_input(
     div()
         .flex_1()
         .min_w_0()
+        .min_h(rems(2.65))
+        .flex()
+        .items_center()
         .rounded(rems(0.7))
-        .px(rems(0.7))
-        .py(rems(0.25))
+        .px(rems(0.85))
+        .py(rems(0.45))
         .bg(rgba(0x00000048))
         .child(
             text_input(id)
@@ -127,18 +129,13 @@ fn compact_input(
                 .min_w_0()
                 .whitespace_nowrap()
                 .overflow_x_scroll()
-                .text_size(rems(0.98))
                 .line_height(rems(1.45))
-                .text_color(rgb(0xf0f8f3))
-                .py(rems(0.2)),
+                .text_color(rgb(0xf0f8f3)),
         )
 }
 
 fn action_pill(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    let base = text_button(id, label)
-        .px(rems(0.75))
-        .py(rems(0.4))
-        .text_size(rems(0.92));
+    let base = text_button(id, label);
     if primary {
         base.bg(rgba(0xdcece4f2))
             .text_color(rgb(0x181c1a))
@@ -986,7 +983,7 @@ impl Launcher {
                             .gap(rems(0.45))
                             .child(
                                 div()
-                                    .text_size(rems(0.9))
+                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .whitespace_normal()
                                     .child("Pick a portrait cover from SteamGridDB, LaunchBox, or a local image."),
@@ -1058,7 +1055,6 @@ impl Launcher {
                                 .gap(rems(0.4))
                                 .child(
                                     div()
-                                        .text_size(rems(0.92))
                                         .font_weight(FontWeight::MEDIUM)
                                         .child(format!("Search {}", source.label())),
                                 )
@@ -1143,7 +1139,7 @@ impl Launcher {
                                     .items_center()
                                     .gap(rems(0.5))
                                     .py(rems(0.4))
-                                    .text_size(rems(0.92))
+                                    .text_size(rems(0.95))
                                     .text_color(rgb(0xb4c0ba))
                                     .child(spinner("gs-cover-spinner", 1.1))
                                     .child(if cover_applying {
@@ -1178,7 +1174,7 @@ impl Launcher {
                                                 .cursor_pointer()
                                                 .border_1()
                                                 .border_color(rgba(0xffffff1a))
-                                                .hover(|s| s.border_color(rgb(0x9ff4bc)))
+                                                .hover(|s| s.border_color(rgb(0xf0f8f3)))
                                                 .when_some(thumb, |d, image| {
                                                     d.child(
                                                         img(image)
@@ -1195,7 +1191,7 @@ impl Launcher {
                                                         .py(rems(0.08))
                                                         .rounded(rems(0.3))
                                                         .bg(rgba(0x000000aa))
-                                                        .text_size(rems(0.72))
+                                                        .text_size(rems(0.95))
                                                         .text_color(rgb(0xdcece4))
                                                         .child(dims),
                                                 )
@@ -1308,7 +1304,7 @@ impl Launcher {
                                         .px(rems(0.65))
                                         .py(rems(0.35))
                                         .bg(rgba(0xffffff0e))
-                                        .text_size(rems(0.9))
+                                        .text_size(rems(0.95))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(state) = &mut this.game_settings {
                                                 state
@@ -1340,7 +1336,7 @@ impl Launcher {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(rems(0.92))
+                                    .text_size(rems(0.95))
                                     .text_color(if state.overrides.launchbox_url.is_some() {
                                         rgb(0xf0f8f3)
                                     } else {
@@ -1405,7 +1401,7 @@ impl Launcher {
                                             .px(rems(0.65))
                                             .py(rems(0.35))
                                             .bg(rgba(0xffffff0e))
-                                            .text_size(rems(0.9))
+                                            .text_size(rems(0.95))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let Some(state) = &mut this.game_settings {
                                                     state.overrides.launchbox_url =
@@ -1489,7 +1485,7 @@ impl Launcher {
             .gap(rems(0.5))
             .child(
                 div()
-                    .text_size(rems(0.92))
+                    .text_size(rems(0.95))
                     .text_color(rgb(0xc8d8d0))
                     .whitespace_normal()
                     .child(summary),
@@ -1555,14 +1551,13 @@ impl Launcher {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(rems(0.92))
                                             .child(title),
                                     )
                                     .child(
                                         div()
                                             .flex_none()
-                                            .text_size(rems(0.84))
-                                            .text_color(rgb(0x9ff4bc))
+                                            .text_size(rems(0.95))
+                                            .text_color(rgb(0xdce6e1))
                                             .child(times),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1644,8 +1639,8 @@ impl Launcher {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(rems(0.92))
-                                        .text_color(rgb(0xaabdb4))
+                                        .text_size(rems(0.95))
+                                        .text_color(rgb(0xb4c0ba))
                                         .child(subtitle),
                                 ),
                         )
@@ -1664,26 +1659,26 @@ impl Launcher {
                         .gap(rems(0.4))
                         .child(
                             div()
-                                .px(rems(0.6))
-                                .py(rems(0.26))
+                                .px(rems(0.75))
+                                .py(rems(0.35))
                                 .rounded_full()
-                                .text_size(rems(0.86))
-                                .bg(rgba(0x9ff4bc2e))
-                                .text_color(rgb(0x9ff4bc))
+                                .text_size(rems(0.95))
+                                .bg(rgba(0xffffff28))
+                                .text_color(rgb(0xf0f8f3))
                                 .child("Cover & metadata"),
                         )
                         .child({
                             let launch_key = game_key.clone();
                             div()
                                 .id("switch-to-launch-settings")
-                                .px(rems(0.6))
-                                .py(rems(0.26))
+                                .px(rems(0.75))
+                                .py(rems(0.35))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .text_size(rems(0.86))
+                                .text_size(rems(0.95))
                                 .bg(rgba(0xffffff12))
                                 .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xdce6e1))
+                                .text_color(rgb(0xc8d2cd))
                                 .child("Launch & compatibility")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let key = launch_key.clone();
@@ -1694,14 +1689,14 @@ impl Launcher {
                         .child(
                             div()
                                 .id("switch-to-replay-settings")
-                                .px(rems(0.6))
-                                .py(rems(0.26))
+                                .px(rems(0.75))
+                                .py(rems(0.35))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .text_size(rems(0.86))
+                                .text_size(rems(0.95))
                                 .bg(rgba(0xffffff12))
                                 .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xdce6e1))
+                                .text_color(rgb(0xc8d2cd))
                                 .child("Instant Replay")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let key = game_key.clone();
@@ -1725,7 +1720,7 @@ impl Launcher {
                             .rounded(rems(0.7))
                             .bg(rgba(0xff6b6b2c))
                             .text_color(rgb(0xffb4b4))
-                            .text_size(rems(0.9))
+                            .text_size(rems(0.95))
                             .whitespace_normal()
                             .child(error),
                     )
@@ -1736,9 +1731,9 @@ impl Launcher {
                             .px(rems(0.8))
                             .py(rems(0.5))
                             .rounded(rems(0.7))
-                            .bg(rgba(0x9ff4bc1c))
-                            .text_color(rgb(0x9ff4bc))
-                            .text_size(rems(0.9))
+                            .bg(rgba(0xffffff16))
+                            .text_color(rgb(0xf0f8f3))
+                            .text_size(rems(0.95))
                             .whitespace_normal()
                             .child(note),
                     )

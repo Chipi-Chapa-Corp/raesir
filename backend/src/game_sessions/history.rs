@@ -18,6 +18,8 @@ pub struct PlaySession {
     pub started_at: u64,
     pub ended_at: u64,
     pub duration_seconds: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub imported: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +121,7 @@ impl SessionStore {
                     started_at: active.started_at,
                     ended_at,
                     duration_seconds,
+                    imported: false,
                 });
             }
         }
@@ -206,6 +209,7 @@ impl SessionStore {
             started_at: active.started_at,
             ended_at,
             duration_seconds,
+            imported: false,
         });
         if let Some(session) = &completed {
             self.log.sessions.push(session.clone());
@@ -231,6 +235,7 @@ impl SessionStore {
                     started_at: active.started_at,
                     ended_at,
                     duration_seconds,
+                    imported: false,
                 });
                 recovered += 1;
             }

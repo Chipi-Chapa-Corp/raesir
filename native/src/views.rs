@@ -54,12 +54,55 @@ pub(crate) fn text_button(
 fn text_button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
+        .min_h(rems(2.65))
         .flex()
         .items_center()
         .gap(rems(0.5))
         .px(rems(1.))
-        .py(rems(0.6))
+        .py(rems(0.55))
         .cursor_pointer()
+        .child(label.into())
+}
+
+pub(crate) fn input_container() -> Div {
+    div()
+        .min_h(rems(2.65))
+        .flex()
+        .items_center()
+        .px(rems(0.85))
+        .py(rems(0.5))
+        .rounded(rems(0.7))
+        .bg(rgba(0x00000044))
+}
+
+pub(crate) fn choice_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px(rems(0.75))
+        .py(rems(0.35))
+        .rounded_full()
+        .cursor_pointer()
+        .bg(if selected {
+            rgba(0xffffff28)
+        } else {
+            rgba(0xffffff12)
+        })
+        .text_color(if selected {
+            rgb(0xf0f8f3)
+        } else {
+            rgb(0xc8d2cd)
+        })
+        .hover(|s| {
+            s.bg(if selected {
+                rgba(0xffffff32)
+            } else {
+                rgba(0xffffff1e)
+            })
+        })
         .child(label.into())
 }
 
@@ -151,12 +194,13 @@ pub(crate) fn setting_switch(id: &'static str, label: &'static str, enabled: boo
         .id(id)
         .flex()
         .w_full()
+        .min_w_0()
         .items_center()
         .justify_between()
         .gap(rems(1.))
         .py(rems(0.6))
         .cursor_pointer()
-        .child(label)
+        .child(div().flex_1().min_w_0().whitespace_normal().child(label))
         .child(switch_pill(enabled))
 }
 
@@ -573,8 +617,9 @@ impl Launcher {
             .unwrap_or_default();
         let focused = self.desktop_pad.focused_settings();
         let focus_row = |idx: usize, d: Stateful<Div>| {
-            d.rounded(rems(0.65)).px(rems(0.4)).when(focused == Some(idx), |d| {
-                d.border_1()
+            d.rounded(rems(0.65)).when(focused == Some(idx), |d| {
+                d.px(rems(0.4))
+                    .border_1()
                     .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                     .bg(rgba(crate::console::glyphs::FOCUS_BG))
             })
@@ -664,14 +709,6 @@ impl Launcher {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_uri_handlers(cx);
                 })))
-            .child(setting_switch("backup-saves-setting", "Backup saves", self.backend.save_settings().enabled)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let backend = this.backend.clone();
-                    let mut settings = backend.save_settings();
-                    settings.enabled = !settings.enabled;
-                    let _ = backend.set_save_settings(&settings);
-                    cx.notify();
-                })))
             .child(focus_row(2, setting_switch("console-on-connect-setting", "Open Console Mode on controller connect", self.backend.console_on_connect()))
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
@@ -713,10 +750,10 @@ impl Launcher {
                     .items_center()
                     .justify_between()
                     .rounded(rems(0.65))
-                    .px(rems(0.4))
-                    .py(rems(0.25))
                     .when(focused == Some(3), |d| {
-                        d.border_1()
+                        d.px(rems(0.4))
+                            .py(rems(0.25))
+                            .border_1()
                             .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
                             .bg(rgba(crate::console::glyphs::FOCUS_BG))
                     })

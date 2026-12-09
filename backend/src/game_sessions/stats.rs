@@ -313,6 +313,12 @@ pub fn split_session_by_day(session: &PlaySession) -> Vec<(NaiveDate, u64)> {
     if session.duration_seconds == 0 {
         return Vec::new();
     }
+    if session.imported {
+        if session.started_at == 0 {
+            return Vec::new();
+        }
+        return vec![(date_from_unix(session.started_at), session.duration_seconds)];
+    }
     let start = session.started_at;
     let effective_end = session
         .started_at
@@ -405,14 +411,20 @@ pub fn compute_milestones(sessions: &[PlaySession], streaks: &StreakSummary) -> 
     let total_seconds: u64 = sessions.iter().map(|s| s.duration_seconds).sum();
     let total_hours = total_seconds / 3600;
     let unique_games: BTreeSet<&str> = sessions.iter().map(|s| s.game_key.as_str()).collect();
-    let longest_session = sessions.iter().map(|s| s.duration_seconds).max().unwrap_or(0);
+    let recorded_count = sessions.iter().filter(|s| !s.imported).count();
+    let longest_session = sessions
+        .iter()
+        .filter(|s| !s.imported)
+        .map(|s| s.duration_seconds)
+        .max()
+        .unwrap_or(0);
 
     let mut milestones = Vec::new();
-    if !sessions.is_empty() {
+    if recorded_count > 0 {
         milestones.push(Milestone {
             id: "first-session".into(),
             label: "First session".into(),
-            detail: format!("{} recorded", sessions.len()),
+            detail: format!("{recorded_count} recorded"),
         });
     }
     for &hours in &[10u64, 50, 100, 250, 500, 1000] {
@@ -541,6 +553,8 @@ pub fn aggregate_period(
 
     let mut total_seconds = 0u64;
     let mut session_count = 0usize;
+    let mut timed_seconds = 0u64;
+    let mut timed_sessions = 0usize;
     let mut period_days = BTreeSet::new();
     let mut all_days = BTreeSet::new();
     let mut longest_session: Option<PlaySession> = None;
@@ -558,6 +572,21 @@ pub fn aggregate_period(
     let mut per_game: HashMap<String, GameAcc> = HashMap::new();
 
     for session in sessions {
+        if session.imported && session.started_at == 0 {
+            if bounds.is_none() && session.duration_seconds > 0 {
+                total_seconds = total_seconds.saturating_add(session.duration_seconds);
+                let entry = per_game
+                    .entry(session.game_key.clone())
+                    .or_insert_with(|| GameAcc {
+                        title: resolve_title(&session.game_key, &session.title, titles),
+                        seconds: 0,
+                        sessions: 0,
+                        last_played: 0,
+                    });
+                entry.seconds = entry.seconds.saturating_add(session.duration_seconds);
+            }
+            continue;
+        }
         for (day, secs) in split_session_by_day(session) {
             if secs > 0 {
                 all_days.insert(day);
@@ -572,14 +601,20 @@ pub fn aggregate_period(
             continue;
         }
         total_seconds = total_seconds.saturating_add(clipped_seconds);
-        session_count += 1;
+        if !session.imported {
+            session_count += 1;
+            timed_sessions += 1;
+            timed_seconds = timed_seconds.saturating_add(clipped_seconds);
+        }
 
         for (day, secs) in &slices {
             period_days.insert(*day);
             *per_day_seconds.entry(*day).or_default() += *secs;
             weekday_seconds[day.weekday().num_days_from_monday() as usize] += *secs;
         }
-        if let Some((first_day, _)) = slices.first() {
+        if !session.imported
+            && let Some((first_day, _)) = slices.first()
+        {
             *per_day_sessions.entry(*first_day).or_default() += 1;
         }
         let start_dt = DateTime::from_timestamp(session.started_at as i64, 0)
@@ -595,17 +630,21 @@ pub fn aggregate_period(
                 last_played: 0,
             });
         entry.seconds = entry.seconds.saturating_add(clipped_seconds);
-        entry.sessions += 1;
+        if !session.imported {
+            entry.sessions += 1;
+        }
         entry.last_played = entry.last_played.max(session.ended_at);
 
-        let is_longer = longest_session
-            .as_ref()
-            .is_none_or(|best| clipped_seconds > best.duration_seconds);
-        if is_longer {
-            let mut clipped = session.clone();
-            clipped.duration_seconds = clipped_seconds;
-            clipped.title = resolve_title(&session.game_key, &session.title, titles);
-            longest_session = Some(clipped);
+        if !session.imported {
+            let is_longer = longest_session
+                .as_ref()
+                .is_none_or(|best| clipped_seconds > best.duration_seconds);
+            if is_longer {
+                let mut clipped = session.clone();
+                clipped.duration_seconds = clipped_seconds;
+                clipped.title = resolve_title(&session.game_key, &session.title, titles);
+                longest_session = Some(clipped);
+            }
         }
     }
 
@@ -670,7 +709,7 @@ pub fn aggregate_period(
         session_count,
         unique_games: top_games.len(),
         active_days: period_days.len(),
-        average_session_seconds: total_seconds.checked_div(session_count as u64).unwrap_or(0),
+        average_session_seconds: timed_seconds.checked_div(timed_sessions as u64).unwrap_or(0),
         longest_session,
         buckets,
         top_games,
@@ -992,6 +1031,7 @@ mod tests {
             started_at: start,
             ended_at: start + duration,
             duration_seconds: duration,
+            imported: false,
         }
     }
 

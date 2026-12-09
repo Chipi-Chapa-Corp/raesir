@@ -73,9 +73,22 @@ impl Launcher {
     pub(crate) fn open_statistics(&mut self, cx: &mut Context<Self>) {
         self.menu = false;
         let today = today_utc();
-        let period = StatsPeriod::Month;
         let titles = self.game_title_map();
-        let stats = self.backend.period_stats(period, today, &titles);
+        let mut period = StatsPeriod::Month;
+        let mut stats = self.backend.period_stats(period, today, &titles);
+        if stats.total_seconds == 0 {
+            let year_stats = self.backend.period_stats(StatsPeriod::Year, today, &titles);
+            if year_stats.total_seconds > 0 {
+                period = StatsPeriod::Year;
+                stats = year_stats;
+            } else {
+                let all_stats = self.backend.period_stats(StatsPeriod::AllTime, today, &titles);
+                if all_stats.total_seconds > 0 {
+                    period = StatsPeriod::AllTime;
+                    stats = all_stats;
+                }
+            }
+        }
         let available_years = self.backend.available_stat_years();
         self.stats_modal = Some(StatsModalState {
             view: StatsView::Dashboard,
@@ -386,13 +399,13 @@ impl Launcher {
                                 .child(
                                     text_button("open-year-in-review", "Year in review")
                                         .rounded_full()
-                                        .bg(rgba(0x9ff4bc24))
-                                        .text_color(rgb(0x9ff4bc))
-                                        .hover(|s| s.bg(rgba(0x9ff4bc38)))
+                                        .bg(rgba(0xffffff22))
+                                        .text_color(rgb(0xf0f8f3))
+                                        .hover(|s| s.bg(rgba(0xffffff30)))
                                         .child(
                                             icon("star")
                                                 .size(rems(1.))
-                                                .text_color(rgb(0x9ff4bc)),
+                                                .text_color(rgb(0xf0f8f3)),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.open_year_in_review(review_year, cx);
@@ -578,16 +591,15 @@ impl Launcher {
                                                 .justify_between()
                                                 .child(
                                                     div()
-                                                        .text_size(rems(0.95))
                                                         .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0xdbe8e1))
+                                                        .text_color(rgb(0xf0f8f3))
                                                         .child("Top games"),
                                                 )
                                                 .when(!stats.top_games.is_empty(), |d| {
                                                     d.child(
                                                         div()
-                                                            .text_size(rems(0.85))
-                                                            .text_color(rgb(0xaabdb4))
+                                                            .text_size(rems(0.95))
+                                                            .text_color(rgb(0xb4c0ba))
                                                             .child(format!(
                                                                 "{} played",
                                                                 stats.unique_games
@@ -666,8 +678,8 @@ impl Launcher {
                                                                             |d| {
                                                                                 d.child(
                                                                                     div()
-                                                                                        .text_size(rems(0.85))
-                                                                                        .text_color(rgb(0xaabdb4))
+                                                                                        .text_size(rems(0.95))
+                                                                                        .text_color(rgb(0xb4c0ba))
                                                                                         .child(format!(
                                                                                             "{}",
                                                                                             idx + 1
@@ -694,7 +706,6 @@ impl Launcher {
                                                                                         .flex_1()
                                                                                         .min_w_0()
                                                                                         .truncate()
-                                                                                        .text_size(rems(0.95))
                                                                                         .font_weight(
                                                                                             FontWeight::MEDIUM,
                                                                                         )
@@ -714,23 +725,22 @@ impl Launcher {
                                                                                             |d| {
                                                                                                 d.child(
                                                                                                     div()
-                                                                                                        .px(rems(0.4))
-                                                                                                        .py(rems(0.1))
+                                                                                                        .px(rems(0.5))
+                                                                                                        .py(rems(0.15))
                                                                                                         .rounded_full()
-                                                                                                        .bg(rgba(0x9ff4bc22))
-                                                                                                        .text_size(rems(0.75))
-                                                                                                        .text_color(rgb(0x9ff4bc))
+                                                                                                        .bg(rgba(0xffffff22))
+                                                                                                        .text_size(rems(0.95))
+                                                                                                        .text_color(rgb(0xf0f8f3))
                                                                                                         .child("Beaten"),
                                                                                                 )
                                                                                             },
                                                                                         )
                                                                                         .child(
                                                                                             div()
-                                                                                                .text_size(rems(0.9))
                                                                                                 .font_weight(
                                                                                                     FontWeight::SEMIBOLD,
                                                                                                 )
-                                                                                                .text_color(rgb(0x9ff4bc))
+                                                                                                .text_color(rgb(0xf0f8f3))
                                                                                                 .child(format_duration(
                                                                                                     game.total_seconds,
                                                                                                 )),
@@ -750,9 +760,9 @@ impl Launcher {
                                                                                         .rounded_full()
                                                                                         .w(relative(ratio))
                                                                                         .bg(if idx == 0 {
-                                                                                            rgb(0x9ff4bc)
+                                                                                            rgb(0xf0f8f3)
                                                                                         } else {
-                                                                                            rgb(0x7ac9a0)
+                                                                                            rgb(0xb4c0ba)
                                                                                         }),
                                                                                 ),
                                                                         ),
@@ -824,16 +834,15 @@ impl Launcher {
                             .gap(rems(0.5))
                             .child(
                                 div()
-                                    .text_size(rems(0.95))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xdbe8e1))
+                                    .text_color(rgb(0xf0f8f3))
                                     .child(format!("{year} beaten goal")),
                             )
                             .when(target > 0, |d| {
                                 d.child(
                                     div()
-                                        .text_size(rems(0.85))
-                                        .text_color(rgb(0x9ff4bc))
+                                        .text_size(rems(0.95))
+                                        .text_color(rgb(0xdce6e1))
                                         .child(format!(
                                             "{beaten_count} / {target} ({:.0}%)",
                                             percent * 100.
@@ -849,13 +858,13 @@ impl Launcher {
                             .children([6u32, 12, 24].into_iter().map(|preset| {
                                 div()
                                     .id(("goal-preset", preset as usize))
-                                    .px(rems(0.65))
-                                    .py(rems(0.25))
+                                    .px(rems(0.75))
+                                    .py(rems(0.3))
                                     .rounded_full()
                                     .bg(rgba(0xffffff14))
-                                    .hover(|s| s.bg(rgba(0x9ff4bc26)))
+                                    .hover(|s| s.bg(rgba(0xffffff26)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.85))
+                                    .text_size(rems(0.95))
                                     .child(format!("{preset} games"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.update_yearly_goal_target(year, Some(preset), cx);
@@ -866,17 +875,16 @@ impl Launcher {
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.3))
+                            .gap(rems(0.35))
                             .child(
                                 div()
                                     .id("goal-target-dec")
-                                    .px(rems(0.55))
-                                    .py(rems(0.2))
+                                    .px(rems(0.65))
+                                    .py(rems(0.25))
                                     .rounded(rems(0.5))
                                     .bg(rgba(0xffffff12))
                                     .hover(|s| s.bg(rgba(0xffffff22)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.9))
                                     .child("-")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let next = target.saturating_sub(1);
@@ -890,13 +898,12 @@ impl Launcher {
                             .child(
                                 div()
                                     .id("goal-target-inc")
-                                    .px(rems(0.55))
-                                    .py(rems(0.2))
+                                    .px(rems(0.65))
+                                    .py(rems(0.25))
                                     .rounded(rems(0.5))
                                     .bg(rgba(0xffffff12))
                                     .hover(|s| s.bg(rgba(0xffffff22)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.9))
                                     .child("+")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.update_yearly_goal_target(
@@ -909,13 +916,13 @@ impl Launcher {
                             .child(
                                 div()
                                     .id("goal-toggle-picker")
-                                    .px(rems(0.65))
-                                    .py(rems(0.2))
+                                    .px(rems(0.75))
+                                    .py(rems(0.25))
                                     .rounded(rems(0.5))
                                     .bg(rgba(0xffffff12))
                                     .hover(|s| s.bg(rgba(0xffffff22)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.85))
+                                    .text_size(rems(0.95))
                                     .child(if picker_open { "Done" } else { "Mark beaten" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(state) = this.stats_modal.as_mut() {
@@ -927,14 +934,14 @@ impl Launcher {
                             .child(
                                 div()
                                     .id("goal-clear")
-                                    .px(rems(0.55))
-                                    .py(rems(0.2))
+                                    .px(rems(0.65))
+                                    .py(rems(0.25))
                                     .rounded(rems(0.5))
                                     .bg(rgba(0xffffff12))
                                     .hover(|s| s.bg(rgba(0xff8f8f26)))
                                     .cursor_pointer()
-                                    .text_size(rems(0.85))
-                                    .text_color(rgb(0xaabdb4))
+                                    .text_size(rems(0.95))
+                                    .text_color(rgb(0xb4c0ba))
                                     .child("Clear")
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(state) = this.stats_modal.as_mut() {
@@ -949,8 +956,8 @@ impl Launcher {
             .when(target == 0, |d| {
                 d.child(
                     div()
-                        .text_size(rems(0.85))
-                        .text_color(rgb(0xaabdb4))
+                        .text_size(rems(0.95))
+                        .text_color(rgb(0xb4c0ba))
                         .child("Optional: track how many games you beat this year."),
                 )
             })
@@ -967,7 +974,7 @@ impl Launcher {
                                 .h_full()
                                 .rounded_full()
                                 .w(relative(percent))
-                                .bg(rgb(0x9ff4bc)),
+                                .bg(rgb(0xf0f8f3)),
                         ),
                 )
             })
@@ -982,20 +989,20 @@ impl Launcher {
                             |(idx, (key, title, beaten))| {
                                 div()
                                     .id(("goal-pick-game", idx))
-                                    .px(rems(0.65))
-                                    .py(rems(0.3))
+                                    .px(rems(0.75))
+                                    .py(rems(0.35))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .text_size(rems(0.85))
+                                    .text_size(rems(0.95))
                                     .bg(if beaten {
-                                        rgba(0x9ff4bc2a)
+                                        rgba(0xffffff28)
                                     } else {
                                         rgba(0xffffff12)
                                     })
                                     .text_color(if beaten {
-                                        rgb(0x9ff4bc)
+                                        rgb(0xf0f8f3)
                                     } else {
-                                        rgb(0xdbe8e1)
+                                        rgb(0xc8d2cd)
                                     })
                                     .hover(|s| s.bg(rgba(0xffffff24)))
                                     .child(title)
@@ -1188,9 +1195,9 @@ impl Launcher {
                                                         .rounded_full()
                                                         .cursor_pointer()
                                                         .bg(if idx == slide {
-                                                            rgba(0x9ff4bcff)
+                                                            rgba(0xf0f8f3ff)
                                                         } else if idx < slide {
-                                                            rgba(0x9ff4bc88)
+                                                            rgba(0xf0f8f388)
                                                         } else {
                                                             rgba(0xffffff33)
                                                         })
@@ -1244,20 +1251,20 @@ impl Launcher {
                                                                                 "review-year",
                                                                                 yr as usize,
                                                                             ))
-                                                                            .px(rems(0.65))
-                                                                            .py(rems(0.25))
+                                                                            .px(rems(0.75))
+                                                                            .py(rems(0.3))
                                                                             .rounded_full()
                                                                             .cursor_pointer()
-                                                                            .text_size(rems(0.85))
+                                                                            .text_size(rems(0.95))
                                                                             .bg(if selected {
-                                                                                rgba(0x9ff4bc2a)
+                                                                                rgba(0xffffff28)
                                                                             } else {
                                                                                 rgba(0xffffff14)
                                                                             })
                                                                             .text_color(if selected {
-                                                                                rgb(0x9ff4bc)
+                                                                                rgb(0xf0f8f3)
                                                                             } else {
-                                                                                rgb(0xdbe8e1)
+                                                                                rgb(0xc8d2cd)
                                                                             })
                                                                             .child(yr.to_string())
                                                                             .on_click(cx.listener(
@@ -1309,8 +1316,8 @@ impl Launcher {
                                         )
                                         .child(
                                             div()
-                                                .text_size(rems(0.85))
-                                                .text_color(rgb(0xaabdb4))
+                                                .text_size(rems(0.95))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child(format!(
                                                     "{} / {} · Drag or use ← →",
                                                     slide + 1,
@@ -1327,9 +1334,9 @@ impl Launcher {
                                                 },
                                             )
                                             .rounded_full()
-                                            .bg(rgba(0x9ff4bc24))
-                                            .text_color(rgb(0x9ff4bc))
-                                            .hover(|s| s.bg(rgba(0x9ff4bc38)))
+                                            .bg(rgba(0xffffff24))
+                                            .text_color(rgb(0xf0f8f3))
+                                            .hover(|s| s.bg(rgba(0xffffff34)))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if slide + 1 == REVIEW_SLIDES {
                                                     if let Some(state) = this.stats_modal.as_mut() {
@@ -1364,21 +1371,21 @@ fn stat_tile(label: &'static str, value: String, sub: Option<String>) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .p(rems(0.8))
+        .p(rems(0.85))
         .rounded(rems(0.9))
         .bg(rgba(0xffffff0f))
         .flex()
         .flex_col()
-        .gap(rems(0.15))
+        .gap(rems(0.2))
         .child(
             div()
-                .text_size(rems(0.8))
-                .text_color(rgb(0xaabdb4))
+                .text_size(rems(0.95))
+                .text_color(rgb(0xb4c0ba))
                 .child(label),
         )
         .child(
             div()
-                .text_size(rems(1.3))
+                .text_size(rems(1.35))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(0xf0f8f3))
                 .child(value),
@@ -1386,8 +1393,8 @@ fn stat_tile(label: &'static str, value: String, sub: Option<String>) -> Div {
         .when_some(sub, |d, text| {
             d.child(
                 div()
-                    .text_size(rems(0.78))
-                    .text_color(rgb(0x8fa69b))
+                    .text_size(rems(0.95))
+                    .text_color(rgb(0x98a8a0))
                     .child(text),
             )
         })
@@ -1417,16 +1424,15 @@ fn stats_activity_chart(stats: &PeriodStats) -> Div {
                 .justify_between()
                 .child(
                     div()
-                        .text_size(rems(0.95))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xdbe8e1))
+                        .text_color(rgb(0xf0f8f3))
                         .child("Activity"),
                 )
                 .when_some(stats.peak_bucket_label.clone(), |d, peak| {
                     d.child(
                         div()
-                            .text_size(rems(0.82))
-                            .text_color(rgb(0xaabdb4))
+                            .text_size(rems(0.95))
+                            .text_color(rgb(0xb4c0ba))
                             .child(format!("Peak {peak}")),
                     )
                 }),
@@ -1473,9 +1479,9 @@ fn stats_activity_chart(stats: &PeriodStats) -> Div {
                                 .bg(if bucket.seconds == 0 {
                                     rgba(0xffffff16)
                                 } else if bucket.is_current {
-                                    rgba(0x9ff4bcff)
+                                    rgba(0xf0f8f3ff)
                                 } else {
-                                    rgba(0x9ff4bcbb)
+                                    rgba(0xdce6e1b8)
                                 })
                                 .when(bucket.seconds == 0, |d| d.h(px(3.)))
                                 .when(bucket.seconds > 0, |d| d.h(relative(ratio.max(0.1)))),
@@ -1492,11 +1498,11 @@ fn stats_activity_chart(stats: &PeriodStats) -> Div {
                         .flex_1()
                         .min_w_0()
                         .text_center()
-                        .text_size(rems(0.72))
+                        .text_size(rems(0.95))
                         .text_color(if bucket.is_current {
-                            rgb(0x9ff4bc)
+                            rgb(0xf0f8f3)
                         } else {
-                            rgb(0x8fa69b)
+                            rgb(0x98a8a0)
                         })
                         .child(bucket.label.clone())
                 })),
@@ -1527,16 +1533,15 @@ fn milestones_and_habits_card(stats: &PeriodStats) -> Div {
                 .gap(rems(0.5))
                 .child(
                     div()
-                        .text_size(rems(0.95))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xdbe8e1))
+                        .text_color(rgb(0xf0f8f3))
                         .child("Milestones"),
                 )
                 .when_some(habit_line, |d, text| {
                     d.child(
                         div()
-                            .text_size(rems(0.82))
-                            .text_color(rgb(0xaabdb4))
+                            .text_size(rems(0.95))
+                            .text_color(rgb(0xb4c0ba))
                             .child(text),
                     )
                 }),
@@ -1549,12 +1554,12 @@ fn milestones_and_habits_card(stats: &PeriodStats) -> Div {
                     .gap(rems(0.4))
                     .children(stats.milestones.iter().map(|m| {
                         div()
-                            .px(rems(0.65))
-                            .py(rems(0.28))
+                            .px(rems(0.75))
+                            .py(rems(0.3))
                             .rounded_full()
-                            .bg(rgba(0x9ff4bc1c))
-                            .text_size(rems(0.82))
-                            .text_color(rgb(0xc8f5d8))
+                            .bg(rgba(0xffffff18))
+                            .text_size(rems(0.95))
+                            .text_color(rgb(0xe8f0ec))
                             .child(m.label.clone())
                     })),
             )
@@ -1563,9 +1568,9 @@ fn milestones_and_habits_card(stats: &PeriodStats) -> Div {
 
 fn review_eyebrow(text: impl Into<SharedString>) -> Div {
     div()
-        .text_size(rems(0.85))
+        .text_size(rems(0.95))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0x9ff4bc))
+        .text_color(rgb(0xb4c0ba))
         .child(text.into())
 }
 
@@ -1588,10 +1593,15 @@ fn review_slide_overview(review: &YearInReview) -> Div {
                 .text_size(rems(1.1))
                 .text_color(rgb(0xdbe8e1))
                 .whitespace_normal()
-                .child(if review.session_count == 0 {
+                .child(if review.total_seconds == 0 {
                     format!(
-                        "No local sessions recorded in {} yet. Play through Raesir to build your yearly story.",
+                        "No play history found for {} yet.",
                         review.year
+                    )
+                } else if review.session_count == 0 {
+                    format!(
+                        "Across {} games played in {} (imported from store history).",
+                        review.unique_games, review.year
                     )
                 } else {
                     format!(
@@ -1681,7 +1691,7 @@ fn review_slide_top_game(
                     div()
                         .text_size(rems(1.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0x9ff4bc))
+                        .text_color(rgb(0xe8f0ec))
                         .child(format_hours(top.total_seconds)),
                 )
                 .child(
@@ -1689,16 +1699,20 @@ fn review_slide_top_game(
                         .text_size(rems(1.))
                         .text_color(rgb(0xdbe8e1))
                         .whitespace_normal()
-                        .child(format!(
-                            "{share_pct}% of your total playtime across {} sessions.",
-                            top.session_count
-                        )),
+                        .child(if top.session_count > 0 {
+                            format!(
+                                "{share_pct}% of your total playtime across {} sessions.",
+                                top.session_count
+                            )
+                        } else {
+                            format!("{share_pct}% of your total playtime.")
+                        }),
                 )
                 .when_some(review.longest_session.as_ref(), |d, longest| {
                     d.child(
                         div()
-                            .text_size(rems(0.9))
-                            .text_color(rgb(0xaabdb4))
+                            .text_size(rems(0.95))
+                            .text_color(rgb(0xb4c0ba))
                             .child(format!(
                                 "Longest single session: {} ({})",
                                 format_duration(longest.duration_seconds),
@@ -1742,13 +1756,12 @@ fn review_slide_top_five(
                         .gap(rems(0.75))
                         .child(
                             div()
-                                .w(rems(1.4))
-                                .text_size(rems(1.))
+                                .w(rems(1.6))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(if idx == 0 {
-                                    rgb(0x9ff4bc)
+                                    rgb(0xf0f8f3)
                                 } else {
-                                    rgb(0xaabdb4)
+                                    rgb(0xb4c0ba)
                                 })
                                 .child(format!("#{}", idx + 1)),
                         )
@@ -1788,7 +1801,7 @@ fn review_slide_top_five(
                                             div()
                                                 .flex_none()
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0x9ff4bc))
+                                                .text_color(rgb(0xf0f8f3))
                                                 .child(format_duration(game.total_seconds)),
                                         ),
                                 )
@@ -1805,9 +1818,9 @@ fn review_slide_top_five(
                                                 .rounded_full()
                                                 .w(relative(ratio))
                                                 .bg(if idx == 0 {
-                                                    rgb(0x9ff4bc)
+                                                    rgb(0xf0f8f3)
                                                 } else {
-                                                    rgb(0x88d4ad)
+                                                    rgb(0xb4c0ba)
                                                 }),
                                         ),
                                 ),
@@ -1870,9 +1883,9 @@ fn review_slide_rhythm(review: &YearInReview) -> Div {
                                         .bg(if bucket.seconds == 0 {
                                             rgba(0xffffff18)
                                         } else if bucket.seconds == max_secs {
-                                            rgba(0x9ff4bcff)
+                                            rgba(0xf0f8f3ff)
                                         } else {
-                                            rgba(0x9ff4bcaa)
+                                            rgba(0xdce6e1aa)
                                         })
                                         .when(bucket.seconds == 0, |d| d.h(px(3.)))
                                         .when(bucket.seconds > 0, |d| {
@@ -1890,8 +1903,8 @@ fn review_slide_rhythm(review: &YearInReview) -> Div {
                             div()
                                 .flex_1()
                                 .text_center()
-                                .text_size(rems(0.75))
-                                .text_color(rgb(0xb5cac0))
+                                .text_size(rems(0.95))
+                                .text_color(rgb(0xb4c0ba))
                                 .child(b.label.clone())
                         })),
                 ),
@@ -1965,7 +1978,7 @@ fn review_slide_summary(
                                 div()
                                     .flex_none()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x9ff4bc))
+                                    .text_color(rgb(0xf0f8f3))
                                     .child(format_duration(g.total_seconds)),
                             )
                     })),
@@ -1986,12 +1999,11 @@ fn review_slide_summary(
                             .flex()
                             .items_center()
                             .justify_between()
-                            .text_size(rems(0.9))
                             .child(format!("{} beaten goal", review.year))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0x9ff4bc))
+                                    .text_color(rgb(0xf0f8f3))
                                     .child(format!("{} / {}", review.beaten_count, target)),
                             ),
                     )
@@ -2007,7 +2019,7 @@ fn review_slide_summary(
                                     .h_full()
                                     .rounded_full()
                                     .w(relative(pct))
-                                    .bg(rgb(0x9ff4bc)),
+                                    .bg(rgb(0xf0f8f3)),
                             ),
                     ),
             )
@@ -2020,8 +2032,8 @@ fn review_slide_summary(
                 .pt(rems(0.25))
                 .child(
                     div()
-                        .text_size(rems(0.88))
-                        .text_color(rgb(0xaabdb4))
+                        .text_size(rems(0.95))
+                        .text_color(rgb(0xb4c0ba))
                         .child("Save a 1200×675 translucent share card"),
                 )
                 .child(
@@ -2034,9 +2046,9 @@ fn review_slide_summary(
                         },
                     )
                     .rounded_full()
-                    .bg(rgba(0x9ff4bc2b))
-                    .text_color(rgb(0x9ff4bc))
-                    .hover(|s| s.bg(rgba(0x9ff4bc40)))
+                    .bg(rgba(0xffffff24))
+                    .text_color(rgb(0xf0f8f3))
+                    .hover(|s| s.bg(rgba(0xffffff34)))
                     .when(!exporting, |d| {
                         d.on_click(cx.listener(|this, _, _, cx| {
                             this.export_year_in_review_png(cx);
@@ -2050,22 +2062,22 @@ fn review_metric_pill(label: &'static str, value: String) -> Div {
     div()
         .flex_1()
         .min_w_0()
-        .px(rems(0.75))
-        .py(rems(0.55))
+        .px(rems(0.8))
+        .py(rems(0.6))
         .rounded(rems(0.85))
         .bg(rgba(0xffffff14))
         .flex()
         .flex_col()
-        .gap(rems(0.1))
+        .gap(rems(0.15))
         .child(
             div()
-                .text_size(rems(0.78))
-                .text_color(rgb(0xb5cac0))
+                .text_size(rems(0.95))
+                .text_color(rgb(0xb4c0ba))
                 .child(label),
         )
         .child(
             div()
-                .text_size(rems(1.05))
+                .text_size(rems(1.1))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(0xf0f8f3))
                 .truncate()

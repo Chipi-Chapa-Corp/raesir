@@ -243,10 +243,18 @@ pub struct ToolAvailability {
 
 impl ToolAvailability {
     pub fn probe() -> Self {
+        Self::probe_with_data(None)
+    }
+
+    pub fn probe_with_data(data_dir: Option<&Path>) -> Self {
+        let mangohud = data_dir
+            .and_then(crate::mangohud::managed_binary)
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| crate::discovery::program("mangohud"));
         Self {
             gamescope: crate::discovery::program("gamescope"),
             gamemoderun: crate::discovery::program("gamemoderun"),
-            mangohud: crate::discovery::program("mangohud"),
+            mangohud,
             bwrap: sandbox::detect_bwrap(),
             lsfg: lsfg::detect_install(),
             gpus: gpu::detect_gpus(),
@@ -421,6 +429,14 @@ pub fn apply_tuning(
             conf_path.to_string_lossy().into_owned(),
         );
         env.insert("MANGOHUD".into(), "1".into());
+        if let Some(layer_dir) = crate::mangohud::managed_layer_dir(data_dir) {
+            let layer_str = layer_dir.to_string_lossy().into_owned();
+            let merged = match env.get("VK_ADD_LAYER_PATH") {
+                Some(existing) if !existing.is_empty() => format!("{layer_str}:{existing}"),
+                _ => layer_str,
+            };
+            env.insert("VK_ADD_LAYER_PATH".into(), merged);
+        }
     } else if let Some(limit) = tuning.fps_limit.filter(|&v| v > 0) {
         env.insert("DXVK_FRAME_RATE".into(), limit.to_string());
         env.insert("VKD3D_FRAME_RATE".into(), limit.to_string());

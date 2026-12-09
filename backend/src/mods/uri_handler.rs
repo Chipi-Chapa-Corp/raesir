@@ -215,12 +215,25 @@ pub enum HandlerStatus {
 }
 
 const DESKTOP_FILE: &str = "com.chipichapa.raesir-mods.desktop";
+const FLATPAK_DESKTOP_FILE: &str = "com.chipichapa.raesir.desktop";
 const MIME_SCHEMES: [&str; 2] = ["x-scheme-handler/nxm", "x-scheme-handler/ror2mm"];
 
+fn running_in_flatpak() -> bool {
+    Path::new("/.flatpak-info").is_file()
+}
+
 pub fn desktop_entry_contents(exe: &Path) -> String {
-    let quoted = quote_desktop_exec(&exe.to_string_lossy());
+    desktop_entry_contents_for_env(exe, running_in_flatpak())
+}
+
+pub fn desktop_entry_contents_for_env(exe: &Path, is_flatpak: bool) -> String {
+    let exec_line = if is_flatpak {
+        format!("flatpak run {} %u", crate::storage::APP_ID)
+    } else {
+        format!("{} %u", quote_desktop_exec(&exe.to_string_lossy()))
+    };
     format!(
-        "[Desktop Entry]\nType=Application\nName=Raesir (Mods)\nComment=Handle Nexus Mods (nxm://) and Thunderstore (ror2mm://) links\nExec={quoted} %u\nIcon={}\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/nxm;x-scheme-handler/ror2mm;\n",
+        "[Desktop Entry]\nType=Application\nName=Raesir (Mods)\nComment=Handle Nexus Mods (nxm://) and Thunderstore (ror2mm://) links\nExec={exec_line}\nIcon={}\nTerminal=false\nNoDisplay=true\nMimeType=x-scheme-handler/nxm;x-scheme-handler/ror2mm;\n",
         crate::storage::APP_ID
     )
 }
@@ -254,22 +267,151 @@ pub fn parse_xdg_mime_output(output: &str) -> Option<String> {
 }
 
 pub fn status_from_handlers(handlers: &[Option<String>]) -> HandlerStatus {
-    let ours = |h: &Option<String>| h.as_deref() == Some(DESKTOP_FILE);
+    let ours = |h: &Option<String>| {
+        matches!(h.as_deref(), Some(DESKTOP_FILE) | Some(FLATPAK_DESKTOP_FILE))
+    };
     if !handlers.is_empty() && handlers.iter().all(ours) {
         HandlerStatus::Registered
-    } else if handlers
-        .iter()
-        .any(|h| h.as_deref().is_some_and(|name| name != DESKTOP_FILE))
-    {
+    } else if handlers.iter().any(|h| h.is_some() && !ours(h)) {
         HandlerStatus::Other
     } else {
         HandlerStatus::Unset
     }
 }
 
+pub fn read_mimeapps_default(text: &str, scheme: &str) -> Option<String> {
+    let mut in_default = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_default = line == "[Default Applications]";
+            continue;
+        }
+        if !in_default {
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=')
+            && lhs.trim() == scheme
+        {
+            return rhs
+                .split(';')
+                .map(str::trim)
+                .find(|entry| !entry.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    None
+}
+
+pub fn set_in_mimeapps(text: &str, desktop_file: &str) -> String {
+    let mut sections: Vec<(String, Vec<String>)> = Vec::new();
+    let mut current_header = String::new();
+    let mut current_lines: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if !current_header.is_empty() || !current_lines.is_empty() {
+                sections.push((current_header, current_lines));
+            }
+            current_header = trimmed.to_owned();
+            current_lines = Vec::new();
+        } else {
+            current_lines.push(line.to_owned());
+        }
+    }
+    if !current_header.is_empty() || !current_lines.is_empty() {
+        sections.push((current_header, current_lines));
+    }
+
+    let mut found_default = false;
+    for (header, lines) in &mut sections {
+        if header == "[Default Applications]" {
+            found_default = true;
+            for scheme in MIME_SCHEMES {
+                let entry = format!("{scheme}={desktop_file}");
+                if let Some(slot) = lines.iter_mut().find(|l| {
+                    l.split_once('=')
+                        .is_some_and(|(lhs, _)| lhs.trim() == scheme)
+                }) {
+                    *slot = entry;
+                } else {
+                    lines.push(entry);
+                }
+            }
+        }
+    }
+
+    if !found_default {
+        sections.push((
+            "[Default Applications]".into(),
+            MIME_SCHEMES
+                .iter()
+                .map(|scheme| format!("{scheme}={desktop_file}"))
+                .collect(),
+        ));
+    }
+
+    let mut out = String::new();
+    for (idx, (header, lines)) in sections.into_iter().enumerate() {
+        if idx > 0 && !out.ends_with("\n\n") && !out.is_empty() {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        if !header.is_empty() {
+            out.push_str(&header);
+            out.push('\n');
+        }
+        for line in lines {
+            if line.is_empty() && header.is_empty() {
+                continue;
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn refresh_desktop_database(applications: &Path) {
+    use std::process::{Command, Stdio};
+    let mut cmd = if running_in_flatpak() {
+        let mut c = Command::new("flatpak-spawn");
+        c.args(["--host", "update-desktop-database"]);
+        c
+    } else {
+        Command::new("update-desktop-database")
+    };
+    let _ = cmd
+        .arg(applications)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 pub fn handler_status() -> HandlerStatus {
     #[cfg(target_os = "linux")]
     {
+        if let Some(config) = xdg_config_dir() {
+            let mimeapps = config.join("mimeapps.list");
+            if let Ok(text) = fs::read_to_string(&mimeapps) {
+                let handlers: Vec<Option<String>> = MIME_SCHEMES
+                    .iter()
+                    .map(|scheme| read_mimeapps_default(&text, scheme))
+                    .collect();
+                let status = status_from_handlers(&handlers);
+                if status != HandlerStatus::Unset {
+                    return status;
+                }
+            }
+        }
         use std::process::{Command, Stdio};
         let handlers: Vec<Option<String>> = MIME_SCHEMES
             .iter()
@@ -294,29 +436,17 @@ pub fn handler_status() -> HandlerStatus {
 pub fn register_handlers(exe: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        use std::process::{Command, Stdio};
         let applications = xdg_applications_dir()?;
         write_desktop_entry(&applications, exe)?;
-        let status = Command::new("xdg-mime")
-            .arg("default")
-            .arg(DESKTOP_FILE)
-            .args(MIME_SCHEMES)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| format!("xdg-mime is required to register mod link handlers: {e}"))?;
-        if !status.success() {
-            return Err(format!(
-                "xdg-mime failed to register mod link handlers (exit {status})"
-            ));
-        }
-        let _ = Command::new("update-desktop-database")
-            .arg(&applications)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let config = xdg_config_dir().ok_or("Could not find config directory")?;
+        fs::create_dir_all(&config)
+            .map_err(|e| format!("Could not create {}: {e}", config.display()))?;
+        let mimeapps = config.join("mimeapps.list");
+        let existing = fs::read_to_string(&mimeapps).unwrap_or_default();
+        let updated = set_in_mimeapps(&existing, DESKTOP_FILE);
+        fs::write(&mimeapps, updated)
+            .map_err(|e| format!("Could not update {}: {e}", mimeapps.display()))?;
+        refresh_desktop_database(&applications);
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -329,7 +459,6 @@ pub fn register_handlers(exe: &Path) -> Result<(), String> {
 pub fn unregister_handlers() -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        use std::process::{Command, Stdio};
         let applications = xdg_applications_dir()?;
         let desktop_path = applications.join(DESKTOP_FILE);
         if desktop_path.exists() {
@@ -343,18 +472,14 @@ pub fn unregister_handlers() -> Result<(), String> {
         if let Some(config) = xdg_config_dir() {
             let mimeapps = config.join("mimeapps.list");
             if let Ok(text) = fs::read_to_string(&mimeapps) {
-                let updated = remove_from_mimeapps(&text, DESKTOP_FILE);
-                if updated != text {
-                    let _ = fs::write(&mimeapps, updated);
+                let cleaned = remove_from_mimeapps(&text, DESKTOP_FILE);
+                let cleaned = remove_from_mimeapps(&cleaned, FLATPAK_DESKTOP_FILE);
+                if cleaned != text {
+                    let _ = fs::write(&mimeapps, cleaned);
                 }
             }
         }
-        let _ = Command::new("update-desktop-database")
-            .arg(&applications)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        refresh_desktop_database(&applications);
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
@@ -365,7 +490,9 @@ pub fn unregister_handlers() -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn xdg_applications_dir() -> Result<PathBuf, String> {
-    if let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty()) {
+    if !running_in_flatpak()
+        && let Some(dir) = std::env::var_os("XDG_DATA_HOME").filter(|s| !s.is_empty())
+    {
         return Ok(PathBuf::from(dir).join("applications"));
     }
     let home = crate::platform::home().ok_or("Could not find home directory")?;
@@ -374,7 +501,9 @@ fn xdg_applications_dir() -> Result<PathBuf, String> {
 
 #[cfg(target_os = "linux")]
 fn xdg_config_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+    if !running_in_flatpak()
+        && let Some(dir) = std::env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty())
+    {
         return Some(PathBuf::from(dir));
     }
     crate::platform::home().map(|h| h.join(".config"))
@@ -543,6 +672,20 @@ mod tests {
         let cleaned = remove_from_mimeapps(mimeapps, DESKTOP_FILE);
         assert!(!cleaned.contains(DESKTOP_FILE));
         assert!(cleaned.contains("x-scheme-handler/ror2mm=other.desktop;"));
+
+        let added = set_in_mimeapps("[Added Associations]\ntext/plain=org.gnome.TextEditor.desktop\n", DESKTOP_FILE);
+        assert_eq!(
+            read_mimeapps_default(&added, "x-scheme-handler/nxm").as_deref(),
+            Some(DESKTOP_FILE)
+        );
+        assert_eq!(
+            read_mimeapps_default(&added, "x-scheme-handler/ror2mm").as_deref(),
+            Some(DESKTOP_FILE)
+        );
+        assert!(added.contains("text/plain=org.gnome.TextEditor.desktop"));
+
+        let flatpak_desktop = desktop_entry_contents_for_env(Path::new("/app/bin/raesir"), true);
+        assert!(flatpak_desktop.contains("Exec=flatpak run com.chipichapa.raesir %u\n"));
     }
 
     #[test]

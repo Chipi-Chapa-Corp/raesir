@@ -2,9 +2,10 @@
 Type=Application
 Name=Raesir
 Comment=One library for your games
-Exec=raesir
+Exec=raesir %u
 Icon=com.chipichapa.raesir
 Terminal=false
 Categories=Game;
 Keywords=games;launcher;Steam;mods;
+MimeType=x-scheme-handler/nxm;x-scheme-handler/ror2mm;
 StartupWMClass=com.chipichapa.raesir

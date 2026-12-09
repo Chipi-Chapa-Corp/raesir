@@ -702,7 +702,7 @@ impl Backend {
         if let Some(script) = tuning.pre_launch_script.as_deref() {
             raesir_backend::launch_tuning::run_script(script, &tuning.env_vars)?;
         }
-        let tools = raesir_backend::launch_tuning::ToolAvailability::probe();
+        let tools = raesir_backend::launch_tuning::ToolAvailability::probe_with_data(Some(&self.data));
         let prepared = raesir_backend::launch_tuning::apply_tuning(
             &action.target,
             game,
@@ -950,8 +950,18 @@ impl Backend {
         self.mangohud.set_config(cfg)
     }
 
-    pub fn mangohud_available(&self) -> bool {
-        raesir_backend::mangohud::available()
+    pub fn mangohud_state(&self) -> raesir_backend::mangohud::MangoHudInstallState {
+        raesir_backend::mangohud::detect_state(&self.data)
+    }
+
+    pub fn install_mangohud(&self) -> Result<(), String> {
+        self.ready()?;
+        raesir_backend::mangohud::install_managed(&self.data).map(|_| ())
+    }
+
+    pub fn uninstall_mangohud(&self) -> Result<(), String> {
+        self.ready()?;
+        raesir_backend::mangohud::uninstall_managed(&self.data)
     }
 
     pub fn game_tuning(&self, key: &str) -> raesir_backend::launch_tuning::GameTuning {
@@ -2275,9 +2285,33 @@ impl Backend {
         self.mod_manager.move_bethesda_plugin(game, plugin, delta)
     }
 
+    pub fn mod_uri_handlers_enabled(&self) -> bool {
+        lock(self.ui())
+            .get("mod_uri_handlers")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    pub fn set_mod_uri_handlers_enabled(&self, enabled: bool) {
+        lock(self.ui()).insert("mod_uri_handlers".into(), serde_json::json!(enabled));
+    }
+
     pub fn uri_handlers_registered(&self) -> bool {
         raesir_backend::mods::uri_handler::handler_status()
             == raesir_backend::mods::HandlerStatus::Registered
+    }
+
+    pub fn ensure_uri_handlers_on_startup(&self) -> bool {
+        if !self.mod_uri_handlers_enabled() {
+            return self.uri_handlers_registered();
+        }
+        if self.uri_handlers_registered() {
+            return true;
+        }
+        if self.fixture.is_some() || !cfg!(target_os = "linux") {
+            return false;
+        }
+        self.set_uri_handlers_registered(true).unwrap_or(false)
     }
 
     pub fn set_uri_handlers_registered(&self, enabled: bool) -> Result<bool, String> {
@@ -2285,9 +2319,13 @@ impl Backend {
             let exe = std::env::current_exe()
                 .map_err(|e| format!("Could not locate Raesir executable: {e}"))?;
             raesir_backend::mods::uri_handler::register_handlers(&exe)?;
+            self.set_mod_uri_handlers_enabled(true);
+            self.save_ui();
             Ok(true)
         } else {
             raesir_backend::mods::uri_handler::unregister_handlers()?;
+            self.set_mod_uri_handlers_enabled(false);
+            self.save_ui();
             Ok(false)
         }
     }
@@ -2845,6 +2883,40 @@ impl Backend {
         raesir_backend::game_sessions::game_history(&sessions, game_key, today, recent_limit)
     }
 
+    fn combined_sessions(&self, now: u64) -> Vec<raesir_backend::game_sessions::PlaySession> {
+        let mut sessions = lock(&self.sessions).all_sessions_including_active(now);
+        let report = self.latest_report();
+        let Some(report) = report else {
+            return sessions;
+        };
+        let mut local_by_game: HashMap<String, u64> = HashMap::new();
+        for s in &sessions {
+            *local_by_game.entry(s.game_key.clone()).or_default() += s.duration_seconds;
+        }
+        let snapshots = raesir_backend::player_stats::library_playtime_snapshots(
+            &report,
+            &self.cache.join("player-stats"),
+        );
+        for snap in snapshots {
+            let local = local_by_game.get(&snap.game_key).copied().unwrap_or(0);
+            let extra = snap.playtime_seconds.saturating_sub(local);
+            if extra == 0 {
+                continue;
+            }
+            let anchor = snap.last_played.unwrap_or(0);
+            sessions.push(raesir_backend::game_sessions::PlaySession {
+                id: format!("store:{}", snap.game_key),
+                game_key: snap.game_key,
+                title: snap.title,
+                started_at: anchor,
+                ended_at: anchor,
+                duration_seconds: extra,
+                imported: true,
+            });
+        }
+        sessions
+    }
+
     pub fn period_stats(
         &self,
         period: raesir_backend::game_sessions::StatsPeriod,
@@ -2853,8 +2925,8 @@ impl Backend {
     ) -> raesir_backend::game_sessions::PeriodStats {
         let now = raesir_backend::util::unix_now();
         let today = raesir_backend::game_sessions::date_from_unix(now);
+        let sessions = self.combined_sessions(now);
         let store = lock(&self.sessions);
-        let sessions = store.all_sessions_including_active(now);
         raesir_backend::game_sessions::aggregate_period(
             &sessions,
             period,
@@ -2872,15 +2944,15 @@ impl Backend {
     ) -> raesir_backend::game_sessions::YearInReview {
         let now = raesir_backend::util::unix_now();
         let today = raesir_backend::game_sessions::date_from_unix(now);
+        let sessions = self.combined_sessions(now);
         let store = lock(&self.sessions);
-        let sessions = store.all_sessions_including_active(now);
         raesir_backend::game_sessions::year_in_review(&sessions, year, today, store.goals(), titles)
     }
 
     pub fn available_stat_years(&self) -> Vec<i32> {
         let now = raesir_backend::util::unix_now();
         let today = raesir_backend::game_sessions::date_from_unix(now);
-        let sessions = lock(&self.sessions).all_sessions_including_active(now);
+        let sessions = self.combined_sessions(now);
         raesir_backend::game_sessions::available_years(&sessions, today)
     }
 
@@ -3604,7 +3676,23 @@ impl Backend {
     }
 
     pub fn detect_emulators(&self) -> Vec<raesir_backend::emulation::DetectedEmulator> {
-        raesir_backend::emulation::detect_emulators(&raesir_backend::emulation::SystemEnv)
+        raesir_backend::emulation::detect_emulators_with_data(
+            &raesir_backend::emulation::SystemEnv,
+            Some(&self.data),
+        )
+    }
+
+    pub fn install_emulator(
+        &self,
+        def_id: &str,
+    ) -> Result<raesir_backend::emulation::DetectedEmulator, String> {
+        self.ready()?;
+        raesir_backend::emulation::install_emulator(&self.data, def_id)
+    }
+
+    pub fn uninstall_emulator(&self, def_id: &str) -> Result<(), String> {
+        self.ready()?;
+        raesir_backend::emulation::uninstall_emulator(&self.data, def_id)
     }
 
     pub fn sideload_store(&self) -> raesir_backend::sideload::SideloadStore {
@@ -4667,6 +4755,7 @@ mod tests {
                 started_at: now.saturating_sub(3600),
                 ended_at: now.saturating_sub(1800),
                 duration_seconds: 1800,
+                imported: false,
             })
             .unwrap();
 
@@ -4699,6 +4788,73 @@ mod tests {
         assert_eq!(review.total_seconds, 1800);
         assert_eq!(review.beaten_count, 1);
         assert_eq!(review.goal_target, Some(5));
+    }
+
+    #[test]
+    fn store_playtime_populates_stats_and_year_in_review_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let now = raesir_backend::util::unix_now();
+        let mut seeded = raesir_backend::game_sessions::SessionStore::load(&data_dir);
+        seeded
+            .record_completed(raesir_backend::game_sessions::PlaySession {
+                id: "local-1".into(),
+                game_key: "steam:10".into(),
+                title: "Hades".into(),
+                started_at: now.saturating_sub(3600),
+                ended_at: now.saturating_sub(1800),
+                duration_seconds: 1800,
+                imported: false,
+            })
+            .unwrap();
+
+        let mut g1 = raesir_backend::catalog::entry("steam", "10", "Hades", vec![], "fixture");
+        g1.steam_play_history = Some(raesir_backend::model::SteamPlayHistory {
+            minutes_played: Some(120),
+            last_played: Some(now.saturating_sub(600)),
+        });
+        let mut g2 = raesir_backend::catalog::entry("steam", "20", "Balatro", vec![], "fixture");
+        g2.steam_play_history = Some(raesir_backend::model::SteamPlayHistory {
+            minutes_played: Some(180),
+            last_played: Some(now.saturating_sub(86_400)),
+        });
+
+        let report = Report {
+            host_os: Os::host(),
+            games: Vec::new(),
+            libraries: Vec::new(),
+            volumes: Vec::new(),
+            linux_systems: Vec::new(),
+            warnings: Vec::new(),
+            owned_account: None,
+            owned_source: String::new(),
+            epic: Default::default(),
+            ea: Default::default(),
+            catalog: vec![g1, g2],
+            scanned_at: now,
+        };
+        let backend = fixture(dir.path());
+        *backend.report.write().unwrap() = Some(Arc::new(report));
+
+        let today = raesir_backend::game_sessions::today_utc();
+        let year = raesir_backend::game_sessions::date_year(today);
+        let all = backend.period_stats(
+            raesir_backend::game_sessions::StatsPeriod::AllTime,
+            today,
+            &HashMap::new(),
+        );
+        assert_eq!(all.total_seconds, 18_000);
+        assert_eq!(all.unique_games, 2);
+        assert_eq!(all.top_games[0].title, "Balatro");
+        assert_eq!(all.top_games[1].total_seconds, 7_200);
+        assert_eq!(
+            all.longest_session.as_ref().map(|s| s.duration_seconds),
+            Some(1800)
+        );
+
+        let review = backend.year_in_review(year, &HashMap::new());
+        assert_eq!(review.total_seconds, 18_000);
+        assert_eq!(review.unique_games, 2);
     }
 
     #[test]

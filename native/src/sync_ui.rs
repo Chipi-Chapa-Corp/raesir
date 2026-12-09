@@ -1,6 +1,6 @@
 use crate::{
     Launcher,
-    views::{dialog_actions, modal, setting_switch, text_button},
+    views::{dialog_actions, input_container, modal, setting_switch, text_button},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -323,6 +323,7 @@ impl Launcher {
         let sync_backups = state.settings.sync_backups;
         let sync_saves = state.settings.sync_saves;
         let sync_screenshots = state.settings.sync_screenshots;
+        let backup_saves_enabled = self.backend.save_settings().enabled;
         let status_text = state
             .error
             .clone()
@@ -336,7 +337,7 @@ impl Launcher {
             });
         let is_error = state.error.is_some();
 
-        modal(30., |panel| {
+        modal(32., |panel| {
             panel
                 .child(
                     div()
@@ -346,6 +347,7 @@ impl Launcher {
                         .child(
                             div()
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(rems(1.25))
                                 .child("Sync & Backups"),
                         )
                         .child(
@@ -358,27 +360,23 @@ impl Launcher {
                     div()
                         .flex()
                         .flex_col()
-                        .gap(rems(0.45))
-                        .p(rems(0.75))
-                        .rounded(rems(0.85))
+                        .gap(rems(0.6))
+                        .p(rems(0.85))
+                        .rounded(rems(0.9))
                         .bg(rgba(0xffffff0f))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(rems(0.5))
+                                .gap(rems(0.75))
                                 .child(
                                     div()
-                                        .text_size(rems(0.95))
-                                        .text_color(rgb(0xb4c0ba))
+                                        .text_color(rgb(0xdce6e1))
                                         .child("Destination"),
                                 )
                                 .child(
                                     text_button("sync-provider-cycle", provider.label())
-                                        .px(rems(0.75))
-                                        .py(rems(0.35))
-                                        .text_size(rems(0.95))
                                         .bg(rgba(0xffffff14))
                                         .when(!busy, |d| {
                                             d.on_click(cx.listener(|this, _, _, cx| {
@@ -393,21 +391,17 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(rems(0.5))
+                                    .gap(rems(0.75))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(rems(0.9))
-                                            .text_color(rgb(0xaabbb2))
+                                            .text_color(rgb(0xb4c0ba))
                                             .child(dest_label.clone()),
                                     )
                                     .child(
                                         text_button("choose-sync-folder", "Browse…")
-                                            .px(rems(0.7))
-                                            .py(rems(0.35))
-                                            .text_size(rems(0.9))
                                             .bg(rgba(0xffffff14))
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(|this, _, _, cx| {
@@ -424,14 +418,9 @@ impl Launcher {
                                     .items_center()
                                     .gap(rems(0.5))
                                     .child(
-                                        div()
+                                        input_container()
                                             .flex_1()
                                             .min_w_0()
-                                            .px(rems(0.65))
-                                            .py(rems(0.4))
-                                            .rounded(rems(0.6))
-                                            .bg(rgba(0x00000044))
-                                            .text_size(rems(0.95))
                                             .child(
                                                 text_input("sync-remote-input")
                                                     .state(state.remote_input.downgrade())
@@ -451,10 +440,7 @@ impl Launcher {
                                     .when(provider.is_server(), |d| {
                                         d.child(
                                             text_button("connect-rclone-server", "Connect")
-                                                .px(rems(0.7))
-                                                .py(rems(0.35))
-                                                .text_size(rems(0.9))
-                                                .bg(rgba(0x9ff4bc22))
+                                                .bg(rgba(0xffffff22))
                                                 .when(!busy, |d| {
                                                     d.on_click(cx.listener(|this, _, _, cx| {
                                                         this.connect_rclone_provider(cx);
@@ -470,22 +456,18 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(rems(0.5))
+                                    .gap(rems(0.75))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(rems(0.9))
-                                            .text_color(rgb(0xaabbb2))
+                                            .text_color(rgb(0xb4c0ba))
                                             .child(dest_label.clone()),
                                     )
                                     .child(
                                         text_button("connect-rclone-oauth", "Connect")
-                                            .px(rems(0.75))
-                                            .py(rems(0.35))
-                                            .text_size(rems(0.9))
-                                            .bg(rgba(0x9ff4bc22))
+                                            .bg(rgba(0xffffff22))
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(|this, _, _, cx| {
                                                     this.connect_rclone_provider(cx);
@@ -499,6 +481,20 @@ impl Launcher {
                     div()
                         .flex()
                         .flex_col()
+                        .child(
+                            setting_switch(
+                                "backup-saves-setting",
+                                "Backup game saves automatically",
+                                backup_saves_enabled,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let backend = this.backend.clone();
+                                let mut settings = backend.save_settings();
+                                settings.enabled = !settings.enabled;
+                                let _ = backend.set_save_settings(&settings);
+                                cx.notify();
+                            })),
+                        )
                         .child(
                             setting_switch("sync-library-switch", "Library & playtime", sync_library)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -550,13 +546,13 @@ impl Launcher {
                         div()
                             .id("backup-restore-list")
                             .w_full()
-                            .max_h(rems(11.))
+                            .max_h(rems(12.))
                             .overflow_y_scroll()
                             .track_scroll(&state.scroll)
                             .flex()
                             .flex_col()
-                            .gap(rems(0.35))
-                            .pt(rems(0.4))
+                            .gap(rems(0.4))
+                            .pt(rems(0.5))
                             .border_t_1()
                             .border_color(rgba(0xffffff1a))
                             .when(state.backups.is_empty(), |d| {
@@ -565,18 +561,14 @@ impl Launcher {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .py(rems(0.3))
+                                        .py(rems(0.35))
                                         .child(
                                             div()
-                                                .text_size(rems(0.9))
-                                                .text_color(rgb(0xaabbb2))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child("No collection snapshots yet."),
                                         )
                                         .child(
                                             text_button("create-snapshot-now", "Snapshot now")
-                                                .px(rems(0.65))
-                                                .py(rems(0.3))
-                                                .text_size(rems(0.9))
                                                 .bg(rgba(0xffffff14))
                                                 .when(!busy, |d| {
                                                     d.on_click(cx.listener(|this, _, _, cx| {
@@ -603,10 +595,10 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(rems(0.5))
-                                    .px(rems(0.65))
-                                    .py(rems(0.45))
-                                    .rounded(rems(0.65))
+                                    .gap(rems(0.6))
+                                    .px(rems(0.75))
+                                    .py(rems(0.55))
+                                    .rounded(rems(0.7))
                                     .bg(rgba(0xffffff0f))
                                     .child(
                                         div()
@@ -614,24 +606,21 @@ impl Launcher {
                                             .min_w_0()
                                             .flex()
                                             .flex_col()
+                                            .gap(rems(0.15))
                                             .child(
                                                 div()
-                                                    .text_size(rems(0.9))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .child(when),
                                             )
                                             .child(
                                                 div()
-                                                    .text_size(rems(0.82))
-                                                    .text_color(rgb(0xaabbb2))
+                                                    .text_size(rems(0.95))
+                                                    .text_color(rgb(0xb4c0ba))
                                                     .child(meta),
                                             ),
                                     )
                                     .child(
                                         text_button(("restore-backup", idx), "Restore")
-                                            .px(rems(0.65))
-                                            .py(rems(0.3))
-                                            .text_size(rems(0.88))
                                             .bg(rgba(0xffffff14))
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(move |this, _, _, cx| {
@@ -645,11 +634,11 @@ impl Launcher {
                 .when_some(status_text, |d, line| {
                     d.child(
                         div()
-                            .text_size(rems(0.88))
+                            .text_size(rems(0.95))
                             .text_color(if is_error {
                                 rgb(0xffb4b4)
                             } else {
-                                rgb(0xaabbb2)
+                                rgb(0xb4c0ba)
                             })
                             .whitespace_normal()
                             .child(line),
@@ -677,7 +666,7 @@ impl Launcher {
                                 "sync-now-button",
                                 if busy { "Syncing…" } else { "Sync now" },
                             )
-                            .bg(rgba(0x9ff4bc22))
+                            .bg(rgba(0xffffff24))
                             .when(!busy, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_sync_now(cx);

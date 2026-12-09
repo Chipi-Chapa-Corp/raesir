@@ -1,10 +1,12 @@
 use crate::{
     Launcher,
     icons::icon,
-    views::{modal, setting_switch, text_button},
+    views::{choice_chip, modal, setting_switch, text_button},
 };
 use gpui::{prelude::*, *};
-use raesir_backend::mangohud::{HudPosition, MangoHudConfig, MangoHudPreset};
+use raesir_backend::mangohud::{
+    HudPosition, MangoHudConfig, MangoHudInstallState, MangoHudPreset,
+};
 
 const FPS_LIMIT_CHOICES: [Option<u32>; 7] = [
     None,
@@ -18,35 +20,10 @@ const FPS_LIMIT_CHOICES: [Option<u32>; 7] = [
 
 pub(crate) struct MangoHudModalState {
     pub config: MangoHudConfig,
-    pub available: bool,
+    pub install_state: MangoHudInstallState,
+    pub installing: bool,
     pub return_to_game_settings: Option<String>,
     pub scroll: ScrollHandle,
-}
-
-fn choice_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(rems(0.6))
-        .py(rems(0.28))
-        .rounded_full()
-        .cursor_pointer()
-        .text_size(rems(0.88))
-        .bg(if selected {
-            rgba(0x9ff4bc2e)
-        } else {
-            rgba(0xffffff12)
-        })
-        .text_color(if selected {
-            rgb(0x9ff4bc)
-        } else {
-            rgb(0xdce6e0)
-        })
-        .hover(|s| s.bg(rgba(0xffffff22)))
-        .child(label.into())
 }
 
 fn metric_check(
@@ -59,9 +36,9 @@ fn metric_check(
         .w(relative(0.47))
         .flex()
         .items_center()
-        .gap(rems(0.5))
-        .px(rems(0.55))
-        .py(rems(0.35))
+        .gap(rems(0.55))
+        .px(rems(0.6))
+        .py(rems(0.4))
         .rounded(rems(0.6))
         .cursor_pointer()
         .hover(|s| s.bg(rgba(0xffffff12)))
@@ -70,20 +47,20 @@ fn metric_check(
                 .flex()
                 .items_center()
                 .justify_center()
-                .size(rems(1.05))
+                .size(rems(1.15))
                 .flex_none()
-                .rounded(rems(0.25))
+                .rounded(rems(0.3))
                 .border_1()
                 .border_color(rgba(0xffffff70))
                 .when(checked, |d| {
-                    d.bg(rgb(0x9ff4bc)).border_color(rgb(0x9ff4bc)).child(
+                    d.bg(rgb(0xf0f8f3)).border_color(rgb(0xf0f8f3)).child(
                         icon("check")
-                            .size(rems(0.85))
-                            .text_color(rgb(0x20342a)),
+                            .size(rems(0.9))
+                            .text_color(rgb(0x1c1c1c)),
                     )
                 }),
         )
-        .child(div().text_size(rems(0.92)).child(label))
+        .child(div().child(label))
 }
 
 impl Launcher {
@@ -96,11 +73,74 @@ impl Launcher {
         self.game_menu = None;
         self.mangohud_modal = Some(MangoHudModalState {
             config: self.backend.mangohud_config(),
-            available: self.backend.mangohud_available(),
+            install_state: self.backend.mangohud_state(),
+            installing: false,
             return_to_game_settings: return_to_game,
             scroll: ScrollHandle::new(),
         });
         cx.notify();
+    }
+
+    fn install_mangohud(&mut self, cx: &mut Context<Self>) {
+        if self.mangohud_modal.as_ref().is_none_or(|s| s.installing) {
+            return;
+        }
+        if let Some(state) = &mut self.mangohud_modal {
+            state.installing = true;
+        }
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.install_mangohud() })
+                .await;
+            this.update(cx, |this, cx| {
+                let next_state = this.backend.mangohud_state();
+                if let Some(state) = &mut this.mangohud_modal {
+                    state.installing = false;
+                    state.install_state = next_state;
+                }
+                match result {
+                    Ok(()) => this.notice("MangoHud installed.".into(), cx),
+                    Err(err) => this.notice(err, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn uninstall_mangohud(&mut self, cx: &mut Context<Self>) {
+        if self.mangohud_modal.as_ref().is_none_or(|s| s.installing) {
+            return;
+        }
+        if let Some(state) = &mut self.mangohud_modal {
+            state.installing = true;
+        }
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.uninstall_mangohud() })
+                .await;
+            this.update(cx, |this, cx| {
+                let next_state = this.backend.mangohud_state();
+                if let Some(state) = &mut this.mangohud_modal {
+                    state.installing = false;
+                    state.install_state = next_state;
+                }
+                match result {
+                    Ok(()) => this.notice("MangoHud uninstalled.".into(), cx),
+                    Err(err) => this.notice(err, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn close_mangohud_settings(&mut self, cx: &mut Context<Self>) {
@@ -158,17 +198,74 @@ impl Launcher {
                             ),
                         ),
                 )
-                .when(!state.available, |d| {
+                .when(!state.install_state.available(), |d| {
+                    let installing = state.installing;
                     d.child(
                         div()
-                            .px(rems(0.75))
-                            .py(rems(0.5))
-                            .rounded(rems(0.8))
-                            .bg(rgba(0xffcf701f))
-                            .text_size(rems(0.88))
-                            .text_color(rgb(0xffcf70))
-                            .whitespace_normal()
-                            .child("MangoHud was not detected on this system. Install the mangohud package to display the overlay."),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(rems(0.75))
+                            .px(rems(0.85))
+                            .py(rems(0.6))
+                            .rounded(rems(0.85))
+                            .bg(rgba(0xffffff12))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .text_color(rgb(0xdce6e1))
+                                    .child("MangoHud is not installed yet."),
+                            )
+                            .child(
+                                text_button(
+                                    "install-mangohud",
+                                    if installing {
+                                        "Installing…"
+                                    } else {
+                                        "Install MangoHud"
+                                    },
+                                )
+                                .bg(rgba(0xffffff24))
+                                .when(!installing, |b| {
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_mangohud(cx);
+                                    }))
+                                }),
+                            ),
+                    )
+                })
+                .when(state.install_state == MangoHudInstallState::Managed, |d| {
+                    let busy = state.installing;
+                    d.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(rems(0.75))
+                            .px(rems(0.85))
+                            .py(rems(0.55))
+                            .rounded(rems(0.85))
+                            .bg(rgba(0xffffff0f))
+                            .child(
+                                div()
+                                    .text_color(rgb(0xb4c0ba))
+                                    .child("Installed via Raesir"),
+                            )
+                            .child(
+                                text_button(
+                                    "uninstall-mangohud",
+                                    if busy { "Removing…" } else { "Uninstall" },
+                                )
+                                .bg(rgba(0xff6b6b33))
+                                .text_color(rgb(0xffb4b4))
+                                .when(!busy, |b| {
+                                    b.on_click(cx.listener(|this, _, _, cx| {
+                                        this.uninstall_mangohud(cx);
+                                    }))
+                                }),
+                            ),
                     )
                 })
                 .child(
@@ -201,8 +298,7 @@ impl Launcher {
                                         .gap(rems(0.4))
                                         .child(
                                             div()
-                                                .text_size(rems(0.9))
-                                                .text_color(rgb(0xaabdb4))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child("Preset"),
                                         )
                                         .child(div().flex().flex_wrap().gap(rems(0.35)).children(
@@ -230,8 +326,7 @@ impl Launcher {
                                         .gap(rems(0.3))
                                         .child(
                                             div()
-                                                .text_size(rems(0.9))
-                                                .text_color(rgb(0xaabdb4))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child("Metrics"),
                                         )
                                         .child(
@@ -432,8 +527,7 @@ impl Launcher {
                                         .gap(rems(0.4))
                                         .child(
                                             div()
-                                                .text_size(rems(0.9))
-                                                .text_color(rgb(0xaabdb4))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child("Position"),
                                         )
                                         .child(div().flex().flex_wrap().gap(rems(0.35)).children(
@@ -573,8 +667,7 @@ impl Launcher {
                                         .gap(rems(0.4))
                                         .child(
                                             div()
-                                                .text_size(rems(0.9))
-                                                .text_color(rgb(0xaabdb4))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child("Global FPS limit"),
                                         )
                                         .child(div().flex().flex_wrap().gap(rems(0.35)).children(

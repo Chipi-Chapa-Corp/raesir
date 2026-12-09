@@ -30,7 +30,6 @@ pub(crate) fn chip_button(
         .rounded_full()
         .px(rems(0.85))
         .py(rems(0.38))
-        .text_size(rems(0.92))
         .cursor_pointer()
         .when(selected, |d| {
             d.bg(rgba(0xdcece4f2))
@@ -101,8 +100,8 @@ pub(crate) fn memory_estimate_bar(
             .gap(rems(0.1))
             .child(
                 div()
-                    .text_size(rems(0.78))
-                    .text_color(rgb(0x95a89e))
+                    .text_size(rems(0.95))
+                    .text_color(rgb(0xb4c0ba))
                     .child(label),
             )
             .child(
@@ -247,11 +246,10 @@ impl Launcher {
                 };
                 div()
                     .rounded(rems(0.9))
-                    .bg(rgba(0x9ff4bc26))
+                    .bg(rgba(0xffffff1a))
                     .px(rems(0.9))
-                    .py(rems(0.55))
-                    .text_size(rems(0.9))
-                    .text_color(rgb(0xbff8d2))
+                    .py(rems(0.6))
+                    .text_color(rgb(0xf0f8f3))
                     .child(format!(
                         "Recording {monitor} · {} ({tag})",
                         codec.label()
@@ -259,11 +257,10 @@ impl Launcher {
             }
             (Some(BackendCapability::Ready { backend_name, info }), _) => div()
                 .rounded(rems(0.9))
-                .bg(rgba(0x9ff4bc1a))
+                .bg(rgba(0xffffff12))
                 .px(rems(0.9))
-                .py(rems(0.55))
-                .text_size(rems(0.9))
-                .text_color(rgb(0xbff8d2))
+                .py(rems(0.6))
+                .text_color(rgb(0xdce6e1))
                 .child(format!(
                     "{backend_name} {} · {} GPU · {} hardware monitor(s)",
                     info.version_text(),
@@ -274,8 +271,7 @@ impl Launcher {
                 .rounded(rems(0.9))
                 .bg(rgba(0xffb86c22))
                 .px(rems(0.9))
-                .py(rems(0.55))
-                .text_size(rems(0.9))
+                .py(rems(0.6))
                 .text_color(rgb(0xf4d4a6))
                 .whitespace_normal()
                 .child(reason.clone()),
@@ -283,9 +279,8 @@ impl Launcher {
                 .rounded(rems(0.9))
                 .bg(rgba(0xffffff12))
                 .px(rems(0.9))
-                .py(rems(0.55))
-                .text_size(rems(0.9))
-                .text_color(rgb(0xaabdb4))
+                .py(rems(0.6))
+                .text_color(rgb(0xb4c0ba))
                 .child("Probing GPU video encoders…"),
         };
 
@@ -610,8 +605,8 @@ impl Launcher {
                                         )
                                         .child(
                                             div()
-                                                .text_size(rems(0.82))
-                                                .text_color(rgb(0x93a89d))
+                                                .text_size(rems(0.95))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .truncate()
                                                 .child(save_dir_text),
                                         ),
@@ -681,7 +676,7 @@ impl Launcher {
                         .bg(rgba(0xffffff0f))
                         .px(rems(0.9))
                         .py(rems(0.55))
-                        .text_size(rems(0.88))
+                        .text_size(rems(0.95))
                         .text_color(rgb(0xb8cbc1))
                         .child(format!(
                             "Trigger: {} · Save clip: {}",

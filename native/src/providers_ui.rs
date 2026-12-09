@@ -35,6 +35,108 @@ impl Launcher {
     pub(crate) fn open_providers(&mut self, cx: &mut Context<Self>) {
         self.menu = false;
         self.providers_open = true;
+        self.refresh_detected_emulators(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_detected_emulators(&mut self, cx: &mut Context<Self>) {
+        if self.emulators_detecting {
+            return;
+        }
+        self.emulators_detecting = true;
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let detected = cx
+                .background_executor()
+                .spawn(async move { backend.detect_emulators() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.detected_emulators = detected.clone();
+                this.emulators_detecting = false;
+                if let Some(modal) = &mut this.sideload_modal {
+                    modal.detected = detected;
+                    modal.detecting = false;
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_emulator_provider(&mut self, def_id: String, cx: &mut Context<Self>) {
+        if self.closing || self.emulator_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let id_for_task = def_id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let installed = backend.install_emulator(&id_for_task)?;
+                    let detected = backend.detect_emulators();
+                    Ok::<_, String>((installed, detected))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.emulator_task = None;
+                match result {
+                    Ok((installed, detected)) => {
+                        this.detected_emulators = detected.clone();
+                        let installed_id = installed.definition_id.clone();
+                        let installed_name = installed.name.clone();
+                        if let Some(modal) = &mut this.sideload_modal {
+                            modal.detected = detected;
+                            if modal.selected_emulator == installed_id {
+                                this.select_emulator_in_modal(&installed_id, cx);
+                            }
+                        }
+                        this.notice(format!("{installed_name} installed."), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.emulator_task = Some((def_id, ProviderAction::Install, task));
+        cx.notify();
+    }
+
+    pub(crate) fn uninstall_emulator_provider(&mut self, def_id: String, cx: &mut Context<Self>) {
+        if self.closing || self.emulator_task.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let id_for_task = def_id.clone();
+        let label = raesir_backend::emulation::definition(&def_id)
+            .map_or(def_id.clone(), |d| d.name.to_owned());
+        let task = cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    backend.uninstall_emulator(&id_for_task)?;
+                    Ok::<_, String>(backend.detect_emulators())
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.emulator_task = None;
+                match result {
+                    Ok(detected) => {
+                        this.detected_emulators = detected.clone();
+                        if let Some(modal) = &mut this.sideload_modal {
+                            modal.detected = detected;
+                        }
+                        this.notice(format!("{label} uninstalled."), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.emulator_task = Some((def_id, ProviderAction::Uninstall, task));
         cx.notify();
     }
 
@@ -736,29 +838,29 @@ impl Launcher {
                                                 )
                                                 .child(
                                                     div()
-                                                        .px(rems(0.5))
+                                                        .px(rems(0.55))
                                                         .py(rems(0.15))
                                                         .rounded_full()
-                                                        .text_size(rems(0.9))
+                                                        .text_size(rems(0.95))
                                                         .bg(if status.detected {
-                                                            rgba(0x9ff4bc22)
+                                                            rgba(0xffffff22)
                                                         } else {
-                                                            rgba(0xffffff16)
+                                                            rgba(0xffffff12)
                                                         })
                                                         .text_color(if status.detected {
-                                                            rgb(0x9ff4bc)
+                                                            rgb(0xf0f8f3)
                                                         } else {
-                                                            rgb(0xc8d2cd)
+                                                            rgb(0xb4c0ba)
                                                         })
                                                         .child(state_label),
                                                 )
                                                 .when_some(gog_user, |d, user| {
                                                     d.child(
                                                         div()
-                                                            .px(rems(0.5))
+                                                            .px(rems(0.55))
                                                             .py(rems(0.15))
                                                             .rounded_full()
-                                                            .text_size(rems(0.9))
+                                                            .text_size(rems(0.95))
                                                             .bg(rgba(0xffffff16))
                                                             .text_color(rgb(0xd7e3dd))
                                                             .child(user),
@@ -860,7 +962,7 @@ impl Launcher {
                                                             .bg(if signed_in {
                                                                 rgba(0xff8f8f22)
                                                             } else {
-                                                                rgba(0x9ff4bc22)
+                                                                rgba(0xffffff24)
                                                             })
                                                             .when(!busy, |d| {
                                                                 d.on_click(cx.listener(
@@ -929,7 +1031,7 @@ impl Launcher {
                                                             ("provider-install", idx),
                                                             install_label,
                                                         )
-                                                        .bg(rgba(0x9ff4bc22))
+                                                        .bg(rgba(0xffffff24))
                                                         .when(!busy, |d| {
                                                             d.on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -1030,7 +1132,7 @@ impl Launcher {
                                                                         "Connect"
                                                                     },
                                                                 )
-                                                                .bg(rgba(0x9ff4bc22))
+                                                                .bg(rgba(0xffffff24))
                                                                 .when(!busy, |d| {
                                                                     d.on_click(cx.listener(
                                                                         |this, _, _, cx| {
@@ -1044,6 +1146,10 @@ impl Launcher {
                                                     ),
                                             )
                                         },
+                                    )
+                                    .when(
+                                        id == ProviderId::Emulated,
+                                        |d| d.child(self.emulated_downloads_section(cx)),
                                     )
                                     .when(
                                         id == ProviderId::Xbox && status.managed_installed,
@@ -1173,29 +1279,29 @@ impl Launcher {
                             )
                             .child(
                                 div()
-                                    .px(rems(0.5))
+                                    .px(rems(0.55))
                                     .py(rems(0.15))
                                     .rounded_full()
-                                    .text_size(rems(0.9))
+                                    .text_size(rems(0.95))
                                     .bg(if signed_in {
-                                        rgba(0x9ff4bc22)
+                                        rgba(0xffffff22)
                                     } else {
-                                        rgba(0xffffff16)
+                                        rgba(0xffffff12)
                                     })
                                     .text_color(if signed_in {
-                                        rgb(0x9ff4bc)
+                                        rgb(0xf0f8f3)
                                     } else {
-                                        rgb(0xc8d2cd)
+                                        rgb(0xb4c0ba)
                                     })
                                     .child(badge_label),
                             )
                             .when_some(points_badge, |d, pts| {
                                 d.child(
                                     div()
-                                        .px(rems(0.5))
+                                        .px(rems(0.55))
                                         .py(rems(0.15))
                                         .rounded_full()
-                                        .text_size(rems(0.9))
+                                        .text_size(rems(0.95))
                                         .bg(rgba(0xf3ce6822))
                                         .text_color(rgb(0xf3ce68))
                                         .child(pts),
@@ -1234,7 +1340,6 @@ impl Launcher {
                                         .cursor_pointer()
                                         .child(
                                             div()
-                                                .text_size(rems(0.9))
                                                 .text_color(rgb(0xc8d2cd))
                                                 .child("Hardcore"),
                                         )
@@ -1282,7 +1387,7 @@ impl Launcher {
                                             "Sign in"
                                         },
                                     )
-                                    .bg(rgba(0x9ff4bc22))
+                                    .bg(rgba(0xffffff24))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.retro_sign_in_open = !this.retro_sign_in_open;
                                         if !this.retro_sign_in_open {
@@ -1337,7 +1442,6 @@ impl Launcher {
                                                 .cursor_pointer()
                                                 .child(
                                                     div()
-                                                        .text_size(rems(0.9))
                                                         .text_color(rgb(0xc8d2cd))
                                                         .child("Hardcore"),
                                                 )
@@ -1357,7 +1461,6 @@ impl Launcher {
                                                 .cursor_pointer()
                                                 .child(
                                                     div()
-                                                        .text_size(rems(0.9))
                                                         .text_color(rgb(0xc8d2cd))
                                                         .child("Sync emulators"),
                                                 )
@@ -1388,7 +1491,7 @@ impl Launcher {
                                                 "retro-connect",
                                                 if busy { "Signing in…" } else { "Connect" },
                                             )
-                                            .bg(rgba(0x9ff4bc22))
+                                            .bg(rgba(0xffffff24))
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(|this, _, _, cx| {
                                                     this.submit_retro_sign_in(cx);
@@ -1401,6 +1504,131 @@ impl Launcher {
             })
             .into_any_element()
     }
+
+    fn emulated_downloads_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let specs = raesir_backend::emulation::install_specs();
+        if specs.is_empty() {
+            return div().into_any_element();
+        }
+        let active = self
+            .emulator_task
+            .as_ref()
+            .map(|(id, action, _)| (id.as_str(), *action));
+        let any_busy = active.is_some();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.4))
+            .pt(rems(0.35))
+            .border_t_1()
+            .border_color(rgba(0xffffff16))
+            .children(specs.iter().enumerate().map(|(idx, spec)| {
+                let detected = self
+                    .detected_emulators
+                    .iter()
+                    .find(|d| d.definition_id == spec.id);
+                let row_action = active.and_then(|(id, act)| (id == spec.id).then_some(act));
+                let installed = detected.is_some();
+                let uninstallable = detected
+                    .is_some_and(|d| matches!(d.source.as_str(), "Raesir" | "Flatpak"));
+                let status_text = match detected {
+                    Some(d) => format!("{} · {}", spec.console_label, d.source),
+                    None => spec.console_label.to_owned(),
+                };
+                let id_install = spec.id.to_owned();
+                let id_uninstall = spec.id.to_owned();
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.6))
+                    .px(rems(0.65))
+                    .py(rems(0.45))
+                    .rounded(rems(0.65))
+                    .bg(rgba(0xffffff0a))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.5))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(spec.name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(rems(0.95))
+                                    .text_color(rgb(0xb4c0ba))
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(rems(0.35))
+                            .when(!installed, |d| {
+                                let label = if row_action == Some(ProviderAction::Install) {
+                                    ProviderAction::Install.label()
+                                } else {
+                                    "Install"
+                                };
+                                d.child(
+                                    text_button(("emu-provider-install", idx), label)
+                                        .bg(rgba(0xffffff22))
+                                        .when(!any_busy, |b| {
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.install_emulator_provider(
+                                                    id_install.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                        }),
+                                )
+                            })
+                            .when(installed && uninstallable, |d| {
+                                let label = if row_action == Some(ProviderAction::Uninstall) {
+                                    ProviderAction::Uninstall.label()
+                                } else {
+                                    "Uninstall"
+                                };
+                                d.child(
+                                    text_button(("emu-provider-uninstall", idx), label)
+                                        .bg(rgba(0xff6b6b33))
+                                        .text_color(rgb(0xffb4b4))
+                                        .when(!any_busy, |b| {
+                                            b.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.uninstall_emulator_provider(
+                                                    id_uninstall.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                        }),
+                                )
+                            })
+                            .when(installed && !uninstallable, |d| {
+                                d.child(
+                                    div()
+                                        .px(rems(0.6))
+                                        .py(rems(0.2))
+                                        .rounded_full()
+                                        .text_size(rems(0.95))
+                                        .bg(rgba(0xffffff16))
+                                        .text_color(rgb(0xdce6e1))
+                                        .child("Detected"),
+                                )
+                            }),
+                    )
+            }))
+            .into_any_element()
+    }
 }
 
 fn inline_input(
@@ -1410,9 +1638,12 @@ fn inline_input(
 ) -> Div {
     pill()
         .w_full()
+        .min_h(rems(2.65))
+        .flex()
+        .items_center()
         .rounded(rems(0.75))
-        .px(rems(0.75))
-        .py(rems(0.2))
+        .px(rems(0.85))
+        .py(rems(0.45))
         .bg(rgba(0x121212b3))
         .child(
             text_input(id)
@@ -1425,7 +1656,6 @@ fn inline_input(
                 .overflow_x_scroll()
                 .text_size(rems(1.0))
                 .line_height(rems(1.5))
-                .py(rems(0.25))
                 .caret_color(rgb_to_hsla(rgb(0xf0f8f3)))
                 .selection_color(rgb_to_hsla(rgba(0xffffff40)))
                 .caret_blink_interval_500ms(),

@@ -1573,7 +1573,7 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             let registered = cx
                 .background_executor()
-                .spawn(async move { backend.uri_handlers_registered() })
+                .spawn(async move { backend.ensure_uri_handlers_on_startup() })
                 .await;
             this.update(cx, |this, cx| {
                 if this.uri_handlers_registered != registered {

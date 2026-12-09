@@ -466,26 +466,245 @@ impl MangoHudStore {
     }
 }
 
+pub fn managed_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("tools/mangohud")
+}
+
+pub fn managed_binary(data_dir: &Path) -> Option<PathBuf> {
+    let bin = managed_root(data_dir).join("usr/bin/mangohud");
+    bin.is_file().then_some(bin)
+}
+
+pub fn managed_layer_dir(data_dir: &Path) -> Option<PathBuf> {
+    let dir = managed_root(data_dir).join("usr/share/vulkan/implicit_layer.d");
+    dir.join("MangoHud.x86_64.json").is_file().then_some(dir)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MangoHudInstallState {
+    NotInstalled,
+    System,
+    Managed,
+}
+
+impl MangoHudInstallState {
+    pub fn available(self) -> bool {
+        !matches!(self, Self::NotInstalled)
+    }
+}
+
+pub fn detect_state(data_dir: &Path) -> MangoHudInstallState {
+    if managed_binary(data_dir).is_some() {
+        return MangoHudInstallState::Managed;
+    }
+    if available() {
+        return MangoHudInstallState::System;
+    }
+    MangoHudInstallState::NotInstalled
+}
+
 pub fn available() -> bool {
     if crate::discovery::program("mangohud").is_some() {
         return true;
     }
     #[cfg(target_os = "linux")]
     {
-        let layer_dirs = [
-            "/usr/share/vulkan/implicit_layer.d",
-            "/usr/local/share/vulkan/implicit_layer.d",
-            "/etc/vulkan/implicit_layer.d",
+        if Path::new("/run/host/usr/bin/mangohud").is_file() {
+            return true;
+        }
+        let mut layer_dirs: Vec<PathBuf> = vec![
+            PathBuf::from("/usr/share/vulkan/implicit_layer.d"),
+            PathBuf::from("/usr/local/share/vulkan/implicit_layer.d"),
+            PathBuf::from("/etc/vulkan/implicit_layer.d"),
+            PathBuf::from("/run/host/usr/share/vulkan/implicit_layer.d"),
         ];
+        if let Some(home) = crate::platform::home() {
+            layer_dirs.push(home.join(".local/share/vulkan/implicit_layer.d"));
+        }
         let manifests = ["MangoHud.x86_64.json", "MangoHud.json"];
         if layer_dirs
             .iter()
-            .any(|dir| manifests.iter().any(|m| Path::new(dir).join(m).is_file()))
+            .any(|dir| manifests.iter().any(|m| dir.join(m).is_file()))
         {
             return true;
         }
     }
     false
+}
+
+#[cfg(target_os = "linux")]
+pub fn install_managed(data_dir: &Path) -> Result<PathBuf, String> {
+    use flate2::read::GzDecoder;
+    use std::{fs, io::Cursor, time::Duration};
+    use tar::Archive;
+
+    let client = crate::http::build(
+        reqwest::blocking::Client::builder(),
+        Duration::from_secs(300),
+    )?;
+    let release: serde_json::Value = client
+        .get("https://api.github.com/repos/flightlessmango/MangoHud/releases/latest")
+        .header(reqwest::header::USER_AGENT, "raesir")
+        .send()
+        .map_err(|e| format!("Could not check MangoHud release: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Could not check MangoHud release: {e}"))?
+        .json()
+        .map_err(|e| format!("Invalid MangoHud release metadata: {e}"))?;
+
+    let asset_url = release
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                let name = a.get("name")?.as_str()?;
+                let url = a.get("browser_download_url")?.as_str()?;
+                if name.ends_with(".tar.gz") && !name.contains("Source") {
+                    Some(url.to_owned())
+                } else {
+                    None
+                }
+            })
+        })
+        .ok_or("Could not find prebuilt MangoHud Linux archive in latest GitHub release")?;
+
+    let bytes = client
+        .get(&asset_url)
+        .header(reqwest::header::USER_AGENT, "raesir")
+        .send()
+        .map_err(|e| format!("Could not download MangoHud: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Could not download MangoHud: {e}"))?
+        .bytes()
+        .map_err(|e| format!("Could not read MangoHud download: {e}"))?;
+
+    let mut outer = Archive::new(GzDecoder::new(Cursor::new(&bytes)));
+    let mut inner_tar = Vec::new();
+    for entry in outer.entries().map_err(|e| e.to_string())? {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path().map_err(|e| e.to_string())?;
+        if path.extension().and_then(|e| e.to_str()) == Some("tar") {
+            std::io::Read::read_to_end(&mut entry, &mut inner_tar).map_err(|e| e.to_string())?;
+            break;
+        }
+    }
+    if inner_tar.is_empty() {
+        return Err("MangoHud release archive did not contain MangoHud-package.tar".into());
+    }
+
+    let root = managed_root(data_dir);
+    let staging = data_dir.join("tools/mangohud.staging");
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+
+    let mut inner = Archive::new(Cursor::new(&inner_tar));
+    inner.unpack(&staging).map_err(|e| format!("Could not extract MangoHud: {e}"))?;
+
+    let root_str = root.to_string_lossy();
+    let lib_replacement = format!("{root_str}/usr/lib/mangohud");
+
+    let layer_dir = staging.join("usr/share/vulkan/implicit_layer.d");
+    for manifest in ["MangoHud.x86_64.json", "MangoHud.x86.json"] {
+        let path = layer_dir.join(manifest);
+        if let Ok(text) = fs::read_to_string(&path) {
+            let rewritten = text.replace("/usr/lib/mangohud", &lib_replacement);
+            fs::write(&path, rewritten).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let bin_path = staging.join("usr/bin/mangohud");
+    if let Ok(text) = fs::read_to_string(&bin_path) {
+        let rewritten = text.replace("/usr/lib/mangohud", &lib_replacement);
+        fs::write(&bin_path, rewritten).map_err(|e| e.to_string())?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if bin_path.is_file() {
+            let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    if root.exists() {
+        fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
+    }
+    fs::rename(&staging, &root).map_err(|e| e.to_string())?;
+
+    if let Some(home) = crate::platform::home() {
+        let user_layers = home.join(".local/share/vulkan/implicit_layer.d");
+        if fs::create_dir_all(&user_layers).is_ok() {
+            for manifest in ["MangoHud.x86_64.json", "MangoHud.x86.json"] {
+                let src = root.join("usr/share/vulkan/implicit_layer.d").join(manifest);
+                if src.is_file() {
+                    let _ = fs::copy(&src, user_layers.join(manifest));
+                }
+            }
+        }
+    }
+
+    install_flatpak_vulkan_layer_best_effort();
+
+    managed_binary(data_dir)
+        .ok_or_else(|| "MangoHud extracted, but mangohud executable was not found".into())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn install_managed(_data_dir: &Path) -> Result<PathBuf, String> {
+    Err("MangoHud is only supported on Linux".into())
+}
+
+#[cfg(target_os = "linux")]
+fn install_flatpak_vulkan_layer_best_effort() {
+    use std::process::{Command, Stdio};
+    let in_flatpak = Path::new("/.flatpak-info").is_file();
+    if !in_flatpak && crate::discovery::program("flatpak").is_none() {
+        return;
+    }
+    for branch in ["25.08", "24.08"] {
+        let mut cmd = if in_flatpak {
+            let mut c = Command::new("flatpak-spawn");
+            c.args(["--host", "flatpak"]);
+            c
+        } else {
+            Command::new("flatpak")
+        };
+        let _ = cmd
+            .args([
+                "install",
+                "--user",
+                "-y",
+                "--noninteractive",
+                "flathub",
+                &format!("org.freedesktop.Platform.VulkanLayer.MangoHud//{branch}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+pub fn uninstall_managed(data_dir: &Path) -> Result<(), String> {
+    let root = managed_root(data_dir);
+    let root_marker = root.to_string_lossy().into_owned();
+    if root.exists() {
+        std::fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = crate::platform::home() {
+        let user_layers = home.join(".local/share/vulkan/implicit_layer.d");
+        for manifest in ["MangoHud.x86_64.json", "MangoHud.x86.json"] {
+            let path = user_layers.join(manifest);
+            if let Ok(text) = std::fs::read_to_string(&path)
+                && text.contains(&root_marker)
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -553,5 +772,27 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn managed_mangohud_detection_and_uninstall_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = managed_root(dir.path());
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root.join("usr/share/vulkan/implicit_layer.d")).unwrap();
+        std::fs::write(root.join("usr/bin/mangohud"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            root.join("usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json"),
+            "{}",
+        )
+        .unwrap();
+
+        assert_eq!(detect_state(dir.path()), MangoHudInstallState::Managed);
+        assert!(managed_binary(dir.path()).is_some());
+        assert!(managed_layer_dir(dir.path()).is_some());
+
+        uninstall_managed(dir.path()).unwrap();
+        assert!(managed_binary(dir.path()).is_none());
+        assert!(managed_layer_dir(dir.path()).is_none());
     }
 }

@@ -1,5 +1,7 @@
 use crate::{
     Launcher,
+    header::button_tooltip,
+    icons::icon,
     views::{modal, text_button},
 };
 use gpui::{prelude::*, *};
@@ -203,36 +205,34 @@ impl Launcher {
                                     } else if ratio >= 0.75 {
                                         rgb(0xffcf70)
                                     } else {
-                                        rgb(0x9ff4bc)
+                                        rgb(0xdce6e1)
                                     };
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(rems(0.3))
-                                        .px(rems(0.8))
-                                        .py(rems(0.6))
-                                        .rounded(rems(0.85))
+                                        .gap(rems(0.4))
+                                        .px(rems(0.85))
+                                        .py(rems(0.7))
+                                        .rounded(rems(0.9))
                                         .bg(rgba(0xffffff0f))
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap(rems(0.5))
+                                                .gap(rems(0.6))
                                                 .child(
                                                     div()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .truncate()
                                                         .font_weight(FontWeight::MEDIUM)
-                                                        .text_size(rems(0.95))
                                                         .child(disk.display_name()),
                                                 )
                                                 .child(
                                                     div()
                                                         .flex_none()
-                                                        .text_size(rems(0.88))
-                                                        .text_color(rgb(0xaabbb2))
+                                                        .text_color(rgb(0xb4c0ba))
                                                         .child(format!(
                                                             "{} / {} · {} free",
                                                             format_bytes(disk.used()),
@@ -296,45 +296,44 @@ impl Launcher {
                                     let item_clone = item.clone();
                                     div()
                                         .w_full()
-                                        .px(rems(0.75))
-                                        .py(rems(0.5))
-                                        .rounded(rems(0.7))
-                                        .bg(rgba(0xffffff0c))
+                                        .px(rems(0.85))
+                                        .py(rems(0.65))
+                                        .rounded(rems(0.85))
+                                        .bg(rgba(0xffffff0f))
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(rems(0.65))
+                                        .gap(rems(0.75))
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .flex()
                                                 .flex_col()
-                                                .gap(rems(0.15))
+                                                .gap(rems(0.2))
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(rems(0.45))
+                                                        .gap(rems(0.5))
                                                         .child(
                                                             div()
                                                                 .truncate()
                                                                 .font_weight(FontWeight::MEDIUM)
-                                                                .text_size(rems(0.95))
                                                                 .child(item.title.clone()),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex_none()
-                                                                .px(rems(0.4))
-                                                                .py(rems(0.1))
+                                                                .px(rems(0.5))
+                                                                .py(rems(0.15))
                                                                 .rounded_full()
                                                                 .bg(if removable {
                                                                     rgba(0xffcf7024)
                                                                 } else {
-                                                                    rgba(0xffffff15)
+                                                                    rgba(0xffffff16)
                                                                 })
-                                                                .text_size(rems(0.8))
+                                                                .text_size(rems(0.95))
                                                                 .text_color(if removable {
                                                                     rgb(0xffcf70)
                                                                 } else {
@@ -346,8 +345,8 @@ impl Launcher {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_size(rems(0.82))
-                                                        .text_color(rgb(0x98aaa0))
+                                                        .text_size(rems(0.95))
+                                                        .text_color(rgb(0xb4c0ba))
                                                         .child(item.subtitle.clone()),
                                                 ),
                                         )
@@ -356,21 +355,20 @@ impl Launcher {
                                                 .flex()
                                                 .flex_none()
                                                 .items_center()
-                                                .gap(rems(0.45))
-                                                .child(
-                                                    div()
-                                                        .text_size(rems(0.92))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(0xd8e4dd))
-                                                        .child(format_bytes(item.size)),
-                                                )
+                                                .gap(rems(0.55))
                                                 .when(removable, |d| {
-                                                    d.child(
-                                                        text_button(("clean-item", idx), "Clean")
-                                                            .px(rems(0.6))
-                                                            .py(rems(0.25))
-                                                            .text_size(rems(0.85))
+                                                    d.child(button_tooltip(
+                                                        div()
+                                                            .id(("clean-item", idx))
+                                                            .size(rems(2.15))
+                                                            .rounded_full()
                                                             .bg(rgba(0xffffff14))
+                                                            .hover(|s| s.bg(rgba(0xffffff24)))
+                                                            .cursor_pointer()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(icon("trash").size(rems(1.05)))
                                                             .when(!busy, |d| {
                                                                 d.on_click(cx.listener(
                                                                     move |this, _, _, cx| {
@@ -381,8 +379,15 @@ impl Launcher {
                                                                     },
                                                                 ))
                                                             }),
-                                                    )
-                                                }),
+                                                        "Clean",
+                                                    ))
+                                                })
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xe8f0ec))
+                                                        .child(format_bytes(item.size)),
+                                                ),
                                         )
                                 }))
                             },
@@ -399,8 +404,7 @@ impl Launcher {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(rems(0.9))
-                                .text_color(rgb(0xaabbb2))
+                                .text_color(rgb(0xb4c0ba))
                                 .child(state.status.clone().unwrap_or_else(|| {
                                     if leftover_count > 0 {
                                         format!(
@@ -422,7 +426,7 @@ impl Launcher {
                                 },
                             )
                             .bg(if leftover_count > 0 {
-                                rgba(0x9ff4bc22)
+                                rgba(0xffffff24)
                             } else {
                                 rgba(0xffffff10)
                             })

@@ -92,8 +92,8 @@ impl Launcher {
                                 )
                                 .child(
                                     div()
-                                        .text_size(rems(0.85))
-                                        .text_color(rgb(0x9cb1a6))
+                                        .text_size(rems(0.95))
+                                        .text_color(rgb(0xb4c0ba))
                                         .child(format!(
                                             "Per-game Instant Replay · {} capture(s) · {} note(s)",
                                             captures.len(),
@@ -120,14 +120,14 @@ impl Launcher {
                         .child(
                             div()
                                 .id("replay-switch-to-metadata-settings")
-                                .px(rems(0.6))
-                                .py(rems(0.26))
+                                .px(rems(0.75))
+                                .py(rems(0.35))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .text_size(rems(0.86))
+                                .text_size(rems(0.95))
                                 .bg(rgba(0xffffff12))
                                 .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xdce6e1))
+                                .text_color(rgb(0xc8d2cd))
                                 .child("Cover & metadata")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.replay_game_settings = None;
@@ -137,14 +137,14 @@ impl Launcher {
                         .child(
                             div()
                                 .id("replay-switch-to-launch-settings")
-                                .px(rems(0.6))
-                                .py(rems(0.26))
+                                .px(rems(0.75))
+                                .py(rems(0.35))
                                 .rounded_full()
                                 .cursor_pointer()
-                                .text_size(rems(0.86))
+                                .text_size(rems(0.95))
                                 .bg(rgba(0xffffff12))
                                 .hover(|s| s.bg(rgba(0xffffff22)))
-                                .text_color(rgb(0xdce6e1))
+                                .text_color(rgb(0xc8d2cd))
                                 .child("Launch & compatibility")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.replay_game_settings = None;
@@ -153,12 +153,12 @@ impl Launcher {
                         )
                         .child(
                             div()
-                                .px(rems(0.6))
-                                .py(rems(0.26))
+                                .px(rems(0.75))
+                                .py(rems(0.35))
                                 .rounded_full()
-                                .text_size(rems(0.86))
-                                .bg(rgba(0x9ff4bc2e))
-                                .text_color(rgb(0x9ff4bc))
+                                .text_size(rems(0.95))
+                                .bg(rgba(0xffffff28))
+                                .text_color(rgb(0xf0f8f3))
                                 .child("Instant Replay"),
                         )
                 })
@@ -392,9 +392,9 @@ impl Launcher {
                             .gap(rems(0.35))
                             .child(
                                 div()
-                                    .text_size(rems(0.88))
+                                    .text_size(rems(0.95))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(0xaabdb4))
+                                    .text_color(rgb(0xb4c0ba))
                                     .child("Saved notes"),
                             )
                             .children(notes.into_iter().take(5).enumerate().map(|(i, note)| {
@@ -413,7 +413,7 @@ impl Launcher {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(rems(0.86))
+                                            .text_size(rems(0.95))
                                             .child(note.text),
                                     )
                                     .child(

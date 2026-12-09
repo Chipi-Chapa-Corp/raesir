@@ -290,6 +290,182 @@ fn number(value: &serde_json::Value) -> Option<f64> {
         .filter(|n| n.is_finite())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StorePlaytimeSnapshot {
+    pub game_key: String,
+    pub title: String,
+    pub playtime_seconds: u64,
+    pub last_played: Option<u64>,
+}
+
+pub fn library_playtime_snapshots(
+    report: &Report,
+    cache_root: &Path,
+) -> Vec<StorePlaytimeSnapshot> {
+    use std::collections::HashMap;
+
+    let mut heroic_map: HashMap<String, (u64, Option<u64>)> = HashMap::new();
+    let mut lutris_map: HashMap<(String, String), (u64, Option<u64>)> = HashMap::new();
+
+    for home in crate::discovery::homes(report) {
+        for suffix in [
+            ".config/heroic",
+            ".var/app/com.heroicgameslauncher.hgl/config/heroic",
+            "AppData/Roaming/heroic",
+        ] {
+            if let Some(obj) = json(&home.path.join(suffix).join("store/timestamp.json"))
+                .and_then(|v| v.as_object().cloned())
+            {
+                for (id, entry) in obj {
+                    let secs = entry["totalPlayed"]
+                        .as_f64()
+                        .filter(|n| n.is_finite() && *n > 0.)
+                        .map(|m| (m * 60.) as u64)
+                        .unwrap_or(0);
+                    let last = entry["lastPlayed"]
+                        .as_str()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .map(|d| d.timestamp().max(0) as u64);
+                    let slot = heroic_map.entry(id).or_insert((0, None));
+                    slot.0 = slot.0.max(secs);
+                    slot.1 = slot.1.max(last);
+                }
+            }
+        }
+        for suffix in [
+            ".local/share/lutris/pga.db",
+            ".var/app/net.lutris.Lutris/data/lutris/pga.db",
+        ] {
+            let path = home.path.join(suffix);
+            if !path.is_file() {
+                continue;
+            }
+            if let Ok(db) = rusqlite::Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) && let Ok(mut stmt) = db.prepare(
+                "SELECT service, service_id, MAX(playtime), MAX(lastplayed) FROM games WHERE service IS NOT NULL AND service_id IS NOT NULL GROUP BY service, service_id",
+            ) && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<f64>>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    let (service, service_id, hours, last) = row;
+                    let secs = hours
+                        .filter(|h| h.is_finite() && *h > 0.)
+                        .map(|h| (h * 3600.) as u64)
+                        .unwrap_or(0);
+                    let last_u64 = last.filter(|&t| t > 0).map(|t| t as u64);
+                    if secs > 0 || last_u64.is_some() {
+                        let slot = lutris_map.entry((service, service_id)).or_insert((0, None));
+                        slot.0 = slot.0.max(secs);
+                        slot.1 = slot.1.max(last_u64);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut cached_by_key: HashMap<String, (u64, Option<u64>)> = HashMap::new();
+    if let Ok(entries) = fs::read_dir(cache_root) {
+        let mut by_account_key: HashMap<String, String> = HashMap::new();
+        for game in &report.catalog {
+            let account = match game.store.as_str() {
+                "steam" => steam::cached(game, report).account,
+                "epic" | "epic_v2" => epic::cached(game, report).account,
+                "ubisoft" => ubisoft::cached(game, report, cache_root).account,
+                "xbox" => xbox::cached(game).account,
+                _ => String::new(),
+            };
+            if !account.is_empty() {
+                let p = cache_path(game, &account, cache_root);
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    by_account_key.insert(name.to_owned(), game.key.clone());
+                }
+            }
+        }
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let Some(game_key) = by_account_key.get(&name) else {
+                continue;
+            };
+            if let Some(bytes) = read(&entry.path(), 2 * 1024 * 1024)
+                && let Ok(saved) = serde_json::from_slice::<PlayerStats>(&bytes)
+            {
+                let secs = saved.playtime_seconds.unwrap_or(0);
+                let latest_ach = saved
+                    .achievements
+                    .iter()
+                    .filter(|a| a.unlocked)
+                    .filter_map(|a| a.unlocked_at)
+                    .max();
+                let last = saved.last_played.max(latest_ach);
+                if secs > 0 || last.is_some() {
+                    let slot = cached_by_key.entry(game_key.clone()).or_insert((0, None));
+                    slot.0 = slot.0.max(secs);
+                    slot.1 = slot.1.max(last);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for game in &report.catalog {
+        let mut secs = 0u64;
+        let mut last = None;
+
+        if let Some(hist) = &game.steam_play_history {
+            if let Some(m) = hist.minutes_played {
+                secs = secs.max(m.saturating_mul(60));
+            }
+            last = last.max(hist.last_played.filter(|&t| t > 0));
+        }
+
+        if matches!(game.store.as_str(), "epic" | "epic_v2")
+            && let Some(&(h_secs, h_last)) = heroic_map.get(&game.id)
+        {
+            secs = secs.max(h_secs);
+            last = last.max(h_last);
+        }
+
+        let lutris_services: &[&str] = match game.store.as_str() {
+            "steam" => &["steam"],
+            "epic" | "epic_v2" => &["epic"],
+            "ubisoft" => &["uplay", "ubisoft"],
+            "ea" => &["origin", "ea_app"],
+            _ => &[],
+        };
+        for &svc in lutris_services {
+            if let Some(&(l_secs, l_last)) = lutris_map.get(&(svc.to_owned(), game.id.clone())) {
+                secs = secs.max(l_secs);
+                last = last.max(l_last);
+            }
+        }
+
+        if let Some(&(c_secs, c_last)) = cached_by_key.get(&game.key) {
+            secs = secs.max(c_secs);
+            last = last.max(c_last);
+        }
+
+        if secs > 0 {
+            out.push(StorePlaytimeSnapshot {
+                game_key: game.key.clone(),
+                title: game.title.clone(),
+                playtime_seconds: secs,
+                last_played: last,
+            });
+        }
+    }
+    out
+}
+
 pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
     cached_with_data(game, report, root, None)
 }

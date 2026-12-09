@@ -178,8 +178,8 @@ impl ModBrowser {
                 div()
                     .px(rems(0.75))
                     .py(rems(0.35))
-                    .text_size(rems(0.85))
-                    .text_color(rgb(0xaabdb4))
+                    .text_size(rems(0.95))
+                    .text_color(rgb(0xb4c0ba))
                     .child(summary_text),
             )
             .child(
@@ -436,21 +436,21 @@ impl ModBrowser {
         Some(
             div()
                 .id(format!("mod-conflict-{mod_id}"))
-                .px(rems(0.55))
+                .px(rems(0.6))
                 .py(rems(0.2))
                 .rounded_full()
                 .cursor_pointer()
-                .text_size(rems(0.8))
+                .text_size(rems(0.95))
                 .font_weight(FontWeight::MEDIUM)
                 .bg(if overridden {
                     rgba(0x4a3310d9)
                 } else {
-                    rgba(0x163829d9)
+                    rgba(0xffffff1a)
                 })
                 .text_color(if overridden {
                     rgb(0xffd280)
                 } else {
-                    rgb(0x9ff4bc)
+                    rgb(0xf0f8f3)
                 })
                 .hover(|s| s.opacity(0.9))
                 .child(label)
@@ -505,8 +505,8 @@ impl ModBrowser {
                         .when(!subtitle.is_empty(), |d| {
                             d.child(
                                 div()
-                                    .text_size(rems(0.9))
-                                    .text_color(rgb(0xaabdb4))
+                                    .text_size(rems(0.95))
+                                    .text_color(rgb(0xb4c0ba))
                                     .whitespace_normal()
                                     .child(subtitle),
                             )
@@ -536,7 +536,6 @@ impl ModBrowser {
                                 .gap(rems(0.2))
                                 .child(
                                     div()
-                                        .text_size(rems(0.9))
                                         .font_weight(FontWeight::MEDIUM)
                                         .whitespace_normal()
                                         .child(file.path.clone()),
@@ -546,10 +545,10 @@ impl ModBrowser {
                                         .flex()
                                         .flex_wrap()
                                         .gap(rems(0.6))
-                                        .text_size(rems(0.82))
+                                        .text_size(rems(0.95))
                                         .child(
                                             div()
-                                                .text_color(rgb(0x9ff4bc))
+                                                .text_color(rgb(0xf0f8f3))
                                                 .child(format!("Winner: {}", file.winner_name)),
                                         )
                                         .child(
@@ -630,10 +629,10 @@ impl ModBrowser {
                             .flex_1()
                             .child(
                                 div()
-                                    .w(rems(2.2))
+                                    .w(rems(2.4))
                                     .flex_none()
-                                    .text_size(rems(0.85))
-                                    .text_color(rgb(0x8ea399))
+                                    .text_size(rems(0.95))
+                                    .text_color(rgb(0xb4c0ba))
                                     .child(format!("#{}", idx + 1)),
                             )
                             .child(
@@ -655,20 +654,20 @@ impl ModBrowser {
                                             .when(entry.master, |d| {
                                                 d.child(
                                                     div()
-                                                        .px(rems(0.4))
-                                                        .py(rems(0.08))
+                                                        .px(rems(0.5))
+                                                        .py(rems(0.1))
                                                         .rounded_full()
                                                         .bg(rgba(0xffffff1a))
-                                                        .text_size(rems(0.75))
-                                                        .text_color(rgb(0xc6ded2))
+                                                        .text_size(rems(0.95))
+                                                        .text_color(rgb(0xdce6e1))
                                                         .child("Master"),
                                                 )
                                             }),
                                     )
                                     .child(
                                         div()
-                                            .text_size(rems(0.85))
-                                            .text_color(rgb(0x9db2a7))
+                                            .text_size(rems(0.95))
+                                            .text_color(rgb(0xb4c0ba))
                                             .child(entry.mod_name.clone()),
                                     ),
                             ),

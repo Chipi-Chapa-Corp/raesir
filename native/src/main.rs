@@ -128,6 +128,9 @@ struct Launcher {
     retro_hardcore_draft: bool,
     retro_sync_draft: bool,
     retro_task: Option<Task<()>>,
+    detected_emulators: Vec<raesir_backend::emulation::DetectedEmulator>,
+    emulators_detecting: bool,
+    emulator_task: Option<(String, providers_ui::ProviderAction, Task<()>)>,
     eac_modal: Option<eac_ui::EacModalState>,
     eac_task: Option<Task<()>>,
     stats_modal: Option<stats_ui::StatsModalState>,
@@ -351,6 +354,7 @@ impl Launcher {
             }
             None => (None, None),
         };
+        let uri_handlers_registered = backend.mod_uri_handlers_enabled();
         let mut launcher = Self {
             backend,
             shell,
@@ -378,6 +382,9 @@ impl Launcher {
             retro_hardcore_draft: true,
             retro_sync_draft: true,
             retro_task: None,
+            detected_emulators: Vec::new(),
+            emulators_detecting: false,
+            emulator_task: None,
             eac_modal: None,
             eac_task: None,
             stats_modal: None,
@@ -403,7 +410,7 @@ impl Launcher {
             storage_modal: None,
             periodic_saves: HashMap::new(),
             nexus_account: Default::default(),
-            uri_handlers_registered: false,
+            uri_handlers_registered,
             uri_inbox_watching: false,
             _activation: activation,
             last_refresh: Instant::now(),

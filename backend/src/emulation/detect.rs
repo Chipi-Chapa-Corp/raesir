@@ -127,14 +127,38 @@ fn scoop_shim_target(exe: &str) -> Option<String> {
 }
 
 pub fn detect_emulators(env: &dyn DetectEnv) -> Vec<DetectedEmulator> {
+    detect_emulators_with_data(env, None)
+}
+
+pub fn detect_emulators_with_data(
+    env: &dyn DetectEnv,
+    data_dir: Option<&Path>,
+) -> Vec<DetectedEmulator> {
     definitions()
         .iter()
         .filter(|def| def.id != "custom")
-        .filter_map(|def| detect_one(env, def))
+        .filter_map(|def| detect_one(env, def, data_dir))
         .collect()
 }
 
-fn detect_one(env: &dyn DetectEnv, def: &EmulatorDefinition) -> Option<DetectedEmulator> {
+fn detect_one(
+    env: &dyn DetectEnv,
+    def: &EmulatorDefinition,
+    data_dir: Option<&Path>,
+) -> Option<DetectedEmulator> {
+    if let Some(dir) = data_dir
+        && let Some(managed) = super::install::managed_executable(dir, def.id)
+    {
+        return Some(DetectedEmulator {
+            definition_id: def.id.into(),
+            name: def.name.into(),
+            executable: managed.to_string_lossy().into_owned(),
+            launch_kind: LaunchKind::Native,
+            flatpak_id: None,
+            source: "Raesir".into(),
+        });
+    }
+
     let binaries = if cfg!(windows) {
         def.windows_binaries
     } else {

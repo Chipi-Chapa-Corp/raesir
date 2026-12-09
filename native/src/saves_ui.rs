@@ -289,15 +289,14 @@ impl Launcher {
                                 .map(|(idx, (mins, label))| {
                                     let active = interval == mins;
                                     text_button(("save-interval", idx), label)
-                                        .px(rems(0.6))
-                                        .py(rems(0.3))
-                                        .text_size(rems(0.9))
+                                        .px(rems(0.75))
+                                        .py(rems(0.35))
                                         .bg(if active {
-                                            rgba(0x9ff4bc28)
+                                            rgba(0xffffff28)
                                         } else {
                                             rgba(0xffffff12)
                                         })
-                                        .when(active, |d| d.text_color(rgb(0x9ff4bc)))
+                                        .when(active, |d| d.text_color(rgb(0xf0f8f3)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.set_save_interval(mins, cx);
                                         }))
@@ -354,14 +353,13 @@ impl Launcher {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(rems(0.95))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(snap.name.clone()),
                                         )
                                         .child(
                                             div()
-                                                .text_size(rems(0.85))
-                                                .text_color(rgb(0xaabbb2))
+                                                .text_size(rems(0.95))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child(match &snap.os {
                                                     Some(os) if !when.is_empty() => format!("{when} · {os}"),
                                                     Some(os) => os.clone(),
@@ -371,9 +369,6 @@ impl Launcher {
                                 )
                                 .child(
                                     text_button(("restore-save", idx), "Restore")
-                                        .px(rems(0.75))
-                                        .py(rems(0.35))
-                                        .text_size(rems(0.9))
                                         .bg(rgba(0xffffff14))
                                         .when(!busy, |d| {
                                             d.on_click(cx.listener(move |this, _, _, cx| {
@@ -386,11 +381,11 @@ impl Launcher {
                 .when_some(status_line, |d, line| {
                     d.child(
                         div()
-                            .text_size(rems(0.9))
+                            .text_size(rems(0.95))
                             .text_color(if is_error {
                                 rgb(0xffb4b4)
                             } else {
-                                rgb(0xaabbb2)
+                                rgb(0xb4c0ba)
                             })
                             .whitespace_normal()
                             .child(line),
@@ -402,7 +397,7 @@ impl Launcher {
                             "backup-saves-now",
                             if busy { "Working…" } else { "Back up now" },
                         )
-                        .bg(rgba(0x9ff4bc22))
+                        .bg(rgba(0xffffff24))
                         .when(!busy, |d| {
                             d.on_click(cx.listener(|this, _, _, cx| {
                                 this.run_game_save_backup_now(cx);

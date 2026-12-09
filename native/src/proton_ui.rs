@@ -32,19 +32,18 @@ fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool
     div()
         .id(id)
         .px(rems(0.65))
-        .py(rems(0.32))
+        .py(rems(0.35))
         .rounded_full()
         .cursor_pointer()
-        .text_size(rems(0.9))
         .bg(if selected {
-            rgba(0x9ff4bc2e)
+            rgba(0xffffff28)
         } else {
             rgba(0xffffff12)
         })
         .text_color(if selected {
-            rgb(0x9ff4bc)
+            rgb(0xf0f8f3)
         } else {
-            rgb(0xdce6e0)
+            rgb(0xc8d2cd)
         })
         .hover(|s| s.bg(rgba(0xffffff22)))
         .child(label.into())
@@ -336,8 +335,8 @@ impl Launcher {
                                                         )
                                                         .child(
                                                             div()
-                                                                .text_size(rems(0.82))
-                                                                .text_color(rgb(0x9fb2a8))
+                                                                .text_size(rems(0.95))
+                                                                .text_color(rgb(0xb4c0ba))
                                                                 .child(subtitle),
                                                         ),
                                                 )
@@ -427,9 +426,7 @@ impl Launcher {
                                                 )
                                                 .child(
                                                     text_button("proton-refresh", "Refresh")
-                                                        .px(rems(0.6))
-                                                        .py(rems(0.25))
-                                                        .text_size(rems(0.88))
+                                                        .bg(rgba(0xffffff14))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.load_proton_releases(
@@ -468,8 +465,8 @@ impl Launcher {
                                         )
                                         .child(
                                             div()
-                                                .text_size(rems(0.85))
-                                                .text_color(rgb(0x9fb2a8))
+                                                .text_size(rems(0.95))
+                                                .text_color(rgb(0xb4c0ba))
                                                 .child(selected_source.description()),
                                         )
                                         .when(state.loading, |d| {
@@ -489,7 +486,7 @@ impl Launcher {
                                         .when_some(state.error.clone(), |d, err| {
                                             d.child(
                                                 div()
-                                                    .text_size(rems(0.9))
+                                                    .text_size(rems(0.95))
                                                     .text_color(rgb(0xffcf70))
                                                     .whitespace_normal()
                                                     .child(err),
@@ -538,8 +535,8 @@ impl Launcher {
                                                             )
                                                             .child(
                                                                 div()
-                                                                    .text_size(rems(0.8))
-                                                                    .text_color(rgb(0x9fb2a8))
+                                                                    .text_size(rems(0.95))
+                                                                    .text_color(rgb(0xb4c0ba))
                                                                     .child(meta),
                                                             ),
                                                     )

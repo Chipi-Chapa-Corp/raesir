@@ -29,7 +29,7 @@ pub(crate) fn render_share_card(review: &YearInReview, cover: Option<&RgbaImage>
         panel_w,
         panel_h,
         28,
-        Rgba([16, 20, 18, 208]),
+        Rgba([24, 24, 24, 212]),
     );
     stroke_rounded_rect(
         &mut canvas,
@@ -83,7 +83,7 @@ pub(crate) fn render_share_card(review: &YearInReview, cover: Option<&RgbaImage>
         content_x,
         panel_y + 44,
         2,
-        Rgba([159, 244, 188, 255]),
+        Rgba([200, 210, 205, 255]),
         &format!("RAESIR - {} YEAR IN REVIEW", review.year),
     );
 
@@ -148,7 +148,7 @@ pub(crate) fn render_share_card(review: &YearInReview, cover: Option<&RgbaImage>
             dur_x,
             y,
             2,
-            Rgba([159, 244, 188, 255]),
+            Rgba([240, 248, 243, 255]),
             &dur,
         );
         y += 22;
@@ -164,9 +164,9 @@ pub(crate) fn render_share_card(review: &YearInReview, cover: Option<&RgbaImage>
             12,
             6,
             if idx == 0 {
-                Rgba([159, 244, 188, 255])
+                Rgba([240, 248, 243, 255])
             } else {
-                Rgba([145, 216, 178, 200])
+                Rgba([180, 192, 186, 220])
             },
         );
         y += 30;
@@ -217,7 +217,7 @@ pub(crate) fn render_share_card(review: &YearInReview, cover: Option<&RgbaImage>
                 fill_w.max(10),
                 10,
                 5,
-                Rgba([159, 244, 188, 255]),
+                Rgba([240, 248, 243, 255]),
             );
         }
     } else if let Some((month, secs)) = &review.peak_month {
