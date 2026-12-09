@@ -1,9 +1,16 @@
 pub mod backend;
 pub mod config;
+#[cfg(target_os = "linux")]
+pub mod gst_ffi;
 pub mod info;
 pub mod ipc;
 pub mod library;
+#[cfg(target_os = "linux")]
+pub mod native_linux;
 pub mod plan;
+#[cfg(target_os = "linux")]
+pub mod portal;
+pub mod ring;
 pub mod trim;
 
 use backend::{
@@ -43,7 +50,7 @@ impl Manager {
         let config = ReplayConfig::load(data_dir);
         Self {
             data_dir: data_dir.to_path_buf(),
-            backend: platform_backend(),
+            backend: platform_backend(data_dir),
             state: Arc::new(Mutex::new(ManagerState {
                 config,
                 capability: None,

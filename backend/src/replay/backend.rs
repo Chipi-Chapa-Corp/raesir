@@ -234,17 +234,21 @@ pub trait ReplayBackend: Send + Sync {
     ) -> Result<Box<dyn RunningRecorder>, String>;
 }
 
-pub fn platform_backend() -> Box<dyn ReplayBackend> {
+pub fn platform_backend(data_dir: &std::path::Path) -> Box<dyn ReplayBackend> {
     #[cfg(target_os = "linux")]
     {
-        Box::new(GsrBackend)
+        Box::new(super::native_linux::NativeLinuxReplayBackend::new(
+            data_dir.to_path_buf(),
+        ))
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = data_dir;
         Box::new(WindowsReplayBackend)
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
+        let _ = data_dir;
         Box::new(UnsupportedReplayBackend)
     }
 }

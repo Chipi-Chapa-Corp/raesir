@@ -262,10 +262,14 @@ impl Launcher {
                 .py(rems(0.6))
                 .text_color(rgb(0xdce6e1))
                 .child(format!(
-                    "{backend_name} {} · {} GPU · {} hardware monitor(s)",
-                    info.version_text(),
+                    "{backend_name} · {} GPU · {} {}",
                     info.vendor.to_uppercase(),
-                    info.screens.len()
+                    info.screens.len(),
+                    if info.screens.len() == 1 {
+                        "monitor"
+                    } else {
+                        "monitors"
+                    },
                 )),
             (Some(BackendCapability::Unavailable { reason, .. }), _) => div()
                 .rounded(rems(0.9))
