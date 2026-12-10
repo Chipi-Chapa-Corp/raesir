@@ -36,6 +36,8 @@ struct RemoteMod {
     config_relative_path: Option<String>,
     #[serde(default)]
     default_config_template_path: Option<String>,
+    #[serde(default)]
+    cover_relative_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -203,6 +205,29 @@ fn mod_page(remote: &RemoteMod, revision: &str) -> String {
     )
 }
 
+fn raw_asset_url(revision: &str, relative_path: &str) -> Option<String> {
+    if !valid_sha(revision) {
+        return None;
+    }
+    let rel = safe_relative_path(relative_path)?;
+    let normalized = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(format!(
+        "https://raw.githubusercontent.com/{REPOSITORY}/{revision}/{normalized}"
+    ))
+}
+
+fn mod_cover(remote: &RemoteMod, revision: &str) -> String {
+    remote
+        .cover_relative_path
+        .as_deref()
+        .and_then(|path| raw_asset_url(revision, path))
+        .unwrap_or_default()
+}
+
 fn to_package(remote: &RemoteMod, revision: &str) -> Option<Package> {
     if !recipes::safe_name(&remote.option_id) || !recipes::safe_name(&remote.assembly_name) {
         return None;
@@ -215,7 +240,7 @@ fn to_package(remote: &RemoteMod, revision: &str) -> Option<Package> {
         description,
         version: short_revision(revision),
         page: mod_page(remote, revision),
-        icon: String::new(),
+        icon: mod_cover(remote, revision),
         downloads: 0,
         deprecated: false,
         categories,
@@ -476,16 +501,8 @@ impl Manager {
     }
 
     fn download_sneakout_raw(&self, revision: &str, relative_path: &str) -> Result<Vec<u8>, String> {
-        if !valid_sha(revision) {
-            return Err("Invalid Sneak Out catalog revision".into());
-        }
-        let rel = safe_relative_path(relative_path).ok_or("Invalid Sneak Out asset path")?;
-        let normalized = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/");
-        let url = format!("https://raw.githubusercontent.com/{REPOSITORY}/{revision}/{normalized}");
+        let url = raw_asset_url(revision, relative_path)
+            .ok_or("Invalid Sneak Out catalog revision or asset path")?;
         self.download_cached_https(&url, "sneakout/downloads")
     }
 
@@ -877,6 +894,7 @@ mod tests {
             assembly_name: "SneakOut.GlobeLaunch".into(),
             config_relative_path: Some("BepInEx/config/chelokot.sneakout.globe-launch.cfg".into()),
             default_config_template_path: Some("config_templates/runtime_mods/globe-launch.cfg".into()),
+            cover_relative_path: Some("covers/easter-eggs.webp".into()),
         };
         let package = to_package(&remote, "5f9b38b1234567890").unwrap();
         assert_eq!(package.id, "raesir:globe-launch");
@@ -884,6 +902,7 @@ mod tests {
         assert_eq!(package.source, "Raesir");
         assert!(!package.description.to_lowercase().contains("globe"));
         assert!(!package.page.contains("globe_launch"));
+        assert!(package.icon.ends_with("/covers/easter-eggs.webp"));
     }
 
     #[test]
@@ -898,6 +917,7 @@ mod tests {
             assembly_name: "SneakOut.ExposeBots".into(),
             config_relative_path: None,
             default_config_template_path: None,
+            cover_relative_path: Some("covers/expose-bots.webp".into()),
         };
         let package = to_package(&remote, "5f9b38b1234567890").unwrap();
         assert_eq!(package.id, "raesir:expose-bots");
@@ -905,6 +925,16 @@ mod tests {
         assert_eq!(package.version, "5f9b38b");
         assert_eq!(package.categories, vec!["Quality of life"]);
         assert_eq!(package.source, "Raesir");
+        assert_eq!(
+            package.icon,
+            "https://raw.githubusercontent.com/chelokot/sneak-out-patches/5f9b38b1234567890/covers/expose-bots.webp"
+        );
+
+        let unsafe_cover = RemoteMod {
+            cover_relative_path: Some("../escape.webp".into()),
+            ..remote.clone()
+        };
+        assert!(to_package(&unsafe_cover, "5f9b38b1234567890").unwrap().icon.is_empty());
 
         let experimental = RemoteMod {
             stable: false,
@@ -993,6 +1023,7 @@ mod tests {
             assembly_name: "SneakOut.ExposeBots".into(),
             config_relative_path: Some("BepInEx/config/chelokot.sneakout.expose-bots.cfg".into()),
             default_config_template_path: Some("config_templates/runtime_mods/expose-bots.cfg".into()),
+            cover_relative_path: None,
         };
         let mut entries = Vec::new();
         apply_mod_files(
