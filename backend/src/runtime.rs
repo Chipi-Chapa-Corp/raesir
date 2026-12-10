@@ -230,6 +230,7 @@ pub(crate) enum PreparedLaunch {
 
 #[cfg(target_os = "linux")]
 struct ProtonLaunchSpec {
+    wrapper: Vec<String>,
     program: String,
     compat: String,
     flatpak_app: Option<String>,
@@ -249,11 +250,23 @@ fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
     else {
         return None;
     };
-    if Path::new(program).file_name().is_some_and(|n| n == "flatpak")
-        && args.first().map(String::as_str) == Some("run")
+    let (wrapper, effective_program, effective_args) =
+        if Path::new(program)
+            .file_name()
+            .is_some_and(|n| n == "gamemoderun")
+            && let Some((first, rest)) = args.split_first()
+        {
+            (vec![program.clone()], first.as_str(), rest)
+        } else {
+            (Vec::new(), program.as_str(), args.as_slice())
+        };
+    if Path::new(effective_program)
+        .file_name()
+        .is_some_and(|n| n == "flatpak")
+        && effective_args.first().map(String::as_str) == Some("run")
     {
-        let sep = args.iter().position(|arg| arg == "--")?;
-        let app = args[..sep]
+        let sep = effective_args.iter().position(|arg| arg == "--")?;
+        let app = effective_args[..sep]
             .iter()
             .skip(1)
             .rfind(|arg| !arg.starts_with('-'))?
@@ -263,7 +276,7 @@ fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
         }
         let mut launch_env = std::collections::BTreeMap::new();
         let mut parsed_cwd = None;
-        for arg in &args[1..sep] {
+        for arg in &effective_args[1..sep] {
             if let Some(value) = arg.strip_prefix("--cwd=") {
                 parsed_cwd = Some(value.to_owned());
             } else if let Some(pair) = arg.strip_prefix("--env=")
@@ -273,12 +286,13 @@ fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
             }
         }
         let compat = launch_env.get("STEAM_COMPAT_DATA_PATH")?.clone();
-        let inner_args = args[sep + 1..].to_vec();
+        let inner_args = effective_args[sep + 1..].to_vec();
         if inner_args.is_empty() {
             return None;
         }
         return Some(ProtonLaunchSpec {
-            program: program.clone(),
+            wrapper,
+            program: effective_program.to_owned(),
             compat,
             flatpak_app: Some(app),
             cwd: parsed_cwd.or_else(|| cwd.clone()),
@@ -288,7 +302,8 @@ fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
     }
     let compat = env.get("STEAM_COMPAT_DATA_PATH")?.clone();
     Some(ProtonLaunchSpec {
-        program: program.clone(),
+        wrapper,
+        program: effective_program.to_owned(),
         compat,
         flatpak_app: None,
         cwd: cwd.clone(),
@@ -324,6 +339,17 @@ fn build_enter_target(
         ]);
     }
     args.extend(spec.inner_args.iter().cloned());
+    if let Some(wrapper_prog) = spec.wrapper.first() {
+        let mut wrapped = spec.wrapper[1..].to_vec();
+        wrapped.push(spec.program.clone());
+        wrapped.extend(args);
+        return ActionTarget::Command {
+            program: wrapper_prog.clone(),
+            args: wrapped,
+            env: std::collections::BTreeMap::new(),
+            cwd: None,
+        };
+    }
     ActionTarget::Command {
         program: spec.program.clone(),
         args,
@@ -793,6 +819,41 @@ mod tests {
                 "/games/WoT/WorldOfTanks.exe"
             ]
         );
+
+        let wrapped_target = ActionTarget::Command {
+            program: "/usr/bin/gamemoderun".into(),
+            args: vec![
+                "/app/bin/flatpak".into(),
+                "run".into(),
+                "--command=/steam/SteamLinuxRuntime_4/run".into(),
+                "--cwd=/games/WoT".into(),
+                "--env=STEAM_COMPAT_DATA_PATH=/steam/compatdata/3016445442".into(),
+                "com.valvesoftware.Steam".into(),
+                "--".into(),
+                "/steam/Proton/proton".into(),
+                "runinprefix".into(),
+                "/games/WoT/WorldOfTanks.exe".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+        };
+        let wrapped_spec = parse_proton_launch(&wrapped_target).unwrap();
+        assert_eq!(wrapped_spec.compat, "/steam/compatdata/3016445442");
+        assert_eq!(
+            wrapped_spec.flatpak_app.as_deref(),
+            Some("com.valvesoftware.Steam")
+        );
+        let ActionTarget::Command {
+            program: wrapped_prog,
+            args: wrapped_args,
+            ..
+        } = build_enter_target(&wrapped_spec, "3383255703", &container_env)
+        else {
+            panic!("expected command");
+        };
+        assert_eq!(wrapped_prog, "/usr/bin/gamemoderun");
+        assert_eq!(wrapped_args[0], "/app/bin/flatpak");
+        assert_eq!(wrapped_args[1], "enter");
 
         let unrelated = ActionTarget::Command {
             program: "/usr/bin/echo".into(),

@@ -158,20 +158,20 @@ pub fn build_prefix_exe_command(
             } else {
                 let mut args = vec!["run".into(), exe.to_string_lossy().into_owned()];
                 args.extend(extra_args.iter().cloned());
-                if let Some(home) = crate::platform::home() {
-                    for root in [
+                let steam_root = crate::platform::home().and_then(|home| {
+                    [
                         home.join(".local/share/Steam"),
                         home.join(".steam/steam"),
-                    ] {
-                        if root.is_dir() {
-                            env.insert(
-                                "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
-                                root.to_string_lossy().into_owned(),
-                            );
-                            break;
-                        }
-                    }
-                }
+                        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+                    ]
+                    .into_iter()
+                    .find(|root| root.is_dir())
+                });
+                let client_install_path = steam_root.unwrap_or_else(|| compat.clone());
+                env.insert(
+                    "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
+                    client_install_path.to_string_lossy().into_owned(),
+                );
                 ActionTarget::Command {
                     program: build.bin.to_string_lossy().into_owned(),
                     args,
@@ -274,5 +274,11 @@ mod tests {
             wineserver_for_build(&build),
             Some(proton_root.join("files/bin/wineserver"))
         );
+        if crate::discovery::program("umu-run").is_none() {
+            assert!(
+                env.get("STEAM_COMPAT_CLIENT_INSTALL_PATH")
+                    .is_some_and(|p| !p.is_empty())
+            );
+        }
     }
 }

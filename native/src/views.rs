@@ -894,7 +894,7 @@ pub(crate) fn wrap_warning_paths(text: &str) -> String {
     let mut wrapped = String::with_capacity(text.len());
     for ch in text.chars() {
         wrapped.push(ch);
-        if matches!(ch, '/' | '\\') {
+        if matches!(ch, '/' | '\\' | '_') {
             wrapped.push('\u{200B}');
         }
     }
@@ -903,7 +903,15 @@ pub(crate) fn wrap_warning_paths(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Volume, volume_banner_text};
+    use super::{Volume, volume_banner_text, wrap_warning_paths};
+
+    #[test]
+    fn wrap_warning_paths_inserts_soft_breaks_for_long_paths() {
+        assert_eq!(
+            wrap_warning_paths("/var/home/launch-logs/wargaming_WOT.log"),
+            "/\u{200B}var/\u{200B}home/\u{200B}launch-logs/\u{200B}wargaming_\u{200B}WOT.log"
+        );
+    }
 
     #[test]
     fn unlabeled_mountable_partition_shows_device_and_size() {

@@ -394,12 +394,14 @@ pub fn apply_tuning(
                     .as_ref()
                     .is_some_and(|b| b.kind == RunnerKind::Proton)
             {
+                let compat = prefixes::compat_data_dir(&pfx);
                 env.insert(
                     "STEAM_COMPAT_DATA_PATH".into(),
-                    prefixes::compat_data_dir(&pfx)
-                        .to_string_lossy()
-                        .into_owned(),
+                    compat.to_string_lossy().into_owned(),
                 );
+                if !compat.join("pfx").is_dir() {
+                    ensure_flatpak_steam_initializes_prefix(&program, &mut args);
+                }
             }
         }
 
@@ -778,6 +780,20 @@ fn swap_flatpak_steam_proton(
         }
     }
     true
+}
+
+fn ensure_flatpak_steam_initializes_prefix(program: &str, args: &mut [String]) {
+    let Some(app_idx) = flatpak_steam_app_index(program, args) else {
+        return;
+    };
+    let Some(sep) = args[app_idx..].iter().position(|a| a == "--").map(|i| app_idx + i) else {
+        return;
+    };
+    if let Some(verb) = args.get_mut(sep + 2)
+        && verb == "runinprefix"
+    {
+        *verb = "waitforexitandrun".into();
+    }
 }
 
 fn forward_env_into_flatpak_steam(
@@ -1233,5 +1249,29 @@ mod tests {
             panic!("expected command");
         };
         assert_eq!(fallback_prog, "/app/bin/flatpak");
+
+        let mut custom_prefix_tuning = tuning.clone();
+        let fresh_prefix = dir.path().join("fresh_prefix");
+        custom_prefix_tuning.wine_prefix = Some(fresh_prefix.to_string_lossy().into_owned());
+        let custom_prepared = apply_tuning(
+            &base,
+            &game,
+            &custom_prefix_tuning,
+            &GlobalLaunchDefaults::default(),
+            &data,
+            &cache,
+            &proton_mgr,
+            &mangohud_store,
+            &missing_gm_tools,
+        )
+        .unwrap();
+        let ActionTarget::Command {
+            args: custom_args, ..
+        } = custom_prepared.target
+        else {
+            panic!("expected command");
+        };
+        let custom_sep = custom_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(custom_args[custom_sep + 2], "waitforexitandrun");
     }
 }

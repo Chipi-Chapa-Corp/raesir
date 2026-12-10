@@ -296,6 +296,7 @@ fn dispatch_with_visibility(target: &ActionTarget, hide: bool) -> Result<(), Str
     if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
         return Err("Client actions are disabled in this diagnostic profile".into());
     }
+    ensure_prefix_dirs(target);
     let mut command = match target {
         ActionTarget::Url { url } if !hide => return open_url(url),
         _ => client_command(target, hide)?,
@@ -313,6 +314,7 @@ fn dispatch_with_visibility(target: &ActionTarget, hide: bool) -> Result<(), Str
 /// Run a client command in the background and wait for it, so its failure
 /// reaches the user instead of disappearing with a detached process.
 pub fn run_to_completion(target: &ActionTarget) -> Result<(), String> {
+    ensure_prefix_dirs(target);
     let mut command = client_command(target, true)?;
     command.stderr(Stdio::piped());
     let output = command
@@ -349,6 +351,68 @@ pub fn launch_monitored(
     companions: &[crate::launch_tuning::CompanionProgram],
     post_launch_script: Option<String>,
 ) -> Result<MonitoredLaunch, String> {
+    #[cfg(target_os = "linux")]
+    {
+        match crate::runtime::prepare_proton_launch(target)? {
+            crate::runtime::PreparedLaunch::Direct(prepared) => {
+                launch_monitored_direct(
+                    &prepared,
+                    log_path,
+                    fast_exit_window,
+                    companions,
+                    post_launch_script,
+                )
+            }
+            crate::runtime::PreparedLaunch::ReusedContainer {
+                target: enter_target,
+                fallback,
+                compat,
+            } => {
+                match launch_monitored_direct(
+                    &enter_target,
+                    log_path,
+                    fast_exit_window,
+                    companions,
+                    post_launch_script.clone(),
+                ) {
+                    Ok(MonitoredLaunch::FastExit { exit_code, .. })
+                        if exit_code.is_some_and(|code| code != 0)
+                            && crate::runtime::reused_container_gone(&compat) =>
+                    {
+                        launch_monitored_direct(
+                            &fallback,
+                            log_path,
+                            fast_exit_window,
+                            companions,
+                            post_launch_script,
+                        )
+                    }
+                    Err(_) if crate::runtime::reused_container_gone(&compat) => {
+                        launch_monitored_direct(
+                            &fallback,
+                            log_path,
+                            fast_exit_window,
+                            companions,
+                            post_launch_script,
+                        )
+                    }
+                    other => other,
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    launch_monitored_direct(target, log_path, fast_exit_window, companions, post_launch_script)
+}
+
+fn launch_monitored_direct(
+    target: &ActionTarget,
+    log_path: &std::path::Path,
+    fast_exit_window: Duration,
+    companions: &[crate::launch_tuning::CompanionProgram],
+    post_launch_script: Option<String>,
+) -> Result<MonitoredLaunch, String> {
+    ensure_prefix_dirs(target);
     let mut command = client_command(target, false)?;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let env_for_hooks = match target {
@@ -457,6 +521,7 @@ pub fn launch_watched(target: &ActionTarget) -> Result<(), String> {
 }
 
 fn launch_watched_for(target: &ActionTarget, grace: Duration) -> Result<(), String> {
+    ensure_prefix_dirs(target);
     let mut command = client_command(target, false)?;
     command.stderr(Stdio::piped());
     let mut child = command
@@ -531,6 +596,33 @@ fn failure_reason<'a>(
         format!("The client exited with {status}")
     } else {
         reason.chars().take(300).collect()
+    }
+}
+
+fn ensure_prefix_dirs(target: &ActionTarget) {
+    let ActionTarget::Command { args, env, .. } = target else {
+        return;
+    };
+    let mut dirs_to_create = Vec::new();
+    if let Some(compat) = env.get("STEAM_COMPAT_DATA_PATH").filter(|p| !p.trim().is_empty()) {
+        dirs_to_create.push(std::path::PathBuf::from(compat));
+    }
+    for arg in args {
+        if let Some(compat) = arg
+            .strip_prefix("--env=STEAM_COMPAT_DATA_PATH=")
+            .filter(|p| !p.trim().is_empty())
+        {
+            dirs_to_create.push(std::path::PathBuf::from(compat));
+        }
+    }
+    if let Some(prefix) = env.get("WINEPREFIX").filter(|p| !p.trim().is_empty()) {
+        let path = std::path::Path::new(prefix);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            dirs_to_create.push(parent.to_path_buf());
+        }
+    }
+    for dir in dirs_to_create {
+        let _ = std::fs::create_dir_all(dir);
     }
 }
 
@@ -1178,5 +1270,45 @@ mod tests {
                 _ => assert!(result.unwrap_err().contains("default browser")),
             }
         }
+    }
+
+    #[test]
+    fn ensure_prefix_dirs_creates_missing_proton_compatdata_and_wineprefix_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let compat = dir.path().join("prefixes/wargaming_WOT_EU_PRODUCTION");
+        let flatpak_compat = dir.path().join("custom_flatpak_compat");
+        let wine_pfx = dir.path().join("wine_root/game_pfx");
+
+        let direct = ActionTarget::Command {
+            program: "/proton".into(),
+            args: vec![],
+            env: std::collections::BTreeMap::from([
+                (
+                    "STEAM_COMPAT_DATA_PATH".into(),
+                    compat.to_string_lossy().into_owned(),
+                ),
+                (
+                    "WINEPREFIX".into(),
+                    wine_pfx.to_string_lossy().into_owned(),
+                ),
+            ]),
+            cwd: None,
+        };
+        ensure_prefix_dirs(&direct);
+        assert!(compat.is_dir());
+        assert!(dir.path().join("wine_root").is_dir());
+
+        let flatpak = ActionTarget::Command {
+            program: "/app/bin/flatpak".into(),
+            args: vec![
+                "run".into(),
+                format!("--env=STEAM_COMPAT_DATA_PATH={}", flatpak_compat.display()),
+                "com.valvesoftware.Steam".into(),
+            ],
+            env: std::collections::BTreeMap::new(),
+            cwd: None,
+        };
+        ensure_prefix_dirs(&flatpak);
+        assert!(flatpak_compat.is_dir());
     }
 }

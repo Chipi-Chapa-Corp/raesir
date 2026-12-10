@@ -488,9 +488,55 @@ pub fn managed_root(data_dir: &Path) -> PathBuf {
 }
 
 pub fn managed_binary(data_dir: &Path) -> Option<PathBuf> {
-    let bin = managed_root(data_dir).join("usr/bin/mangohud");
-    bin.is_file().then_some(bin)
+    let root = managed_root(data_dir);
+    let bin = root.join("usr/bin/mangohud");
+    if bin.is_file() {
+        ensure_managed_lib_layout(&root);
+        Some(bin)
+    } else {
+        None
+    }
 }
+
+#[cfg(unix)]
+fn ensure_managed_lib_layout(root: &Path) {
+    use std::os::unix::fs::symlink;
+
+    let lib_root = root.join("usr/lib/mangohud");
+    let has_64 = lib_root.join("lib64").is_dir();
+    let has_32 = lib_root.join("lib32").is_dir();
+    if !has_64 && !has_32 {
+        return;
+    }
+    let lib_dir = lib_root.join("lib");
+    if std::fs::create_dir_all(&lib_dir).is_err() {
+        return;
+    }
+    let link = |dest: PathBuf, target: &str| {
+        if std::fs::symlink_metadata(&dest).is_err() {
+            let _ = symlink(target, dest);
+        }
+    };
+    if has_64 {
+        link(lib_dir.join("x86_64-linux-gnu"), "../lib64");
+    }
+    if has_32 {
+        link(lib_dir.join("i386-linux-gnu"), "../lib32");
+        if let Ok(entries) = std::fs::read_dir(lib_root.join("lib32")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if let Some(name_str) = name.to_str()
+                    && name_str.ends_with(".so")
+                {
+                    link(lib_dir.join(name_str), &format!("../lib32/{name_str}"));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn ensure_managed_lib_layout(_root: &Path) {}
 
 pub fn managed_layer_dir(data_dir: &Path) -> Option<PathBuf> {
     let dir = managed_root(data_dir).join("usr/share/vulkan/implicit_layer.d");
@@ -647,6 +693,7 @@ pub fn install_managed(data_dir: &Path) -> Result<PathBuf, String> {
     if root.exists() {
         fs::remove_dir_all(&root).map_err(|e| e.to_string())?;
     }
+    ensure_managed_lib_layout(&staging);
     fs::rename(&staging, &root).map_err(|e| e.to_string())?;
 
     if let Some(home) = crate::platform::home() {
@@ -811,5 +858,44 @@ mod tests {
         uninstall_managed(dir.path()).unwrap();
         assert!(managed_binary(dir.path()).is_none());
         assert!(managed_layer_dir(dir.path()).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_mangohud_heals_multiarch_lib_symlinks_for_ld_preload_dollar_lib() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = managed_root(dir.path());
+        std::fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::fs::create_dir_all(root.join("usr/lib/mangohud/lib64")).unwrap();
+        std::fs::create_dir_all(root.join("usr/lib/mangohud/lib32")).unwrap();
+        std::fs::write(root.join("usr/bin/mangohud"), "#!/bin/sh\n").unwrap();
+        std::fs::write(
+            root.join("usr/lib/mangohud/lib64/libMangoHud_shim.so"),
+            "64",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("usr/lib/mangohud/lib32/libMangoHud_shim.so"),
+            "32",
+        )
+        .unwrap();
+
+        assert!(managed_binary(dir.path()).is_some());
+
+        let lib_root = root.join("usr/lib/mangohud");
+        assert_eq!(
+            std::fs::read_to_string(lib_root.join("lib/x86_64-linux-gnu/libMangoHud_shim.so"))
+                .unwrap(),
+            "64"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lib_root.join("lib/i386-linux-gnu/libMangoHud_shim.so"))
+                .unwrap(),
+            "32"
+        );
+        assert_eq!(
+            std::fs::read_to_string(lib_root.join("lib/libMangoHud_shim.so")).unwrap(),
+            "32"
+        );
     }
 }

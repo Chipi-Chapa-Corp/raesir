@@ -141,6 +141,7 @@ struct Launcher {
     mangohud_modal: Option<mangohud_ui::MangoHudModalState>,
     game_settings_modal: Option<launch_settings_ui::GameSettingsModalState>,
     diagnostic_banner: Option<raesir_backend::diagnostics::DiagnosticReport>,
+    diagnostic_log_text: Option<diagnostics_ui::DiagnosticLogText>,
     diagnostic_log_open: bool,
     diagnostic_fixing: bool,
     replay_modal_open: bool,
@@ -398,6 +399,7 @@ impl Launcher {
             mangohud_modal: None,
             game_settings_modal: None,
             diagnostic_banner: None,
+            diagnostic_log_text: None,
             diagnostic_log_open: false,
             diagnostic_fixing: false,
             replay_modal_open: false,
@@ -2659,7 +2661,14 @@ impl Render for Launcher {
                                 .px(rems(1.25))
                                 .py(rems(0.75))
                                 .rounded(rems(1.2))
-                                .child(div().min_w_0().whitespace_normal().text_center().child(text)),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_normal()
+                                        .text_center()
+                                        .child(views::wrap_warning_paths(&text)),
+                                ),
                         ),
                 )
             })
