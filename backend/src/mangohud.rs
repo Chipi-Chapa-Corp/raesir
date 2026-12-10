@@ -334,6 +334,15 @@ impl MangoHudConfig {
         lines.push(String::new());
         lines.join("\n")
     }
+
+    pub fn render_inline_env(&self) -> String {
+        self.render_conf()
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,14 +456,22 @@ impl MangoHudStore {
         Ok(path)
     }
 
+    pub fn resolve_game_config(
+        &self,
+        override_cfg: &MangoHudGameOverride,
+        fps_limit_override: Option<u32>,
+    ) -> Option<MangoHudConfig> {
+        let global = self.config();
+        override_cfg.resolve(&global, fps_limit_override)
+    }
+
     pub fn write_game_conf(
         &self,
         game_key: &str,
         override_cfg: &MangoHudGameOverride,
         fps_limit_override: Option<u32>,
     ) -> Result<Option<PathBuf>, String> {
-        let global = self.config();
-        let Some(effective) = override_cfg.resolve(&global, fps_limit_override) else {
+        let Some(effective) = self.resolve_game_config(override_cfg, fps_limit_override) else {
             return Ok(None);
         };
         let dir = self.data_dir.join("mangohud/games");
@@ -662,7 +679,7 @@ fn install_flatpak_vulkan_layer_best_effort() {
     if !in_flatpak && crate::discovery::program("flatpak").is_none() {
         return;
     }
-    for branch in ["25.08", "24.08"] {
+    for branch in ["26.08", "25.08", "24.08"] {
         let mut cmd = if in_flatpak {
             let mut c = Command::new("flatpak-spawn");
             c.args(["--host", "flatpak"]);

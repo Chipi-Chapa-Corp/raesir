@@ -376,11 +376,21 @@ impl Launcher {
         };
         let is_linux = self.host == Os::Linux;
         let tuning = &state.tuning;
+        let launch_defaults = self.backend.launch_defaults();
         let installed_builds = if is_linux {
             self.backend.installed_proton_builds()
         } else {
             Vec::new()
         };
+        let selected_supports_wayland = tuning
+            .runner
+            .as_deref()
+            .and_then(|wanted| {
+                installed_builds
+                    .iter()
+                    .find(|b| b.name == wanted || b.id() == wanted)
+            })
+            .map(|b| b.supports_wayland());
         let runner_label = tuning
             .runner
             .clone()
@@ -757,17 +767,173 @@ impl Launcher {
                                                 ))
                                             })
                                             .child(
-                                                setting_switch(
-                                                    "gs-gamemode",
-                                                    "GameMode",
-                                                    tuning.gamemode,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.mutate_game_settings(
-                                                        |s| s.tuning.gamemode = !s.tuning.gamemode,
-                                                        cx,
-                                                    );
-                                                })),
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .py(rems(0.5))
+                                                    .child("GameMode")
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(rems(0.3))
+                                                            .children(
+                                                                [
+                                                                    (
+                                                                        None,
+                                                                        if launch_defaults.gamemode {
+                                                                            "Global (On)"
+                                                                        } else {
+                                                                            "Global (Off)"
+                                                                        },
+                                                                    ),
+                                                                    (Some(true), "On"),
+                                                                    (Some(false), "Off"),
+                                                                ]
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .map(|(idx, (choice, label))| {
+                                                                    chip(
+                                                                        ("gs-gamemode", idx),
+                                                                        label,
+                                                                        tuning.gamemode == choice,
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.mutate_game_settings(
+                                                                                |s| {
+                                                                                    s.tuning.gamemode =
+                                                                                        choice;
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .py(rems(0.5))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(rems(0.45))
+                                                            .child("Native Wayland")
+                                                            .when(
+                                                                selected_supports_wayland
+                                                                    == Some(false),
+                                                                |d| {
+                                                                    d.child(
+                                                                        div()
+                                                                            .text_color(rgb(
+                                                                                0xd8c39b,
+                                                                            ))
+                                                                            .child(
+                                                                                "· GE-Proton",
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(rems(0.3))
+                                                            .children(
+                                                                [
+                                                                    (
+                                                                        None,
+                                                                        if launch_defaults.wayland {
+                                                                            "Global (On)"
+                                                                        } else {
+                                                                            "Global (Off)"
+                                                                        },
+                                                                    ),
+                                                                    (Some(true), "On"),
+                                                                    (Some(false), "Off"),
+                                                                ]
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .map(|(idx, (choice, label))| {
+                                                                    chip(
+                                                                        ("gs-wayland", idx),
+                                                                        label,
+                                                                        tuning.wayland == choice,
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.mutate_game_settings(
+                                                                                |s| {
+                                                                                    s.tuning.wayland =
+                                                                                        choice;
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                }),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .py(rems(0.5))
+                                                    .child("Low-Latency Queue")
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(rems(0.3))
+                                                            .children(
+                                                                [
+                                                                    (
+                                                                        None,
+                                                                        if launch_defaults
+                                                                            .low_latency
+                                                                        {
+                                                                            "Global (On)"
+                                                                        } else {
+                                                                            "Global (Off)"
+                                                                        },
+                                                                    ),
+                                                                    (Some(true), "On"),
+                                                                    (Some(false), "Off"),
+                                                                ]
+                                                                .into_iter()
+                                                                .enumerate()
+                                                                .map(|(idx, (choice, label))| {
+                                                                    chip(
+                                                                        ("gs-low-latency", idx),
+                                                                        label,
+                                                                        tuning.low_latency
+                                                                            == choice,
+                                                                    )
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, _, cx| {
+                                                                            this.mutate_game_settings(
+                                                                                |s| {
+                                                                                    s.tuning
+                                                                                        .low_latency =
+                                                                                        choice;
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    ))
+                                                                }),
+                                                            ),
+                                                    ),
                                             )
                                             .child(
                                                 div()
@@ -1422,25 +1588,50 @@ impl Launcher {
                                                         })),
                                                     )
                                                     .when(allow_mesa, |d| {
+                                                        let label = match tuning.gpu.anti_lag {
+                                                            None => {
+                                                                if launch_defaults.anti_lag {
+                                                                    "Anti-Lag (Global: On)"
+                                                                } else {
+                                                                    "Anti-Lag (Global: Off)"
+                                                                }
+                                                            }
+                                                            Some(true) => "Anti-Lag (On)",
+                                                            Some(false) => "Anti-Lag (Off)",
+                                                        };
+                                                        let active = tuning
+                                                            .gpu
+                                                            .anti_lag
+                                                            .unwrap_or(launch_defaults.anti_lag);
                                                         d.child(
-                                                            chip(
-                                                                "gpu-antilag",
-                                                                "Anti-Lag",
-                                                                tuning.gpu.anti_lag,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.mutate_game_settings(
-                                                                        |s| {
-                                                                            s.tuning.gpu.anti_lag =
-                                                                                !s.tuning
-                                                                                    .gpu
-                                                                                    .anti_lag
-                                                                        },
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            )),
+                                                            chip("gpu-antilag", label, active)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.mutate_game_settings(
+                                                                            |s| {
+                                                                                s.tuning.gpu.anti_lag =
+                                                                                    match s
+                                                                                        .tuning
+                                                                                        .gpu
+                                                                                        .anti_lag
+                                                                                    {
+                                                                                        None => Some(
+                                                                                            false,
+                                                                                        ),
+                                                                                        Some(false) => {
+                                                                                            Some(
+                                                                                                true,
+                                                                                            )
+                                                                                        }
+                                                                                        Some(true) => {
+                                                                                            None
+                                                                                        }
+                                                                                    };
+                                                                            },
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
                                                         )
                                                     }),
                                             )

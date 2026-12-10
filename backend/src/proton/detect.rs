@@ -61,6 +61,16 @@ impl InstalledBuild {
     pub fn proton_dir(&self) -> Option<&Path> {
         (self.kind == RunnerKind::Proton).then_some(self.root.as_path())
     }
+
+    pub fn supports_wayland(&self) -> bool {
+        self.kind == RunnerKind::Proton
+            && [
+                "files/lib/wine/x86_64-windows/winewayland.drv",
+                "dist/lib/wine/x86_64-windows/winewayland.drv",
+            ]
+            .iter()
+            .any(|rel| self.root.join(rel).is_file())
+    }
 }
 
 pub fn managed_dir(data_dir: &Path) -> PathBuf {

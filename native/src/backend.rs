@@ -703,10 +703,12 @@ impl Backend {
             raesir_backend::launch_tuning::run_script(script, &tuning.env_vars)?;
         }
         let tools = raesir_backend::launch_tuning::ToolAvailability::probe_with_data(Some(&self.data));
+        let defaults = self.tuning.defaults();
         let prepared = raesir_backend::launch_tuning::apply_tuning(
             &action.target,
             game,
             &tuning,
+            &defaults,
             &self.data,
             &self.cache,
             &self.proton,
@@ -974,6 +976,31 @@ impl Backend {
         tuning: raesir_backend::launch_tuning::GameTuning,
     ) -> Result<(), String> {
         self.tuning.set(key, tuning)
+    }
+
+    pub fn launch_defaults(&self) -> raesir_backend::launch_tuning::GlobalLaunchDefaults {
+        self.tuning.defaults()
+    }
+
+    pub fn update_launch_defaults(
+        &self,
+        mutate: impl FnOnce(&mut raesir_backend::launch_tuning::GlobalLaunchDefaults),
+    ) -> Result<raesir_backend::launch_tuning::GlobalLaunchDefaults, String> {
+        self.tuning.update_defaults(mutate)
+    }
+
+    pub fn gamemode_state(&self) -> raesir_backend::launch_tuning::gamemode::GameModeInstallState {
+        raesir_backend::launch_tuning::gamemode::detect_state(&self.data)
+    }
+
+    pub fn install_gamemode(&self) -> Result<(), String> {
+        self.ready()?;
+        raesir_backend::launch_tuning::gamemode::install_managed(&self.data)
+    }
+
+    pub fn uninstall_gamemode(&self) -> Result<(), String> {
+        self.ready()?;
+        raesir_backend::launch_tuning::gamemode::uninstall_managed(&self.data)
     }
 
     pub fn detected_gpus(&self) -> Vec<raesir_backend::launch_tuning::gpu::DetectedGpu> {

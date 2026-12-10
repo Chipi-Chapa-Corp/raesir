@@ -125,8 +125,8 @@ pub struct GpuTuning {
     pub fsr4_upgrade: bool,
     #[serde(default)]
     pub xess_upgrade: bool,
-    #[serde(default)]
-    pub anti_lag: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anti_lag: Option<bool>,
     #[serde(default)]
     pub shader_cache: bool,
     #[serde(default)]
@@ -196,10 +196,34 @@ pub fn dri_prime_tag(pci_slot: &str) -> String {
     format!("pci-{}", pci_slot.replace([':', '.'], "_"))
 }
 
+pub fn detect_mesa_anti_lag() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        for path in [
+            "/usr/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json",
+            "/usr/lib/x86_64-linux-gnu/GL/default/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json",
+            "/usr/lib/x86_64-linux-gnu/GL/default/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json",
+            "/run/host/usr/share/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json",
+            "/etc/vulkan/implicit_layer.d/VkLayer_MESA_anti_lag.json",
+        ] {
+            if Path::new(path).is_file() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 pub fn linux_env(
     tuning: &GpuTuning,
     gpus: &[DetectedGpu],
     is_proton: bool,
+    global_anti_lag: bool,
+    mesa_anti_lag_available: bool,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     let selected = tuning
@@ -265,7 +289,11 @@ pub fn linux_env(
     if is_proton && tuning.xess_upgrade {
         env.insert("PROTON_XESS_UPGRADE".into(), "1".into());
     }
-    if allow_mesa && tuning.anti_lag {
+    let effective_anti_lag = match tuning.anti_lag {
+        Some(explicit) => explicit,
+        None => global_anti_lag && mesa_anti_lag_available,
+    };
+    if allow_mesa && effective_anti_lag {
         env.insert("ENABLE_LAYER_MESA_ANTI_LAG".into(), "1".into());
     }
 
@@ -348,11 +376,11 @@ mod tests {
             dlss_preset: DlssPreset::K,
             fsr4_upgrade: true,
             xess_upgrade: true,
-            anti_lag: true,
+            anti_lag: Some(true),
             shader_cache: true,
             windows_preference: WindowsGpuPreference::System,
         };
-        let env = linux_env(&tuning, &gpus, true);
+        let env = linux_env(&tuning, &gpus, true, true, true);
         assert_eq!(env.get("DRI_PRIME").map(String::as_str), Some("pci-0000_01_00_0"));
         assert_eq!(env.get("MESA_VK_DEVICE_SELECT").map(String::as_str), Some("10de:2684"));
         assert_eq!(env.get("__NV_PRIME_RENDER_OFFLOAD").map(String::as_str), Some("1"));

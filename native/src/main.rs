@@ -44,6 +44,7 @@ mod recent;
 mod replay_game_settings_ui;
 mod replay_ui;
 mod saves_ui;
+mod settings_ui;
 mod sideload_ui;
 mod stats_card_export;
 mod stats_ui;
@@ -217,6 +218,9 @@ struct Launcher {
     notice: Option<String>,
     notice_task: Option<Task<()>>,
     menu: bool,
+    settings_section: settings_ui::SettingsSection,
+    settings_scroll: ScrollHandle,
+    gamemode_busy: bool,
     syncing: bool,
     sync_task: Option<Task<()>>,
     ignored_partitions: HashSet<String>,
@@ -471,6 +475,9 @@ impl Launcher {
             notice: None,
             notice_task: None,
             menu: false,
+            settings_section: settings_ui::SettingsSection::default(),
+            settings_scroll: ScrollHandle::new(),
+            gamemode_busy: false,
             syncing: false,
             sync_task: None,
             ignored_partitions: HashSet::new(),
@@ -498,6 +505,7 @@ impl Launcher {
         if std::env::var_os("RAESIR_EAC_FIXTURE").is_some() {
             launcher.open_eac_setup(cx);
         }
+        launcher.maybe_auto_install_gamemode(cx);
         launcher
     }
 
