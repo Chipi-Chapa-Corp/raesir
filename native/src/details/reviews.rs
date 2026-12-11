@@ -774,30 +774,63 @@ impl DetailsPage {
                 .map(|d| d.friend_reviews.as_slice())
                 .filter(|s| !s.is_empty())
         {
+            let two_columns = friends.len() > 1
+                && window.viewport_size().width >= window.rem_size() * 52.;
+            let grid = if two_columns {
+                let mut left = Vec::new();
+                let mut right = Vec::new();
+                for (i, review) in friends.iter().enumerate() {
+                    let card = self.review_card(review, format!("friend-{i}"), false, None, cx);
+                    if i % 2 == 0 {
+                        left.push(card);
+                    } else {
+                        right.push(card);
+                    }
+                }
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_start()
+                    .gap(rems(0.9))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(rems(0.9))
+                            .children(left),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(rems(0.9))
+                            .children(right),
+                    )
+            } else {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.9))
+                    .children(friends.iter().enumerate().map(|(i, review)| {
+                        self.review_card(review, format!("friend-{i}"), false, None, cx)
+                    }))
+            };
             content = content.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(rems(0.65))
                     .child(muted("From your friends").font_weight(FontWeight::SEMIBOLD))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(rems(0.9))
-                            .children(friends.iter().enumerate().map(|(i, review)| {
-                                div()
-                                    .flex_1()
-                                    .min_w(rems(22.))
-                                    .child(self.review_card(
-                                        review,
-                                        format!("friend-{i}"),
-                                        false,
-                                        None,
-                                        cx,
-                                    ))
-                            })),
-                    ),
+                    .child(grid),
             );
         }
 

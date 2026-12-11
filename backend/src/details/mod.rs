@@ -372,14 +372,22 @@ impl Details {
                 String::new()
             };
         }
+        for review in &mut self.friend_reviews {
+            review.author = extras::collapse_whitespace(&review.author);
+            review.rating = extras::collapse_whitespace(&review.rating);
+            review.text = review_text(&review.text);
+            review.date = extras::normalize_friend_review_date(&review.date);
+        }
     }
 }
 
 fn review_text(text: &str) -> String {
     let mut lines = Vec::new();
-    for line in text.lines().map(str::trim) {
-        if !line.is_empty() || lines.last().is_some_and(|line: &&str| !line.is_empty()) {
-            lines.push(line);
+    for line in text.lines() {
+        let line = line.replace('\t', " ");
+        let trimmed = line.trim();
+        if !trimmed.is_empty() || lines.last().is_some_and(|prev: &String| !prev.is_empty()) {
+            lines.push(trimmed.to_owned());
         }
     }
     lines.join("\n").trim().into()
@@ -1215,5 +1223,33 @@ mod tests {
         assert!(cached(&game, dir.path()).is_none());
         fs::write(path(&game, dir.path()), "not json").unwrap();
         assert!(cached(&game, dir.path()).is_none());
+    }
+
+    #[test]
+    fn cached_friend_reviews_strip_control_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = crate::catalog::entry("steam", "2410490", "Sneak Out", vec![], "test");
+        let details = Details {
+            key: game.key.clone(),
+            title: game.title.clone(),
+            friend_reviews: vec![Review {
+                author: "Delete\tSystem32".into(),
+                rating: "Recommended\n".into(),
+                text: "Great\tgame".into(),
+                date: "26 Oct, 2024 @ 12:50pm\t\t\t\n\t\tUpdated: 27 Nov, 2024 @ 10:59pm".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        crate::storage::write_json(&path(&game, dir.path()), &details).unwrap();
+        let loaded = cached(&game, dir.path()).unwrap();
+        let friend = &loaded.friend_reviews[0];
+        assert_eq!(friend.author, "Delete System32");
+        assert_eq!(friend.rating, "Recommended");
+        assert_eq!(friend.text, "Great game");
+        assert_eq!(
+            friend.date,
+            "26 Oct, 2024 @ 12:50pm · Updated 27 Nov, 2024 @ 10:59pm"
+        );
     }
 }

@@ -511,6 +511,7 @@ fn review_paragraph(text: String) -> Div {
     paragraph(wrap_review_text(&text)).w_full().min_w_0()
 }
 fn wrap_review_text(text: &str) -> String {
+    let text = text.replace('\t', " ");
     let mut wrapped = String::with_capacity(text.len());
     for word in text.split_inclusive(char::is_whitespace) {
         if word.graphemes(true).count() > 40 {

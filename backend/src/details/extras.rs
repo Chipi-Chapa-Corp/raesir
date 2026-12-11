@@ -556,7 +556,7 @@ fn parse_steam_guides_html(html: &str) -> Vec<CommunityItem> {
         let title = item
             .select(&selector(".workshopItemTitle"))
             .next()
-            .map(|n| n.text().collect::<String>().trim().to_owned())
+            .map(|n| collapse_whitespace(&n.text().collect::<String>()))
             .unwrap_or_default();
         let url = item
             .value()
@@ -574,13 +574,7 @@ fn parse_steam_guides_html(html: &str) -> Vec<CommunityItem> {
         let author = item
             .select(&selector(".workshopItemAuthorName"))
             .next()
-            .map(|n| {
-                n.text()
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
+            .map(|n| collapse_whitespace(&n.text().collect::<String>()))
             .unwrap_or_default();
         out.push(CommunityItem {
             kind: "Guide".into(),
@@ -606,13 +600,7 @@ fn parse_steam_discussions_html(html: &str) -> Vec<CommunityItem> {
         let title = row
             .select(&selector(".forum_topic_name"))
             .next()
-            .map(|n| {
-                n.text()
-                    .collect::<String>()
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            })
+            .map(|n| collapse_whitespace(&n.text().collect::<String>()))
             .unwrap_or_default();
         let url = row
             .select(&selector("a.forum_topic_overlay"))
@@ -626,7 +614,7 @@ fn parse_steam_discussions_html(html: &str) -> Vec<CommunityItem> {
         let replies = row
             .select(&selector(".forum_topic_reply_count"))
             .next()
-            .map(|n| n.text().collect::<String>().trim().to_owned())
+            .map(|n| collapse_whitespace(&n.text().collect::<String>()))
             .unwrap_or_default();
         out.push(CommunityItem {
             kind: "Discussion".into(),
@@ -753,12 +741,59 @@ fn fetch_one_friend_review(
     parse_friend_review_html(&html, steam_id, fallback_name)
 }
 
+pub(super) fn collapse_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(super) fn normalize_friend_review_date(raw: &str) -> String {
+    let collapsed = collapse_whitespace(raw);
+    let rest = collapsed
+        .strip_prefix("Posted:")
+        .or_else(|| collapsed.strip_prefix("Posted "))
+        .unwrap_or(&collapsed)
+        .trim();
+    if let Some((posted, updated)) = rest.split_once("Updated:") {
+        let posted = posted.trim().trim_end_matches('·').trim();
+        let updated = updated.trim();
+        match (posted.is_empty(), updated.is_empty()) {
+            (false, false) => format!("{posted} · Updated {updated}"),
+            (false, true) => posted.to_owned(),
+            (true, false) => format!("Updated {updated}"),
+            (true, true) => String::new(),
+        }
+    } else {
+        rest.to_owned()
+    }
+}
+
+fn number_before(text: &str, marker: &str) -> Option<f64> {
+    let prefix = text.split_once(marker)?.0;
+    prefix
+        .split_whitespace()
+        .last()?
+        .trim_start_matches('(')
+        .replace(',', "")
+        .parse::<f64>()
+        .ok()
+}
+
+fn parse_playtime(raw: &str) -> (Option<f64>, Option<f64>) {
+    let text = collapse_whitespace(raw);
+    let hours = number_before(&text, "hrs on record").or_else(|| {
+        text.split_whitespace()
+            .next()
+            .and_then(|num| num.replace(',', "").parse::<f64>().ok())
+    });
+    let hours_at_review = number_before(&text, "hrs at review time");
+    (hours, hours_at_review)
+}
+
 fn parse_friend_review_html(html: &str, steam_id: &str, fallback_name: &str) -> Option<Review> {
     let doc = Html::parse_document(html);
     let rating_raw = doc
         .select(&selector(".ratingSummary"))
         .next()
-        .map(|n| n.text().collect::<String>().trim().to_owned())?;
+        .map(|n| collapse_whitespace(&n.text().collect::<String>()))?;
     if rating_raw.is_empty() {
         return None;
     }
@@ -773,35 +808,25 @@ fn parse_friend_review_html(html: &str, steam_id: &str, fallback_name: &str) -> 
     let author = doc
         .select(&selector(".profile_small_header_name a, .persona_name_text_content"))
         .next()
-        .map(|n| n.text().collect::<String>().trim().to_owned())
+        .map(|n| collapse_whitespace(&n.text().collect::<String>()))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
             if fallback_name.is_empty() {
                 "Steam friend".into()
             } else {
-                fallback_name.to_owned()
+                collapse_whitespace(fallback_name)
             }
         });
     let date = doc
         .select(&selector(".recommendation_date"))
         .next()
-        .map(|n| {
-            n.text()
-                .collect::<String>()
-                .replace("Posted:", "")
-                .trim()
-                .to_owned()
-        })
+        .map(|n| normalize_friend_review_date(&n.text().collect::<String>()))
         .unwrap_or_default();
-    let hours = doc
+    let (hours, hours_at_review) = doc
         .select(&selector(".playTime"))
         .next()
-        .and_then(|n| {
-            let txt = n.text().collect::<String>();
-            txt.split_whitespace()
-                .next()
-                .and_then(|num| num.replace(',', "").parse::<f64>().ok())
-        });
+        .map(|n| parse_playtime(&n.text().collect::<String>()))
+        .unwrap_or((None, None));
     Some(Review {
         id: format!("friend-{steam_id}"),
         steam_id: steam_id.into(),
@@ -810,6 +835,7 @@ fn parse_friend_review_html(html: &str, steam_id: &str, fallback_name: &str) -> 
         rating: rating_raw,
         date,
         hours,
+        hours_at_review,
         ..Default::default()
     })
 }
@@ -865,6 +891,40 @@ mod tests {
         assert_eq!(review.author, "Alex");
         assert_eq!(review.rating, "Recommended");
         assert_eq!(review.hours, Some(184.5));
+        assert_eq!(review.date, "March 14, 2025");
         assert!(review.text.contains("Incredible world design."));
+    }
+
+    #[test]
+    fn normalizes_updated_friend_review_dates_and_total_playtime() {
+        let html = r##"
+            <html><body>
+                <span class="profile_small_header_name"><a href="#">Delete System32</a></span>
+                <div class="ratingSummary">Recommended</div>
+                <div class="playTime">
+                    0.6 hrs last two weeks / 1,776.1 hrs on record
+                    (54.2 hrs at review time)
+                </div>
+                <div class="recommendation_date">
+                    Posted: 26 Oct, 2024 @ 12:50pm
+                    					
+                    					Updated: 27 Nov, 2024 @ 10:59pm
+                </div>
+                <div id="ReviewText">Fun with friends.</div>
+            </body></html>
+        "##;
+        let review = parse_friend_review_html(html, "76561198000000002", "Fallback").unwrap();
+        assert_eq!(
+            review.date,
+            "26 Oct, 2024 @ 12:50pm · Updated 27 Nov, 2024 @ 10:59pm"
+        );
+        assert!(!review.date.contains('\t'));
+        assert!(!review.date.contains('\n'));
+        assert_eq!(
+            normalize_friend_review_date(&review.date),
+            "26 Oct, 2024 @ 12:50pm · Updated 27 Nov, 2024 @ 10:59pm"
+        );
+        assert_eq!(review.hours, Some(1776.1));
+        assert_eq!(review.hours_at_review, Some(54.2));
     }
 }
