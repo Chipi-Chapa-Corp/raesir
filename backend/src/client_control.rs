@@ -124,7 +124,7 @@ pub(crate) fn ensure_steam_ready(
     Ok(())
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 fn run_steam_ipc(
     root: &Path,
     start_target: &crate::model::ActionTarget,
@@ -165,7 +165,7 @@ pub(crate) fn launch_app(
         let target = crate::catalog::command("Steam", program.to_string_lossy().into_owned(), argv);
         crate::actions::dispatch_background(&target.target)
     };
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     if env::var_os("RAESIR_DISABLE_STEAM_IPC").is_none()
         && let (Ok(root), Ok(installation)) = (root.canonicalize(), installation.canonicalize())
     {
@@ -181,14 +181,14 @@ pub(crate) fn launch_app(
             return Ok(());
         }
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
     let _ = installation;
     argv.extend(["-applaunch".into(), appid.to_string()]);
     argv.extend_from_slice(args);
     send(argv)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 fn launch_through_ipc(
     mut launch: impl FnMut(bool) -> Result<(), crate::mods::steam::Error>,
     start_if_needed: impl FnOnce() -> Result<(), String>,
@@ -873,7 +873,7 @@ mod tests {
         assert_eq!(unavailable_calls, 1);
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
     #[test]
     fn game_launch_retries_startup_without_resubmitting_a_launch() {
         use crate::mods::steam::Error;

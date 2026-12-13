@@ -102,7 +102,12 @@ pub fn binary_from_custom_path(path: &Path) -> Option<PathBuf> {
         return Some(path.to_path_buf());
     }
     if path.is_dir() {
-        for name in [APPIMAGE_NAME, "EpicGamesLauncher", "epic-games-launcher"] {
+        for name in [
+            APPIMAGE_NAME,
+            "EpicGamesLauncher.exe",
+            "EpicGamesLauncher",
+            "epic-games-launcher",
+        ] {
             let candidate = path.join(name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
@@ -337,6 +342,14 @@ pub fn spawn_launcher_with_env(
     {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+        if extra_args.iter().any(|arg| *arg == "--autostart") {
+            command.show_window(0);
+        }
     }
     command
         .spawn()

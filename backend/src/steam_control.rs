@@ -480,7 +480,7 @@ pub fn client_library_path(root: &Path) -> Option<PathBuf> {
     if cfg!(windows) {
         [
             root.join("steamclient64.dll"),
-            root.join("bin/win64/steamclient64.dll"),
+            root.join("bin").join("win64").join("steamclient64.dll"),
         ]
         .into_iter()
         .find(|path| path.is_file())

@@ -472,7 +472,7 @@ fn shortcuts_vdf_has_appid(bytes: &[u8], target: [u8; 4]) -> bool {
 pub(crate) fn steam_client_root(apps: &Path) -> Option<PathBuf> {
     let canonical_apps = apps.canonicalize().ok()?;
     apps.parent()
-        .filter(|p| p.join("linux64/steamclient.so").is_file())
+        .filter(|p| crate::steam_control::client_library_path(p).is_some())
         .map(Path::to_path_buf)
         .or_else(|| {
             platform::local_sources()

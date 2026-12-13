@@ -23,6 +23,13 @@ pub fn perform(report: &Report, key: &str, kind: &str) -> Result<String, String>
                 .ok_or("Game is no longer in the library")?;
             return launch_heroic(game, url);
         }
+        #[cfg(windows)]
+        if let Some(target) = windows_silent_url_launch(&action.client, url) {
+            dispatch_background(&target)?;
+            return Ok(action.note.unwrap_or_else(|| {
+                format!("Sent to {}", crate::catalog::client_label(&action.client))
+            }));
+        }
     }
     if kind == "launch" && matches!(action.target, ActionTarget::Command { .. }) {
         #[cfg(target_os = "linux")]
@@ -119,6 +126,108 @@ fn launch_heroic(game: &LibraryGame, url: &str) -> Result<String, String> {
     args.extend(["--no-gui".into(), url.into()]);
     dispatch_background(&crate::catalog::command("Heroic", program, args).target)?;
     Ok("Sent to Heroic".into())
+}
+
+#[cfg(any(windows, test))]
+fn silent_client_launch_target(
+    client: &str,
+    url: &str,
+    candidates: &[std::path::PathBuf],
+) -> Option<ActionTarget> {
+    let (flag, executables): (&str, &[&str]) = match client {
+        "Ubisoft Connect" => ("-uplay_silent", &["upc.exe", "UbisoftConnect.exe"]),
+        "EA app" => ("--silent", &["EADesktop.exe", "EALauncher.exe"]),
+        _ => return None,
+    };
+    let program = candidates.iter().find_map(|candidate| {
+        if candidate.is_file() {
+            return Some(candidate.clone());
+        }
+        executables
+            .iter()
+            .map(|name| candidate.join(name))
+            .find(|path| path.is_file())
+    })?;
+    Some(
+        crate::catalog::command(
+            client,
+            program.to_string_lossy().into_owned(),
+            vec![flag.into(), url.into()],
+        )
+        .target,
+    )
+}
+
+#[cfg(windows)]
+fn windows_reg_value(key: &str, value: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::process::CommandExt;
+    let output = Command::new("reg")
+        .creation_flags(0x08000000)
+        .args(["query", key, "/v", value])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            line.split_once("REG_SZ")
+                .or_else(|| line.split_once("REG_EXPAND_SZ"))
+                .map(|(_, path)| path.trim().trim_matches('"'))
+                .filter(|path| !path.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+}
+
+#[cfg(windows)]
+fn windows_silent_url_launch(client: &str, url: &str) -> Option<ActionTarget> {
+    let mut candidates = Vec::new();
+    match client {
+        "Ubisoft Connect" => {
+            for key in [
+                r"HKLM\SOFTWARE\WOW6432Node\Ubisoft\Launcher",
+                r"HKLM\SOFTWARE\Ubisoft\Launcher",
+            ] {
+                if let Some(dir) = windows_reg_value(key, "InstallDir") {
+                    candidates.push(dir);
+                }
+            }
+            for variable in ["ProgramFiles(x86)", "ProgramFiles"] {
+                if let Some(base) = std::env::var_os(variable) {
+                    candidates.push(
+                        std::path::PathBuf::from(base)
+                            .join("Ubisoft")
+                            .join("Ubisoft Game Launcher"),
+                    );
+                }
+            }
+        }
+        "EA app" => {
+            for key in [
+                r"HKLM\SOFTWARE\Electronic Arts\EA Desktop",
+                r"HKLM\SOFTWARE\WOW6432Node\Electronic Arts\EA Desktop",
+            ] {
+                for value in ["ClientPath", "InstallLocation", "LauncherAppPath"] {
+                    if let Some(path) = windows_reg_value(key, value) {
+                        candidates.push(path);
+                    }
+                }
+            }
+            for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(base) = std::env::var_os(variable) {
+                    candidates.push(
+                        std::path::PathBuf::from(base)
+                            .join("Electronic Arts")
+                            .join("EA Desktop")
+                            .join("EA Desktop"),
+                    );
+                }
+            }
+        }
+        _ => return None,
+    }
+    silent_client_launch_target(client, url, &candidates)
 }
 
 pub fn resolve(report: &Report, key: &str, kind: &str) -> Result<GameAction, String> {
@@ -1132,6 +1241,80 @@ mod tests {
         game.client_os.clear();
         assert!(library_action(&game).unwrap_err().contains("another OS"));
     }
+    #[test]
+    fn windows_silent_client_launch_targets_add_background_flags_for_ubisoft_and_ea() {
+        let dir = tempfile::tempdir().unwrap();
+        let ubisoft_dir = dir.path().join("Ubisoft");
+        let ea_dir = dir.path().join("EA");
+        std::fs::create_dir_all(&ubisoft_dir).unwrap();
+        std::fs::create_dir_all(&ea_dir).unwrap();
+        let ubisoft_connect = ubisoft_dir.join("UbisoftConnect.exe");
+        let ea_launcher = ea_dir.join("EALauncher.exe");
+        std::fs::write(&ubisoft_connect, b"").unwrap();
+        std::fs::write(&ea_launcher, b"").unwrap();
+
+        let ubisoft = silent_client_launch_target(
+            "Ubisoft Connect",
+            "uplay://launch/42",
+            std::slice::from_ref(&ubisoft_dir),
+        )
+        .unwrap();
+        assert!(matches!(
+            ubisoft,
+            ActionTarget::Command { program, args, .. }
+                if program == ubisoft_connect.to_string_lossy()
+                    && args == ["-uplay_silent", "uplay://launch/42"]
+        ));
+
+        let upc = ubisoft_dir.join("upc.exe");
+        std::fs::write(&upc, b"").unwrap();
+        let preferred = silent_client_launch_target(
+            "Ubisoft Connect",
+            "uplay://launch/42",
+            std::slice::from_ref(&ubisoft_dir),
+        )
+        .unwrap();
+        assert!(matches!(
+            preferred,
+            ActionTarget::Command { program, args, .. }
+                if program == upc.to_string_lossy()
+                    && args == ["-uplay_silent", "uplay://launch/42"]
+        ));
+
+        let ea = silent_client_launch_target(
+            "EA app",
+            "origin2://game/launch?offerIds=1&autoDownload=0",
+            std::slice::from_ref(&ea_dir),
+        )
+        .unwrap();
+        assert!(matches!(
+            ea,
+            ActionTarget::Command { program, args, .. }
+                if program == ea_launcher.to_string_lossy()
+                    && args == ["--silent", "origin2://game/launch?offerIds=1&autoDownload=0"]
+        ));
+
+        let ea_desktop = ea_dir.join("EADesktop.exe");
+        std::fs::write(&ea_desktop, b"").unwrap();
+        let ea_preferred = silent_client_launch_target(
+            "EA app",
+            "origin2://game/launch?offerIds=1&autoDownload=0",
+            std::slice::from_ref(&ea_dir),
+        )
+        .unwrap();
+        assert!(matches!(
+            ea_preferred,
+            ActionTarget::Command { program, args, .. }
+                if program == ea_desktop.to_string_lossy()
+                    && args == ["--silent", "origin2://game/launch?offerIds=1&autoDownload=0"]
+        ));
+
+        assert!(
+            silent_client_launch_target("Epic", "com.epicgames.launcher://apps/x", &[ea_dir])
+                .is_none()
+        );
+    }
+
     #[test]
     fn untrusted_schemes_and_newlines_never_reach_a_shell() {
         for url in [

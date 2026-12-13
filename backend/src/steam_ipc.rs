@@ -52,6 +52,24 @@ pub const fn supported() -> bool {
     ))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn windows_library_path(path: &Path) -> std::path::PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    let normalized = if let Some(unc) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{unc}")
+    } else if let Some(local) = text.strip_prefix(r"\\?\") {
+        local.to_owned()
+    } else {
+        text.to_owned()
+    };
+    std::path::PathBuf::from(normalized.replace('/', r"\"))
+}
+
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     target_arch = "x86_64"
@@ -66,8 +84,10 @@ pub(crate) fn client_library(root: &Path) -> Result<libloading::Library, String>
     {
         // Resolve dependencies beside this exact client DLL. Do not change the
         // process-wide DLL search directory or load a 32-bit Steam client.
+        // LoadLibraryExW with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR rejects \\?\ paths.
         let path = crate::steam_control::client_library_path(root)
             .ok_or("Cannot find the installed 64-bit Steam client library")?;
+        let path = windows_library_path(&path);
         unsafe {
             libloading::os::windows::Library::load_with_flags(path, 0x00000100 | 0x00001000)
                 .map(Into::into)
@@ -222,6 +242,22 @@ pub fn helper(root: &Path, result: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_library_path_strips_verbatim_prefix_and_normalizes_separators() {
+        assert_eq!(
+            windows_library_path(Path::new(r"\\?\C:\Program Files (x86)\Steam\steamclient64.dll")),
+            std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamclient64.dll")
+        );
+        assert_eq!(
+            windows_library_path(Path::new(r"\\?\UNC\nas\games\Steam/bin/win64/steamclient64.dll")),
+            std::path::PathBuf::from(r"\\nas\games\Steam\bin\win64\steamclient64.dll")
+        );
+        assert_eq!(
+            windows_library_path(Path::new(r"C:\Steam/steamclient64.dll")),
+            std::path::PathBuf::from(r"C:\Steam\steamclient64.dll")
+        );
+    }
+
     #[test]
     fn malformed_cache_is_an_error_not_an_empty_owned_list() {
         let dir = tempfile::tempdir().unwrap();

@@ -129,7 +129,7 @@ jobs:
       - name: Test Windows client download and Steam bridges
         run: |
           cargo test --release --locked --package raesir-backend --lib -- \
-            client_downloads::peer::tests steam_ipc::tests steam_control::tests
+            client_downloads::peer::tests client_control::tests mods::steam::tests steam_ipc::tests steam_control::tests
 
       - name: Build and verify NSIS installer
         run: ./scripts/package-windows.sh
