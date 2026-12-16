@@ -28,25 +28,20 @@
   <img src="docs/screenshots/details.webp" width="48.5%" alt="Game details, reviews, ProtonDB, and achievements">&nbsp;&nbsp;<img src="docs/screenshots/statistics.webp" width="48.5%" alt="Playtime statistics, Steam Replay, and Year in review">
 </p>
 
+<p align="center">
+  <img src="docs/screenshots/live-charts.webp" width="48.5%" alt="Live Steam player charts, review momentum, and community playtime">&nbsp;&nbsp;<img src="docs/screenshots/protondb.webp" width="48.5%" alt="Built-in ProtonDB reviews, Proton versions, and launch options">
+</p>
+
 <br>
 
 ## Features
 
 - **Every store in one place** — Steam, Epic Games, EA, Ubisoft Connect, Xbox & Game Pass, GOG, Wargaming, plus Heroic, Lutris, Bottles, and dual-boot libraries on another OS.
-- **Rich game pages** — Artwork, trailers, screenshots, Steam reviews, ProtonDB ratings, Metacritic, HowLongToBeat, live player counts, and achievements.
+- **Rich game pages** — Artwork, trailers, screenshots, Steam & ProtonDB reviews, live player charts, Metacritic, HowLongToBeat, and achievements.
 - **Launch, install & update** — Manage installs, background updates, and downloads through your existing desktop clients.
 - **Built-in mod manager** — Browse and install mods from Nexus Mods, Thunderstore, GameBanana, Steam Workshop, and ModWorkshop with isolated mod profiles.
 - **Playtime statistics & Year in review** — Automatic playtime tracking across Steam and non-Steam games, native Steam Replay, and exportable summary cards.
 - **Native & fast** — Built in Rust with GPUI for instant startup, smooth scrolling, and low memory usage.
-
-## Install
-
-Download the latest build from [GitHub Releases](https://github.com/Chipi-Chapa-Corp/raesir/releases/latest):
-
-- **Linux** — Install the `.flatpak` bundle (`flatpak install raesir-linux-x64.flatpak`).
-- **Windows** — Run `raesir-windows-x64-setup.exe`.
-
-Keep your game clients installed and signed in; Raesir uses your existing libraries and launch tools.
 
 ## Build from source
 
