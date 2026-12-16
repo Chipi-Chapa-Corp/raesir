@@ -120,7 +120,88 @@ impl AppShell {
         .detach();
 
         Self::check_for_app_update(&shell, cx);
+        Self::start_background_playtime_tracker(&shell, cx);
         shell
+    }
+
+    fn start_background_playtime_tracker(shell: &SharedShell, cx: &mut App) {
+        let shell_ref = shell.clone();
+        let backend = shell.borrow().backend.clone();
+        cx.spawn(async move |cx| {
+            let mut tracker = crate::game_activity::PassivePlaytimeTracker::default();
+            loop {
+                cx.background_executor()
+                    .timer(crate::game_activity::PASSIVE_POLL_INTERVAL)
+                    .await;
+                if cx.update(|_| shell_ref.borrow().quitting) {
+                    break;
+                }
+                let Some(report) = backend.latest_report() else {
+                    continue;
+                };
+                let candidates = crate::game_activity::non_steam_trackable_games(&report);
+                if candidates.is_empty() {
+                    continue;
+                }
+                let scan_candidates = candidates.clone();
+                let observed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        raesir_backend::game_sessions::running(scan_candidates.iter())
+                    })
+                    .await;
+                let Ok(observed) = observed else {
+                    continue;
+                };
+                let delta = tracker.reconcile(&candidates, &observed);
+                if delta.started.is_empty()
+                    && delta.continued.is_empty()
+                    && delta.finished.is_empty()
+                {
+                    continue;
+                }
+                let started = delta.started;
+                let continued = delta.continued;
+                let finished = delta.finished;
+                let changed_keys: Vec<String> = started
+                    .iter()
+                    .map(|(k, _)| k.clone())
+                    .chain(finished.iter().cloned())
+                    .collect();
+                let backend_io = backend.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        for (key, title) in started {
+                            backend_io.start_play_session(&key, &title);
+                        }
+                        for key in continued {
+                            backend_io.checkpoint_play_session(&key);
+                        }
+                        for key in finished {
+                            backend_io.finish_play_session(&key);
+                        }
+                    })
+                    .await;
+                if !changed_keys.is_empty() {
+                    let _ = cx.update(|cx| {
+                        let window = shell_ref.borrow().window;
+                        if let Some(handle) = window {
+                            let _ = handle.update(cx, |launcher, _, cx| {
+                                if let Some(details) = &launcher.details {
+                                    details.update(cx, |page, cx| {
+                                        if changed_keys.iter().any(|k| k == page.game_key()) {
+                                            page.refresh_playtime_history(cx);
+                                        }
+                                    });
+                                }
+                                launcher.refresh_statistics_if_open(cx);
+                            });
+                        }
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     fn bootstrap_tray_library(shell: &SharedShell, cx: &mut App) {

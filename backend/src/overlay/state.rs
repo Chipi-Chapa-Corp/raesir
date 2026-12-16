@@ -214,6 +214,8 @@ pub enum ToastKind {
     AchievementUnlocked,
     ScreenshotSaved,
     NoteSaved,
+    FriendMessage,
+    GameInvite,
     Error,
 }
 
@@ -258,7 +260,8 @@ impl ToastQueue {
     ) -> u64 {
         let title = title.into();
         let ttl = match kind {
-            ToastKind::AchievementUnlocked => Duration::from_secs(6),
+            ToastKind::AchievementUnlocked | ToastKind::FriendMessage => Duration::from_secs(6),
+            ToastKind::GameInvite => Duration::from_secs(10),
             ToastKind::ReplaySaved | ToastKind::ScreenshotSaved => Duration::from_secs(4),
             ToastKind::NoteSaved => Duration::from_secs(3),
             ToastKind::Error => Duration::from_secs(5),

@@ -2,7 +2,8 @@ use crate::{
     Launcher,
     header::{Tooltip, button as icon_button, button_tooltip, spinner},
     icons::icon,
-    views::{modal, text_button},
+    theme,
+    views::{modal, text_button, text_button_base},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -35,27 +36,28 @@ pub(crate) fn game_settings_header(
 ) -> Div {
     div()
         .flex()
-        .items_center()
+        .items_start()
         .justify_between()
-        .gap(rems(0.75))
+        .gap(rems(0.85))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
-                .items_center()
-                .gap(rems(0.6))
+                .flex_col()
+                .gap(rems(0.15))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(rems(1.25))
+                        .text_size(rems(1.45))
+                        .text_color(rgb(theme::TEXT_HI))
                         .truncate()
                         .child(title),
                 )
                 .child(
                     div()
-                        .flex_none()
-                        .text_color(rgb(0x9fb0a7))
+                        .text_size(rems(0.9))
+                        .text_color(rgb(theme::TEXT_DIM))
                         .child(store_name),
                 ),
         )
@@ -72,44 +74,46 @@ pub(crate) fn game_settings_tab_bar(
     let tab = |id: &'static str, label: &'static str, selected: bool| {
         div()
             .id(id)
-            .flex_1()
-            .py(rems(0.42))
-            .px(rems(0.6))
-            .rounded_full()
+            .pb(rems(0.55))
+            .pt(rems(0.2))
             .cursor_pointer()
             .flex()
+            .flex_col()
             .items_center()
-            .justify_center()
-            .bg(if selected {
-                rgba(0xffffff24)
-            } else {
-                rgba(0x00000000)
-            })
+            .gap(rems(0.45))
+            .text_size(rems(0.98))
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(if selected {
-                rgb(0xf0f8f3)
+                rgb(theme::TEXT_HI)
             } else {
-                rgb(0xb4c0ba)
+                rgb(theme::TEXT_DIM)
             })
-            .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
             .hover(move |s| {
-                s.bg(if selected {
-                    rgba(0xffffff2c)
+                s.text_color(if selected {
+                    rgb(theme::TEXT_HI)
                 } else {
-                    rgba(0xffffff12)
+                    rgb(theme::TEXT_MID)
                 })
-                .text_color(rgb(0xf0f8f3))
             })
             .child(label)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.))
+                    .rounded_full()
+                    .when(selected, |d| {
+                        d.bg(rgb(theme::ACCENT)).shadow(theme::accent_glow(10.))
+                    }),
+            )
     };
 
     div()
         .w_full()
         .flex()
         .items_center()
-        .gap(rems(0.2))
-        .p(rems(0.22))
-        .rounded_full()
-        .bg(rgba(0xffffff0f))
+        .gap(rems(1.6))
+        .border_b_1()
+        .border_color(rgba(theme::HAIRLINE))
         .child(
             tab("gs-tab-general", "General", active == GameSettingsTab::General).when(
                 active != GameSettingsTab::General,
@@ -170,17 +174,23 @@ fn section_card(title: &'static str, body: Div) -> Div {
         .flex_none()
         .flex()
         .flex_col()
-        .gap(rems(0.65))
-        .p(rems(0.95))
-        .rounded(rems(0.9))
-        .bg(rgba(0xffffff0f))
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .gap(rems(0.75))
+        .py(rems(0.85))
+        .child(theme::hairline())
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(rems(1.02))
+                .text_color(rgb(theme::TEXT_HI))
+                .child(title),
+        )
         .child(body)
 }
 
 fn field_label(label: &'static str) -> Div {
     div()
-        .text_color(rgb(0xb4c0ba))
+        .text_size(rems(0.88))
+        .text_color(rgb(theme::TEXT_DIM))
         .child(label)
 }
 
@@ -192,40 +202,43 @@ fn compact_input(
     div()
         .flex_1()
         .min_w_0()
-        .min_h(rems(2.65))
+        .min_h(rems(2.6))
         .flex()
         .items_center()
-        .rounded(rems(0.7))
-        .px(rems(0.85))
+        .rounded(rems(0.55))
+        .px(rems(0.8))
         .py(rems(0.45))
-        .bg(rgba(0x00000048))
+        .bg(rgba(theme::INK_ELEVATED))
+        .border_b_1()
+        .border_color(rgba(theme::INPUT_UNDERLINE))
         .child(
             text_input(id)
                 .state(state.downgrade())
                 .placeholder(placeholder.into())
-                .placeholder_color(rgb(0x889991))
-                .caret_color(rgb_to_hsla(rgb(0xf0f8f3)))
-                .selection_color(rgb_to_hsla(rgba(0xffffff40)))
+                .placeholder_color(rgb(theme::TEXT_DIM))
+                .caret_color(rgb_to_hsla(rgb(theme::ACCENT)))
+                .selection_color(rgb_to_hsla(rgba(theme::ACCENT_HOVER)))
                 .caret_blink_interval_500ms()
                 .w_full()
                 .min_w_0()
                 .whitespace_nowrap()
                 .overflow_x_scroll()
                 .line_height(rems(1.45))
-                .text_color(rgb(0xf0f8f3)),
+                .text_color(rgb(theme::TEXT_HI)),
         )
 }
 
 fn action_pill(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    let base = text_button(id, label);
+    let base = text_button_base(id, label).rounded_full();
     if primary {
         base.bg(rgba(0xdcece4f2))
-            .text_color(rgb(0x181c1a))
-            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(0x202020))
+            .font_weight(FontWeight::SEMIBOLD)
             .hover(|s| s.bg(rgba(0xf0f8f3ff)))
     } else {
-        base.bg(rgba(0xffffff14))
-            .hover(|s| s.bg(rgba(0xffffff24)))
+        base.bg(rgba(theme::INK_SUBTLE))
+            .text_color(rgb(theme::TEXT_PRIMARY))
+            .hover(|s| s.bg(rgba(0xffffff28)).text_color(rgb(theme::TEXT_HI)))
     }
 }
 
@@ -1792,6 +1805,12 @@ impl Launcher {
         let status = state.status.clone();
         let scroll = state.scroll.clone();
 
+        let cover = self
+            .games
+            .iter()
+            .find(|g| g.source.key == game_key)
+            .and_then(|g| g.poster.clone().or_else(|| g.card_poster.clone()));
+
         let launch_key = game_key.clone();
         let replay_key = game_key.clone();
 
@@ -1799,15 +1818,36 @@ impl Launcher {
             panel
                 .max_h(relative(0.88))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(game_settings_header(
-                    title,
-                    store_name,
-                    icon_button("close-game-settings", "close", false).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.close_game_settings(window, cx);
-                        }),
-                    ),
-                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.95))
+                        .when_some(cover, |d, poster| {
+                            d.child(
+                                div()
+                                    .w(rems(2.75))
+                                    .h(rems(3.85))
+                                    .flex_none()
+                                    .rounded(rems(0.5))
+                                    .overflow_hidden()
+                                    .bg(rgba(theme::INK_ELEVATED))
+                                    .child(img(poster).size_full().object_fit(ObjectFit::Cover)),
+                            )
+                        })
+                        .child(
+                            div().flex_1().min_w_0().child(game_settings_header(
+                                title,
+                                store_name,
+                                icon_button("close-game-settings", "close", false).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.close_game_settings(window, cx);
+                                    }),
+                                ),
+                            )),
+                        ),
+                )
                 .child(game_settings_tab_bar(
                     GameSettingsTab::General,
                     |_, _, _| {},

@@ -23,6 +23,7 @@ mod description;
 mod extras;
 mod header_art;
 use header_art::{Format as ArtFormat, HeaderArt, Poster};
+mod live_stats;
 mod mod_view;
 mod player_stats;
 mod reviews;
@@ -131,6 +132,7 @@ pub struct DetailsPage {
     owner: WeakEntity<Launcher>,
     data: Option<Arc<Details>>,
     loading: bool,
+    enriching: bool,
     error: Option<String>,
     task: Option<Task<()>>,
     stats: Option<Arc<raesir_backend::player_stats::PlayerStats>>,
@@ -172,6 +174,7 @@ pub struct DetailsPage {
     compat_tilt: CardTilt,
     review_state: reviews::State,
     extras: extras::ExtrasState,
+    live_stats: live_stats::LiveStatsState,
     filter_menu: Option<(usize, usize)>,
     filter_bounds: [Rc<Cell<Bounds<Pixels>>>; 6],
     filter_focus: FocusHandle,
@@ -216,6 +219,7 @@ impl DetailsPage {
             owner,
             data: None,
             loading: true,
+            enriching: false,
             error: None,
             task: None,
             stats: None,
@@ -257,6 +261,7 @@ impl DetailsPage {
             compat_tilt: CardTilt::default(),
             review_state: reviews::State::new(cx),
             extras: extras::ExtrasState::new(cx),
+            live_stats: live_stats::LiveStatsState::new(cx),
             filter_menu: None,
             filter_bounds: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
             filter_focus: cx.focus_handle(),
@@ -292,6 +297,7 @@ impl DetailsPage {
         page.mod_context = Some(context);
         page.data = Some(Arc::new(data));
         page.loading = false;
+        page.enriching = false;
         page.stats_loading = false;
         page._mod_subscription = browser.map(|browser| {
             cx.observe(&browser, |this, browser, cx| {
@@ -344,6 +350,7 @@ impl DetailsPage {
                 .await;
             this.update(cx, |this, cx| {
                 this.loading = false;
+                this.enriching = false;
                 match result {
                     Ok(mut data) => {
                         if data.description.is_empty()
@@ -618,6 +625,20 @@ fn rating_star(fill: f32) -> Div {
                 ),
         )
 }
+fn score_skeleton_bubble() -> Div {
+    bubble().children((0..5).map(|_| {
+        icon("star-empty")
+            .size(rems(1.25))
+            .text_color(rgba(0xffffff28))
+    }))
+}
+
+fn online_skeleton_bubble() -> Div {
+    bubble()
+        .child(icon("eye").text_color(rgba(0xffffff28)))
+        .child(skeleton_block(5.2, 1.0).rounded(rems(0.35)))
+}
+
 fn skeleton_line(width: f32) -> Div {
     div()
         .w(relative(width))
@@ -691,6 +712,7 @@ fn content_skeleton() -> Div {
         .gap(rems(1.25))
         .child(about_skeleton())
         .child(gallery_skeleton())
+        .child(reviews::reviews_skeleton())
 }
 impl Launcher {
     pub fn dismiss_details(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -700,6 +722,9 @@ impl Launcher {
         if !page.update(cx, |page, cx| {
             if page.playtime_open {
                 page.close_playtime(window, cx);
+                true
+            } else if page.live_stats.open {
+                page.close_online_stats(window, cx);
                 true
             } else if page.achievements_open {
                 page.close_achievements(window, cx);
@@ -1419,9 +1444,11 @@ impl DetailsPage {
         if let Some(data) = &remembered {
             self.data = Some(data.clone());
         }
-        self.loading = remembered
+        let needs_fetch = remembered
             .as_ref()
             .is_none_or(|data| !details_fresh(data, &game));
+        self.loading = needs_fetch;
+        self.enriching = needs_fetch && game.store != "emulated";
         self.task = Some(cx.spawn(async move |this, cx| {
             let cached = match remembered {
                 Some(data) => Some(data),
@@ -1441,9 +1468,11 @@ impl DetailsPage {
                         if let Some(data) = &cached {
                             this.data = Some(data.clone());
                         }
-                        this.loading = cached
+                        let still_needs_fetch = cached
                             .as_ref()
                             .is_none_or(|data| !details_fresh(data, &this.game));
+                        this.loading = still_needs_fetch;
+                        this.enriching = still_needs_fetch && this.game.store != "emulated";
                         cx.notify();
                     })
                     .ok();
@@ -1514,6 +1543,7 @@ impl DetailsPage {
             };
             this.update(cx, |this, cx| {
                 this.loading = false;
+                this.enriching = false;
                 match result {
                     Ok(data) => this.apply_details(data, cx),
                     Err(error) if this.data.is_none() => {
@@ -2316,6 +2346,9 @@ impl DetailsPage {
             if let Some(install_line) = self.install_fact_line() {
                 facts.push(install_line);
             }
+            let enriching_badges =
+                self.enriching && self.mod_context.is_none() && self.game.store != "emulated";
+            let score_skeleton = enriching_badges && data.score().is_none();
             if let Some(score) = data.score() {
                 let label = data.scores.join(" · ");
                 let can_jump_to_reviews = self.mod_context.is_none() || !data.reviews.is_empty();
@@ -2334,6 +2367,8 @@ impl DetailsPage {
                         })
                         .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into()),
                 );
+            } else if score_skeleton {
+                badges = badges.child(score_skeleton_bubble());
             }
             if let Some(mc) = &data.metacritic {
                 badges = badges.child(self.metacritic_bubble(mc));
@@ -2341,8 +2376,11 @@ impl DetailsPage {
             if let Some(oc) = &data.opencritic {
                 badges = badges.child(self.opencritic_bubble(oc));
             }
+            let online_skeleton = enriching_badges && data.current_players.is_none();
             if let Some(players) = data.current_players {
-                badges = badges.child(self.online_players_bubble(players));
+                badges = badges.child(self.online_players_bubble(players, cx));
+            } else if online_skeleton {
+                badges = badges.child(online_skeleton_bubble());
             }
             let genre_bubble = self.genre_bubble(data);
             let has_genres = genre_bubble.is_some();
@@ -2350,9 +2388,11 @@ impl DetailsPage {
                 badges = badges.child(bubble);
             }
             if data.score().is_some()
+                || score_skeleton
                 || data.metacritic.is_some()
                 || data.opencritic.is_some()
                 || data.current_players.is_some()
+                || online_skeleton
                 || has_genres
             {
                 detail_badges = Some(badges);
@@ -2385,7 +2425,8 @@ impl DetailsPage {
                     .flex()
                     .flex_wrap()
                     .gap(rems(0.65))
-                    .child(skeleton_block(10.65, 3.3).rounded_full())
+                    .child(score_skeleton_bubble())
+                    .child(online_skeleton_bubble())
                     .child(skeleton_block(15., 3.3).rounded_full()),
             );
         }
@@ -3224,6 +3265,7 @@ impl Render for DetailsPage {
         let specs_modal = self.specs_popup(cx);
         let capture_modal = self.capture_popup(cx);
         let playtime = self.playtime_popup(cx);
+        let online_stats = self.online_stats_popup(cx);
         let owner = cx.weak_entity();
         let scroll_bounds = self.scroll_bounds.clone();
         let scroll_input = canvas(
@@ -3277,6 +3319,7 @@ impl Render for DetailsPage {
             .child(specs_modal)
             .child(capture_modal)
             .child(playtime)
+            .child(online_stats)
             .when_some(
                 self.player.clone().filter(|_| self.fullscreen),
                 |d, player| {

@@ -148,6 +148,14 @@ pub struct GameSessionHistory {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct StoreShare {
+    pub name: String,
+    pub seconds: u64,
+    pub games: usize,
+    pub share_pct: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct YearInReview {
     pub year: i32,
     pub total_seconds: u64,
@@ -165,6 +173,10 @@ pub struct YearInReview {
     pub beaten_count: u32,
     pub goal_target: Option<u32>,
     pub milestones: Vec<Milestone>,
+    pub store_breakdown: Vec<StoreShare>,
+    pub top_genres: Vec<(String, u64)>,
+    pub achievements_unlocked: u32,
+    pub rare_achievements: u32,
 }
 
 pub fn today_utc() -> NaiveDate {
@@ -985,6 +997,7 @@ pub fn year_in_review(
     let beaten_count = goal.map_or(0, |g| g.beaten_games.len() as u32);
     let goal_target = goal.and_then(|g| (g.target > 0).then_some(g.target));
 
+    let store_breakdown = compute_store_breakdown(&stats.top_games, stats.total_seconds);
     let top_game = stats.top_games.first().cloned();
     let top_games = stats.top_games.into_iter().take(5).collect();
 
@@ -1007,7 +1020,53 @@ pub fn year_in_review(
         beaten_count,
         goal_target,
         milestones: year_milestones,
+        store_breakdown,
+        top_genres: Vec::new(),
+        achievements_unlocked: 0,
+        rare_achievements: 0,
     }
+}
+
+pub(crate) fn store_display_name(game_key: &str) -> &'static str {
+    let prefix = game_key.split(':').next().unwrap_or("");
+    match prefix {
+        "steam" => "Steam",
+        "epic" | "epic_v2" => "Epic Games",
+        "gog" => "GOG",
+        "xbox" => "Xbox",
+        "ubisoft" => "Ubisoft",
+        "ea" => "EA",
+        "wargaming" => "Wargaming",
+        "emulated" => "Emulators",
+        "sideload" => "Custom",
+        _ => "Other",
+    }
+}
+
+fn compute_store_breakdown(games: &[GamePlaytime], total_seconds: u64) -> Vec<StoreShare> {
+    if games.is_empty() || total_seconds == 0 {
+        return Vec::new();
+    }
+    let mut by_store: HashMap<&'static str, (u64, usize)> = HashMap::new();
+    for game in games {
+        if game.total_seconds == 0 {
+            continue;
+        }
+        let entry = by_store.entry(store_display_name(&game.game_key)).or_default();
+        entry.0 += game.total_seconds;
+        entry.1 += 1;
+    }
+    let mut shares: Vec<StoreShare> = by_store
+        .into_iter()
+        .map(|(name, (seconds, count))| StoreShare {
+            name: name.to_owned(),
+            seconds,
+            games: count,
+            share_pct: (seconds as f32 / total_seconds as f32) * 100.,
+        })
+        .collect();
+    shares.sort_by(|a, b| b.seconds.cmp(&a.seconds));
+    shares
 }
 
 #[cfg(test)]

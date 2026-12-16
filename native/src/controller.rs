@@ -174,7 +174,11 @@ impl Launcher {
         self.watch_downloads(cx);
         self.starting = false;
         self.load_error = None;
-        self.game_menu = None;
+        if let Some((key, _)) = &self.game_menu
+            && !self.games.iter().any(|g| g.source.key == *key)
+        {
+            self.game_menu = None;
+        }
         let unchanged_covers: std::collections::HashSet<&str> = self
             .games
             .iter()

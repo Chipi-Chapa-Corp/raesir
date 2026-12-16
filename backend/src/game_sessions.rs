@@ -14,7 +14,8 @@ pub use history::{
 };
 pub use stats::{
     GamePlaytime, GameSessionHistory, GoalProgress, Milestone, PeriodStats, StatsPeriod,
-    StreakSummary, TimeBucket, YearInReview, aggregate_period, available_years, compute_milestones,
+    StreakSummary, StoreShare, TimeBucket, YearInReview, aggregate_period, available_years,
+    compute_milestones,
     compute_streaks, date_from_unix, date_year, format_duration, format_hours,
     format_session_timestamp, game_history, period_bounds, split_session_by_day, today_utc,
     year_in_review,

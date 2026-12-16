@@ -3,6 +3,7 @@ use crate::{
     backend::{PartitionChoice, rememberable_partition},
     header::pill,
     library::FerestreSetup,
+    theme,
 };
 use raesir_backend::model::{Os, Volume};
 use gpui::{prelude::*, *};
@@ -20,22 +21,31 @@ pub(crate) fn empty_state(
     indicator: Option<AnyElement>,
 ) -> Div {
     div().flex().items_center().justify_center().child(
-        pill()
+        theme::ink_panel()
+            .flex()
             .flex_col()
-            .rounded(rems(1.8))
-            .p(rems(2.5))
-            .gap(rems(1.))
+            .items_center()
+            .rounded(rems(1.5))
+            .px(rems(2.6))
+            .py(rems(2.2))
+            .gap(rems(0.85))
             .child(indicator.unwrap_or_else(|| {
                 crate::icons::icon("empty-search")
                     .size(rems(2.))
+                    .text_color(rgb(theme::TEXT_DIM))
                     .into_any_element()
             }))
-            .child(title)
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme::TEXT_HI))
+                    .child(title),
+            )
             .when_some(hint, |d, hint| {
                 d.child(
                     div()
-                        .text_size(rems(1.125))
-                        .text_color(rgb(0xaabdb4))
+                        .text_size(rems(0.95))
+                        .text_color(rgb(theme::TEXT_DIM))
                         .child(hint),
                 )
             }),
@@ -48,10 +58,11 @@ pub(crate) fn text_button(
 ) -> Stateful<Div> {
     text_button_base(id, label)
         .rounded(rems(0.7))
-        .hover(|s| s.bg(rgba(0xffffff18)))
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .hover(|s| s.bg(rgba(theme::HOVER_WASH)).text_color(rgb(theme::TEXT_HI)))
 }
 
-fn text_button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+pub(crate) fn text_button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
         .min_h(rems(2.65))
@@ -73,6 +84,8 @@ pub(crate) fn input_container() -> Div {
         .py(rems(0.5))
         .rounded(rems(0.7))
         .bg(rgba(0x00000044))
+        .border_b_1()
+        .border_color(rgba(theme::INPUT_UNDERLINE))
 }
 
 pub(crate) fn choice_chip(
@@ -82,26 +95,28 @@ pub(crate) fn choice_chip(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .px(rems(0.75))
-        .py(rems(0.35))
+        .px(rems(0.85))
+        .py(rems(0.38))
         .rounded_full()
         .cursor_pointer()
         .bg(if selected {
             rgba(0xffffff28)
         } else {
-            rgba(0xffffff12)
+            rgba(theme::INK_ELEVATED)
         })
         .text_color(if selected {
-            rgb(0xf0f8f3)
+            rgb(theme::TEXT_HI)
         } else {
-            rgb(0xc8d2cd)
+            rgb(theme::TEXT_MID)
         })
-        .hover(|s| {
+        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
+        .hover(move |s| {
             s.bg(if selected {
-                rgba(0xffffff32)
+                rgba(0xffffff34)
             } else {
-                rgba(0xffffff1e)
+                rgba(0xffffff22)
             })
+            .text_color(rgb(theme::TEXT_HI))
         })
         .child(label.into())
 }
@@ -112,17 +127,21 @@ pub(crate) fn pill_button(
 ) -> Stateful<Div> {
     text_button_base(id, label)
         .rounded_full()
-        .bg(rgba(0x1c1c1cb8))
-        .hover(|s| s.bg(rgba(0x303030b3)))
+        .bg(rgba(theme::BAR_BG))
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .shadow(theme::dock_shadow())
+        .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)).text_color(rgb(theme::TEXT_HI)))
 }
 
 pub(crate) fn action_banner(message: impl Into<SharedString>) -> Div {
-    pill()
+    theme::ink_panel()
         .w_full()
-        .rounded(rems(1.4))
-        .px(rems(1.))
-        .py(rems(0.7))
-        .gap(rems(0.8))
+        .flex()
+        .items_center()
+        .rounded(rems(1.1))
+        .px(rems(1.1))
+        .py(rems(0.75))
+        .gap(rems(0.85))
         .child(
             div()
                 .flex_1()
@@ -136,9 +155,12 @@ pub(crate) fn banner_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> Stateful<Div> {
-    text_button(id, label)
+    text_button_base(id, label)
         .rounded_full()
-        .bg(rgba(0xffffff12))
+        .bg(rgba(theme::ACCENT_SOFT))
+        .text_color(rgb(theme::ACCENT))
+        .font_weight(FontWeight::MEDIUM)
+        .hover(|s| s.bg(rgba(theme::ACCENT_HOVER)).text_color(rgb(theme::ACCENT_HI)))
         .flex_none()
 }
 
@@ -147,46 +169,30 @@ pub(crate) fn modal(width: f32, content: impl FnOnce(Div) -> Div) -> Div {
         .absolute()
         .inset_0()
         .occlude()
-        .bg(rgba(0x00000055))
+        .bg(rgba(theme::SCRIM))
         .flex()
         .items_center()
         .justify_center()
         .child(content(
-            pill()
+            theme::ink_panel()
+                .relative()
+                .flex()
                 .flex_col()
                 .items_stretch()
-                .gap(rems(1.))
+                .gap(rems(1.1))
                 .w(rems(width))
                 .max_w(relative(0.95))
-                .rounded(rems(1.8))
-                .p(rems(2.)),
+                .rounded(rems(1.5))
+                .p(rems(1.85)),
         ))
 }
 
 pub(crate) fn dialog_actions() -> Div {
-    div().flex().justify_end().gap(rems(0.5))
+    div().flex().justify_end().gap(rems(0.55))
 }
 
 pub(crate) fn switch_pill(enabled: bool) -> Div {
-    div()
-        .w(rems(2.8))
-        .h(rems(1.6))
-        .flex_none()
-        .rounded_full()
-        .flex()
-        .items_center()
-        .p(rems(0.2))
-        .bg(if enabled {
-            rgba(0x9ff4bcff)
-        } else {
-            rgba(0xffffff29)
-        })
-        .when(enabled, |d| d.justify_end())
-        .child(div().size(rems(1.2)).rounded_full().bg(if enabled {
-            rgb(0x20342a)
-        } else {
-            rgb(0xf0f0f0)
-        }))
+    theme::filament_switch(enabled, false)
 }
 
 pub(crate) fn setting_switch(id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
@@ -625,11 +631,6 @@ impl Launcher {
         let is_custom = matches!(game.source.store.as_str(), "sideload" | "emulated");
         let items = [
             (
-                "launch",
-                "Launch",
-                local && !busy && game.source.launch.is_some(),
-            ),
-            (
                 "quit",
                 "Quit game",
                 play.is_some_and(crate::game_activity::PlayButton::can_quit)
@@ -693,12 +694,30 @@ impl Launcher {
             return div().into_any_element();
         }
         let focused = self.desktop_pad.focused_game_menu();
+        let menu_w = 17.5;
         let x = f32::from(position.x)
-            .min(self.header_state.viewport - self.zoom * 17.)
-            .max(0.);
+            .min(self.header_state.viewport - self.zoom * menu_w)
+            .max(self.zoom * 0.6);
         let y = f32::from(position.y)
-            .min(self.viewport_height - self.zoom * 14.)
-            .max(self.zoom * 4.);
+            .min(self.viewport_height - self.zoom * 16.)
+            .max(self.zoom * 3.8);
+
+        let action_icon = |kind: &str| -> &'static str {
+            match kind {
+                "quit" => "stop",
+                "install" => "install",
+                "shortcut" => "external",
+                "saves" => "cloud",
+                "move" => "other",
+                "verify" => "check",
+                "store" => "shopping-cart-symbolic",
+                "settings" => "cogged-wheel-system-symbolic",
+                "edit" => "edit",
+                "remove" | "uninstall" => "trash",
+                _ => "more",
+            }
+        };
+
         div()
             .absolute()
             .inset_0()
@@ -710,18 +729,57 @@ impl Launcher {
                 }),
             ))
             .child(
-                pill()
+                theme::ink_popover()
                     .absolute()
                     .left(px(x))
                     .top(px(y))
-                    .w(rems(17.))
-                    .rounded(rems(1.))
+                    .w(rems(menu_w))
+                    .rounded(rems(1.1))
                     .p(rems(0.5))
+                    .flex()
                     .flex_col()
-                    .items_stretch()
+                    .gap(rems(0.15))
                     .children(actions.into_iter().enumerate().map(|(idx, (kind, label))| {
                         let key = key.clone();
-                        text_button(kind, label)
+                        let destructive = matches!(kind, "remove" | "uninstall" | "quit");
+                        div()
+                            .id(kind)
+                            .w_full()
+                            .min_h(rems(2.65))
+                            .px(rems(0.85))
+                            .py(rems(0.45))
+                            .rounded(rems(0.75))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.65))
+                            .text_size(rems(1.05))
+                            .when(destructive, |d| {
+                                d.text_color(rgb(theme::DANGER))
+                                    .hover(|s| {
+                                        s.bg(rgba(theme::DANGER_SOFT))
+                                            .text_color(rgb(theme::TEXT_HI))
+                                    })
+                                    .child(
+                                        crate::icons::icon(action_icon(kind))
+                                            .size(rems(1.05))
+                                            .text_color(rgb(theme::DANGER)),
+                                    )
+                                    .child(label)
+                            })
+                            .when(!destructive, |d| {
+                                d.text_color(rgb(theme::TEXT_PRIMARY))
+                                    .hover(|s| {
+                                        s.bg(rgba(theme::HOVER_WASH))
+                                            .text_color(rgb(theme::TEXT_HI))
+                                    })
+                                    .child(
+                                        crate::icons::icon(action_icon(kind))
+                                            .size(rems(1.05))
+                                            .text_color(rgb(theme::TEXT_MID)),
+                                    )
+                                    .child(label)
+                            })
                             .when(focused == Some(idx), |d| {
                                 d.border_1()
                                     .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
@@ -807,13 +865,23 @@ impl Launcher {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(rems(1.25))
+                        .text_color(rgb(theme::TEXT_HI))
                         .child(title),
                 )
-                .child(div().text_size(rems(1.125)).whitespace_normal().child(note))
+                .child(
+                    div()
+                        .text_size(rems(1.0))
+                        .text_color(rgb(theme::TEXT_MID))
+                        .whitespace_normal()
+                        .child(note),
+                )
                 .child(
                     dialog_actions()
+                        .pt(rems(0.35))
                         .child(
                             text_button("cancel-uninstall", "Cancel")
+                                .text_color(rgb(theme::TEXT_MID))
                                 .when(focused == Some(0), |d| {
                                     d.border_1()
                                         .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
@@ -827,8 +895,13 @@ impl Launcher {
                                 )),
                         )
                         .child(
-                            text_button("confirm-uninstall", confirm_label)
-                                .bg(rgba(0xff8f8f22))
+                            text_button_base("confirm-uninstall", confirm_label)
+                                .rounded_full()
+                                .px(rems(1.25))
+                                .bg(rgba(theme::DANGER_SOFT))
+                                .text_color(rgb(theme::DANGER))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .hover(|s| s.bg(rgba(theme::DANGER_HOVER)).text_color(rgb(theme::TEXT_HI)))
                                 .when(focused == Some(1), |d| {
                                     d.border_1()
                                         .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))

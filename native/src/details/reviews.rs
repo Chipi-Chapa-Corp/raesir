@@ -897,6 +897,8 @@ impl DetailsPage {
                         )
                     }),
             );
+        } else if self.enriching && data.is_some_and(|d| d.reviews.is_empty()) {
+            content = content.child(reviews_columns_skeleton());
         } else {
             let since = raesir_backend::details::review_cutoff(
                 [0, 1, 7, 30, 365, 0][self.review_state.selected[3]],
@@ -1116,7 +1118,10 @@ impl DetailsPage {
             .when(!column.summary.is_empty(), |d| {
                 d.child(muted(column.summary).text_color(rgb(0xffffff)))
             })
-            .when(column.loading, |d| {
+            .when(column.loading && count == 0, |d| {
+                d.child(review_cards_skeleton(if recent { 2 } else { 3 }, recent))
+            })
+            .when(column.loading && count > 0, |d| {
                 d.child(
                     pill()
                         .self_start()
@@ -1378,6 +1383,81 @@ fn recommendation_filter(selected: usize) -> Option<bool> {
         2 => Some(false),
         _ => None,
     }
+}
+
+pub(super) fn reviews_skeleton() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(rems(0.9))
+        .w_full()
+        .min_w_0()
+        .child(heading("Player Reviews"))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(rems(0.5))
+                .children([7.5, 6.5, 6.0, 7.0].map(|w| skeleton_block(w, 2.3).rounded_full())),
+        )
+        .child(reviews_columns_skeleton())
+}
+
+fn reviews_columns_skeleton() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(rems(1.2))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(review_cards_skeleton(3, false)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .w(relative(0.34))
+                .flex_none()
+                .min_w_0()
+                .child(review_cards_skeleton(2, true)),
+        )
+}
+
+fn review_cards_skeleton(count: usize, compact: bool) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(rems(0.9))
+        .children((0..count).map(|_| {
+            let lines: &[f32] = if compact {
+                &[0.95, 0.72]
+            } else {
+                &[1.0, 0.94, 0.68]
+            };
+            panel()
+                .w_full()
+                .min_w_0()
+                .p(rems(1.1))
+                .gap(rems(0.65))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.65))
+                        .child(skeleton_block(1.3, 1.3).rounded_full())
+                        .child(skeleton_block(8.5, 1.05)),
+                )
+                .child(skeleton_lines(lines))
+                .child(skeleton_block(11., 0.85))
+        }))
 }
 
 pub(super) fn compact_count(count: u64) -> String {

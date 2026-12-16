@@ -17,6 +17,8 @@ pub enum HeaderTarget {
     AllVerification,
     Verification(CompatibilityBadge),
     Os(u8),
+    Friends,
+    Statistics,
     Refresh,
     Settings,
 }
@@ -330,6 +332,8 @@ pub fn header_targets(
     for i in 0..3u8 {
         out.push(HeaderTarget::Os(i));
     }
+    out.push(HeaderTarget::Friends);
+    out.push(HeaderTarget::Statistics);
     out.push(HeaderTarget::Refresh);
     out.push(HeaderTarget::Settings);
     out
@@ -798,6 +802,14 @@ impl Launcher {
             HeaderTarget::Os(i) => {
                 self.os = i;
                 self.filter(cx);
+            }
+            HeaderTarget::Friends => self.toggle_friends(cx),
+            HeaderTarget::Statistics => {
+                if self.stats_modal.is_some() {
+                    self.close_statistics(cx);
+                } else {
+                    self.open_statistics(cx);
+                }
             }
             HeaderTarget::Refresh => self.sync(cx),
             HeaderTarget::Settings => {

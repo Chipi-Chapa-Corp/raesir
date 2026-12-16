@@ -152,6 +152,26 @@ fn run_steam_ipc(
     )
 }
 
+pub fn start_background(root: &Path) -> Result<(), String> {
+    let root_text = root
+        .canonicalize()
+        .unwrap_or_else(|_| root.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    if snapshot()
+        .processes()
+        .values()
+        .any(|process| belongs_to(process, &root_text))
+    {
+        return Ok(());
+    }
+    let (program, mut argv) =
+        steam_launcher(root).ok_or("Could not find a local Steam client to start")?;
+    argv.extend(STEAM_BACKGROUND_FLAGS.map(str::to_owned));
+    let target = crate::catalog::command("Steam", program.to_string_lossy().into_owned(), argv);
+    crate::actions::dispatch_background(&target.target)
+}
+
 pub(crate) fn launch_app(
     root: &Path,
     appid: u32,

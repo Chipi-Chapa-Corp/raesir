@@ -1,5 +1,6 @@
 use crate::icons::icon;
 use crate::library::CompatibilityBadge;
+use crate::theme;
 use crate::{Launcher, STORE_NAMES, STORES};
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, text_input};
@@ -17,6 +18,10 @@ pub struct HeaderState {
     pub show_drives: bool,
     pub query: String,
     pub menu: bool,
+    pub stats_open: bool,
+    pub friends_open: bool,
+    pub friends_online: Option<usize>,
+    pub friends_attention: u32,
     pub syncing: bool,
     pub downloads: Option<String>,
     pub downloads_open: bool,
@@ -113,7 +118,7 @@ impl HeaderState {
             0.
         };
         let filters = access + PILL_GAP + status_and_os + verification;
-        let actions = pill_width(2) + PILL_GAP + pill_width(3);
+        let actions = pill_width(4) + PILL_GAP + pill_width(3);
         let queue_width = self.downloads.as_ref().map_or(0., |label| {
             PILL_GAP
                 + if label.is_empty() {
@@ -184,10 +189,11 @@ pub fn pill() -> Div {
         .gap(rems(BUTTON_GAP))
         .p(rems(PILL_PADDING))
         .rounded_full()
-        .bg(rgba(0x1f1f1fa6))
-        .text_color(rgb(0xf0f8f3))
+        .bg(rgba(theme::BAR_BG))
+        .text_color(rgb(theme::TEXT_PRIMARY))
+        .shadow(theme::dock_shadow())
         .when(std::env::var_os("RAESIR_NO_BLUR").is_none(), |d| {
-            d.backdrop_blur(px(14.))
+            d.backdrop_blur(px(18.))
         })
 }
 
@@ -343,6 +349,7 @@ pub(crate) fn item_action(id: impl Into<ElementId>, primary: bool) -> Stateful<D
         .role(Role::Button)
         .when(primary, |d| {
             d.text_color(rgb(0x202020))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                 .bg(rgba(0xdcece4f2))
                 .hover(|s| s.bg(rgba(0xf0f8f3ff)))
@@ -409,7 +416,7 @@ pub fn button_shell(id: impl Into<ElementId>, selected: bool) -> Stateful<Div> {
         .bg(if selected {
             rgba(0xffffff24)
         } else {
-            rgba(0x00000000)
+            rgba(0xffffff00)
         })
         .transitions(|t| t.bg(millis(130)))
 }
@@ -658,17 +665,17 @@ pub(crate) fn search_field(
                 } else {
                     placeholder
                 })
-                .placeholder_color(rgb(0xacbdb5))
-                .caret_color(rgb_to_hsla(rgb(0xf0f8f3)))
-                .selection_color(rgb_to_hsla(rgba(0xffffff40)))
+                .placeholder_color(rgb(theme::TEXT_DIM))
+                .caret_color(rgb_to_hsla(rgb(theme::ACCENT)))
+                .selection_color(rgb_to_hsla(rgba(theme::ACCENT_HOVER)))
                 .caret_blink_interval_500ms()
                 .flex_1()
                 .min_w_0()
                 .whitespace_nowrap()
                 .overflow_x_scroll()
-                .text_size(rems(1.125))
+                .text_size(rems(1.05))
                 .line_height(rems(1.6))
-                .text_color(rgb(0xf0f8f3))
+                .text_color(rgb(theme::TEXT_HI))
                 .px(rems(0.3))
                 .py(rems(0.25))
                 .rounded_full(),
@@ -818,6 +825,65 @@ impl Render for Header {
                             })
                             .child(
                                 pill()
+                                    .child({
+                                        let attention = self.state.friends_attention;
+                                        let label = match self.state.friends_online {
+                                            Some(n) if attention > 0 => {
+                                                format!("Friends ({n} online · {attention} new)")
+                                            }
+                                            Some(n) => format!("Friends ({n} online)"),
+                                            None => "Steam Friends".to_owned(),
+                                        };
+                                        self.ring(
+                                            crate::desktop_pad::HeaderTarget::Friends,
+                                            button_tooltip(
+                                                sized_button(
+                                                    "header-friends",
+                                                    "users",
+                                                    self.state.friends_open,
+                                                    top_button_width,
+                                                )
+                                                .relative()
+                                                .when(attention > 0, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .absolute()
+                                                            .top(rems(0.24))
+                                                            .right(rems(0.24))
+                                                            .size(rems(0.5))
+                                                            .rounded_full()
+                                                            .bg(rgb(theme::ACCENT))
+                                                            .shadow(theme::accent_glow(6.)),
+                                                    )
+                                                }),
+                                                label,
+                                            ),
+                                        )
+                                        .on_click(self.listener(|this, _, _, cx| {
+                                            this.toggle_friends(cx);
+                                        }))
+                                    })
+                                    .child(
+                                        self.ring(
+                                            crate::desktop_pad::HeaderTarget::Statistics,
+                                            button_tooltip(
+                                                sized_button(
+                                                    "header-statistics",
+                                                    "trending",
+                                                    self.state.stats_open,
+                                                    top_button_width,
+                                                ),
+                                                "Statistics & Steam Replay",
+                                            ),
+                                        )
+                                        .on_click(self.listener(|this, _, _, cx| {
+                                            if this.stats_modal.is_some() {
+                                                this.close_statistics(cx);
+                                            } else {
+                                                this.open_statistics(cx);
+                                            }
+                                        })),
+                                    )
                                     .child(
                                         self.ring(
                                             crate::desktop_pad::HeaderTarget::Refresh,

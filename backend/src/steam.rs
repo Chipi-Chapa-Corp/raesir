@@ -5,6 +5,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub mod replay;
+pub mod social;
+pub mod social_ipc;
 pub(crate) mod userdata;
 
 pub fn read_text(path: &Path) -> Result<String, String> {

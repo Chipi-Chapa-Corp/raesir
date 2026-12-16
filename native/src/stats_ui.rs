@@ -1,15 +1,30 @@
+mod steam_replay;
+mod visuals;
+
 use crate::{
-    Launcher, artwork,
-    header::Tooltip,
+    Launcher, artwork, header,
     icons::icon,
-    stats_card_export::{extract_rgba, save_share_card},
-    views::{modal, text_button},
+    stats_card_export::{
+        CardDonutSlice, CardTheme, ShareCardInput, extract_rgba, save_styled_share_card,
+    },
+    theme,
+    views::text_button_base,
 };
 use gpui::{prelude::*, *};
-use raesir_backend::game_sessions::{
-    NaiveDate, PeriodStats, StatsPeriod, YearInReview, format_duration, format_hours, today_utc,
+use raesir_backend::{
+    game_sessions::{
+        GoalProgress, NaiveDate, PeriodStats, StatsPeriod, YearInReview, date_year, format_duration,
+        format_hours, today_utc,
+    },
+    steam::replay::available_years as steam_replay_years,
 };
 use std::{collections::HashMap, sync::Arc};
+use steam_replay::{SteamReplayState, chapter_scrubber};
+use visuals::{
+    DonutSegment, SkylineBar, animated_count_div, animated_donut_ring, animated_entrance,
+    animated_meter_bar, animated_progress_line, animated_skyline, animated_stat_figure,
+    fullscreen_backdrop, poster_art, static_stat_figure, stats_tooltip_builder,
+};
 
 pub(crate) const REVIEW_SLIDES: usize = 5;
 
@@ -17,6 +32,7 @@ pub(crate) const REVIEW_SLIDES: usize = 5;
 pub(crate) enum StatsView {
     Dashboard,
     YearInReview { year: i32, slide: usize },
+    SteamReplay { year: i32, slide: usize },
 }
 
 pub(crate) struct StatsModalState {
@@ -25,10 +41,14 @@ pub(crate) struct StatsModalState {
     pub anchor: NaiveDate,
     pub stats: PeriodStats,
     pub review: Option<YearInReview>,
+    pub steam_replay: SteamReplayState,
+    pub steam_replay_request_id: u64,
+    pub steam_covers: HashMap<u32, Arc<RenderImage>>,
     pub available_years: Vec<i32>,
     pub scroll: ScrollHandle,
     pub focus: FocusHandle,
-    pub drag_start_x: Option<f32>,
+    pub hovered_bar: Option<usize>,
+    pub hovered_donut: Option<usize>,
     pub goal_picker_open: bool,
     pub exporting: bool,
     pub blur_cache: HashMap<String, Arc<RenderImage>>,
@@ -36,12 +56,20 @@ pub(crate) struct StatsModalState {
 
 impl StatsModalState {
     pub(crate) fn step_review_slide(&mut self, delta: isize) -> bool {
-        let StatsView::YearInReview { slide, .. } = &mut self.view else {
-            return false;
+        let slide = match &mut self.view {
+            StatsView::YearInReview { slide, .. } => slide,
+            StatsView::SteamReplay { slide, .. }
+                if matches!(self.steam_replay, SteamReplayState::Ready(_)) =>
+            {
+                slide
+            }
+            _ => return false,
         };
         let next = (*slide as isize + delta).clamp(0, (REVIEW_SLIDES - 1) as isize) as usize;
         if next != *slide {
             *slide = next;
+            self.hovered_bar = None;
+            self.hovered_donut = None;
             true
         } else {
             false
@@ -49,12 +77,20 @@ impl StatsModalState {
     }
 
     pub(crate) fn jump_review_slide(&mut self, index: usize) -> bool {
-        let StatsView::YearInReview { slide, .. } = &mut self.view else {
-            return false;
+        let slide = match &mut self.view {
+            StatsView::YearInReview { slide, .. } => slide,
+            StatsView::SteamReplay { slide, .. }
+                if matches!(self.steam_replay, SteamReplayState::Ready(_)) =>
+            {
+                slide
+            }
+            _ => return false,
         };
         let next = index.min(REVIEW_SLIDES - 1);
         if next != *slide {
             *slide = next;
+            self.hovered_bar = None;
+            self.hovered_donut = None;
             true
         } else {
             false
@@ -76,17 +112,29 @@ impl Launcher {
         let titles = self.game_title_map();
         let mut period = StatsPeriod::Month;
         let mut stats = self.backend.period_stats(period, today, &titles);
-        if stats.total_seconds == 0 {
+        let month_has_daily_bars = stats.buckets.iter().any(|b| b.seconds > 0);
+        if !month_has_daily_bars {
             let year_stats = self.backend.period_stats(StatsPeriod::Year, today, &titles);
             if year_stats.total_seconds > 0 {
                 period = StatsPeriod::Year;
                 stats = year_stats;
-            } else {
+            } else if stats.total_seconds == 0 {
                 let all_stats = self.backend.period_stats(StatsPeriod::AllTime, today, &titles);
                 if all_stats.total_seconds > 0 {
                     period = StatsPeriod::AllTime;
                     stats = all_stats;
                 }
+            }
+        }
+        let top_keys: Vec<String> = stats
+            .top_games
+            .iter()
+            .take(5)
+            .map(|g| g.game_key.clone())
+            .collect();
+        for key in top_keys {
+            if let Some(index) = self.games.iter().position(|g| g.source.key == key) {
+                artwork::request(self, index, cx);
             }
         }
         let available_years = self.backend.available_stat_years();
@@ -96,10 +144,14 @@ impl Launcher {
             anchor: today,
             stats,
             review: None,
+            steam_replay: SteamReplayState::Idle,
+            steam_replay_request_id: 0,
+            steam_covers: HashMap::new(),
             available_years,
             scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
-            drag_start_x: None,
+            hovered_bar: None,
+            hovered_donut: None,
             goal_picker_open: false,
             exporting: false,
             blur_cache: HashMap::new(),
@@ -116,7 +168,10 @@ impl Launcher {
         let Some(state) = self.stats_modal.as_mut() else {
             return false;
         };
-        if matches!(state.view, StatsView::YearInReview { .. }) {
+        if matches!(
+            state.view,
+            StatsView::YearInReview { .. } | StatsView::SteamReplay { .. }
+        ) {
             state.view = StatsView::Dashboard;
             cx.notify();
             return true;
@@ -150,6 +205,8 @@ impl Launcher {
         };
         state.period = period;
         state.anchor = today_utc();
+        state.hovered_bar = None;
+        state.hovered_donut = None;
         state.stats = self.backend.period_stats(period, state.anchor, &titles);
         cx.notify();
     }
@@ -164,6 +221,8 @@ impl Launcher {
             return;
         }
         state.anchor = state.period.step(state.anchor, delta);
+        state.hovered_bar = None;
+        state.hovered_donut = None;
         state.stats = self.backend.period_stats(state.period, state.anchor, &titles);
         cx.notify();
     }
@@ -174,7 +233,7 @@ impl Launcher {
         let top_keys: Vec<String> = review
             .top_games
             .iter()
-            .take(3)
+            .take(5)
             .map(|g| g.game_key.clone())
             .collect();
         for key in top_keys {
@@ -185,7 +244,8 @@ impl Launcher {
         if let Some(state) = self.stats_modal.as_mut() {
             state.review = Some(review);
             state.view = StatsView::YearInReview { year, slide: 0 };
-            state.drag_start_x = None;
+            state.hovered_bar = None;
+            state.hovered_donut = None;
         }
         cx.notify();
     }
@@ -209,11 +269,22 @@ impl Launcher {
         else {
             return;
         };
-        let top_cover = review
-            .top_game
-            .as_ref()
-            .and_then(|top| self.game_cover_image(&top.game_key))
-            .and_then(|img| extract_rgba(&img));
+        let covers: Vec<image_codec::RgbaImage> = review
+            .top_games
+            .iter()
+            .take(3)
+            .filter_map(|g| self.game_cover_image(&g.game_key))
+            .filter_map(|img| extract_rgba(&img))
+            .collect();
+        let donut_slices: Vec<CardDonutSlice> = review
+            .store_breakdown
+            .iter()
+            .take(4)
+            .map(|s| CardDonutSlice {
+                label: s.name.clone(),
+                share_pct: s.share_pct,
+            })
+            .collect();
         let directory = dirs::picture_dir()
             .or_else(dirs::download_dir)
             .or_else(dirs::home_dir)
@@ -264,7 +335,17 @@ impl Launcher {
             let save_path = path.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { save_share_card(&save_path, &review, top_cover.as_ref()) })
+                .spawn(async move {
+                    save_styled_share_card(
+                        &save_path,
+                        &ShareCardInput {
+                            review: &review,
+                            theme: CardTheme::Raesir,
+                            covers: &covers,
+                            donut_slices: &donut_slices,
+                        },
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(state) = this.stats_modal.as_mut() {
@@ -303,19 +384,110 @@ impl Launcher {
         Some(blurred)
     }
 
-    pub(crate) fn statistics_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn minimal_replay_top_bar(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let back = header::pill()
+            .id("replay-back")
+            .px(rems(1.05))
+            .h(rems(3.0))
+            .gap(rems(0.5))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
+            .child(icon("back").size(rems(1.15)))
+            .child(div().text_size(rems(1.12)).font_weight(FontWeight::MEDIUM).child("Back"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(state) = this.stats_modal.as_mut() {
+                    state.view = StatsView::Dashboard;
+                    state.hovered_bar = None;
+                    state.hovered_donut = None;
+                }
+                cx.notify();
+            }));
+
+        div()
+            .absolute()
+            .top(rems(0.7))
+            .left(rems(1.1))
+            .right(rems(1.1))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(back)
+            .when(crate::client_titlebar(window), |d| {
+                d.child(header::window_controls(
+                    cx.weak_entity(),
+                    header::BUTTON_WIDTH,
+                ))
+            })
+    }
+
+    fn overview_top_bar(
+        &self,
+        right_controls: Div,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let back = header::pill()
+            .id("stats-back-library")
+            .px(rems(1.05))
+            .h(rems(3.0))
+            .gap(rems(0.5))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
+            .child(icon("back").size(rems(1.15)))
+            .child(div().text_size(rems(1.12)).font_weight(FontWeight::MEDIUM).child("Library"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.close_statistics(cx);
+            }));
+
+        div()
+            .absolute()
+            .top(rems(0.7))
+            .left(rems(1.1))
+            .right(rems(1.1))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(rems(0.75))
+            .child(back)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.6))
+                    .child(right_controls)
+                    .when(crate::client_titlebar(window), |d| {
+                        d.child(header::window_controls(
+                            cx.weak_entity(),
+                            header::BUTTON_WIDTH,
+                        ))
+                    }),
+            )
+    }
+
+    pub(crate) fn statistics_modal(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(view) = self.stats_modal.as_ref().map(|s| s.view) else {
             return div().into_any_element();
         };
         match view {
-            StatsView::Dashboard => self.statistics_dashboard_modal(cx),
+            StatsView::Dashboard => self.statistics_dashboard_fullscreen(window, cx),
             StatsView::YearInReview { year, slide } => {
-                self.year_in_review_modal(year, slide, cx)
+                self.year_in_review_fullscreen(year, slide, window, cx)
+            }
+            StatsView::SteamReplay { year, slide } => {
+                self.steam_replay_fullscreen(year, slide, window, cx)
             }
         }
     }
 
-    fn statistics_dashboard_modal(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn statistics_dashboard_fullscreen(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(state) = self.stats_modal.as_ref() else {
             return div().into_any_element();
         };
@@ -326,13 +498,20 @@ impl Launcher {
         let stats = state.stats.clone();
         let scroll = state.scroll.clone();
         let focus = state.focus.clone();
+        let hovered_bar = state.hovered_bar;
         let goal_picker_open = state.goal_picker_open;
         let review_year = stats.year;
+        let available_years = state.available_years.clone();
+        let top_game_key = stats.top_games.first().map(|g| g.game_key.clone());
+
+        let blurred_backdrop = top_game_key
+            .as_deref()
+            .and_then(|key| self.blurred_cover_for_game(key));
 
         let cover_map: HashMap<String, Arc<RenderImage>> = stats
             .top_games
             .iter()
-            .take(8)
+            .take(6)
             .filter_map(|g| {
                 self.game_cover_image(&g.game_key)
                     .map(|img| (g.game_key.clone(), img))
@@ -340,11 +519,9 @@ impl Launcher {
             .collect();
 
         let year_candidates: Vec<(String, String, bool)> = if goal_picker_open {
-            let year_stats = self.backend.period_stats(
-                StatsPeriod::Year,
-                anchor,
-                &self.game_title_map(),
-            );
+            let year_stats =
+                self.backend
+                    .period_stats(StatsPeriod::Year, anchor, &self.game_title_map());
             let mut list: Vec<(String, String, bool)> = year_stats
                 .top_games
                 .into_iter()
@@ -361,645 +538,947 @@ impl Launcher {
             Vec::new()
         };
 
-        let chart = stats_activity_chart(&stats);
+        let max_bucket = stats.buckets.iter().map(|b| b.seconds).max().unwrap_or(0);
+        let skyline_bars: Vec<SkylineBar> = stats
+            .buckets
+            .iter()
+            .enumerate()
+            .map(|(idx, b)| {
+                let is_peak = max_bucket > 0 && b.seconds == max_bucket;
+                let dense = stats.buckets.len() > 14;
+                let show_label = !dense
+                    || idx == 0
+                    || idx + 1 == stats.buckets.len()
+                    || (idx + 1) % 5 == 0;
+                let dur = format_duration(b.seconds);
+                let mut details = Vec::new();
+                if b.sessions > 0 {
+                    details.push(format!(
+                        "{} {}",
+                        b.sessions,
+                        if b.sessions == 1 { "session" } else { "sessions" }
+                    ));
+                }
+                SkylineBar {
+                    label: if show_label {
+                        b.label.clone()
+                    } else {
+                        String::new()
+                    },
+                    value: b.seconds,
+                    highlight: is_peak,
+                    peak_note: None,
+                    value_note: (b.seconds > 0).then(|| dur.clone()),
+                    tooltip_title: b.detail_label.clone(),
+                    tooltip_value: if b.seconds > 0 {
+                        dur
+                    } else {
+                        "No playtime".into()
+                    },
+                    tooltip_details: details,
+                }
+            })
+            .collect();
+
         let max_game_secs = stats
             .top_games
             .first()
             .map_or(1, |g| g.total_seconds.max(1));
 
-        modal(42., |panel| {
-            panel
-                .track_focus(&focus)
-                .max_h(relative(0.86))
-                .gap(rems(0.95))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    if event.keystroke.key == "escape" {
-                        this.dismiss_statistics(cx);
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(rems(0.75))
+        let period_controls = div()
+            .flex()
+            .items_center()
+            .gap(rems(0.5))
+            .child(
+                header::pill().children(StatsPeriod::ALL.into_iter().enumerate().map(
+                    |(idx, choice)| {
+                        let active = choice == period;
+                        div()
+                            .id(("stats-period", idx))
+                            .px(rems(0.85))
+                            .py(rems(0.35))
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_size(rems(1.08))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .bg(if active {
+                                rgba(0xffffff24)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .text_color(if active {
+                                rgb(theme::TEXT_HI)
+                            } else {
+                                rgb(theme::TEXT_MID)
+                            })
+                            .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(theme::TEXT_HI)))
+                            .child(choice.label())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_statistics_period(choice, cx);
+                            }))
+                    },
+                )),
+            )
+            .when(period != StatsPeriod::AllTime, |d| {
+                d.child(
+                    header::pill()
                         .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(rems(1.3))
-                                .child("Statistics"),
+                            header::button("stats-prev", "back", false).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.step_statistics_period(-1, cx);
+                                },
+                            )),
                         )
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(rems(0.5))
-                                .child(
-                                    text_button("open-year-in-review", "Year in review")
-                                        .rounded_full()
-                                        .bg(rgba(0xffffff22))
-                                        .text_color(rgb(0xf0f8f3))
-                                        .hover(|s| s.bg(rgba(0xffffff30)))
-                                        .child(
-                                            icon("star")
-                                                .size(rems(1.))
-                                                .text_color(rgb(0xf0f8f3)),
-                                        )
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.open_year_in_review(review_year, cx);
-                                        })),
-                                )
-                                .child(
-                                    crate::header::button("close-statistics", "close", false)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_statistics(cx);
-                                        })),
-                                ),
+                                .px(rems(0.55))
+                                .text_size(rems(1.08))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme::TEXT_HI))
+                                .child(stats.label.clone()),
+                        )
+                        .child(
+                            header::button("stats-next", "next", false)
+                                .when(!can_step_forward, |d| d.opacity(0.3).cursor_default())
+                                .when(can_step_forward, |d| {
+                                    d.on_click(cx.listener(|this, _, _, cx| {
+                                        this.step_statistics_period(1, cx);
+                                    }))
+                                }),
                         ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(rems(0.6))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .p(rems(0.2))
-                                .rounded_full()
-                                .bg(rgba(0xffffff10))
-                                .children(StatsPeriod::ALL.into_iter().enumerate().map(|(idx, choice)| {
-                                    let active = choice == period;
-                                    div()
-                                        .id(("stats-period", idx))
-                                        .px(rems(0.85))
-                                        .py(rems(0.35))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .font_weight(if active {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .bg(if active {
-                                            rgba(0xffffff24)
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if active {
-                                            rgb(0xf0f8f3)
-                                        } else {
-                                            rgb(0xaabdb4)
-                                        })
-                                        .hover(|s| {
-                                            s.bg(if active {
-                                                rgba(0xffffff28)
-                                            } else {
-                                                rgba(0xffffff14)
-                                            })
-                                        })
-                                        .child(choice.label())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.set_statistics_period(choice, cx);
-                                        }))
-                                })),
-                        )
-                        .when(period != StatsPeriod::AllTime, |d| {
-                            d.child(
+            });
+
+        let current_year = date_year(today);
+        let steam_years = steam_replay_years(current_year);
+        let cached_steam = self.backend.any_cached_steam_replay(current_year);
+        let current_year_review = self.backend.year_in_review(current_year, &self.game_title_map());
+
+        let steam_card_covers: Vec<Option<Arc<RenderImage>>> = if let Some(sr) = &cached_steam {
+            sr.top_games
+                .iter()
+                .take(3)
+                .map(|g| self.game_cover_image(&format!("steam:{}", g.appid)))
+                .collect()
+        } else {
+            stats
+                .top_games
+                .iter()
+                .filter(|g| g.game_key.starts_with("steam:"))
+                .take(3)
+                .map(|g| self.game_cover_image(&g.game_key))
+                .collect()
+        };
+        let raesir_card_covers: Vec<Option<Arc<RenderImage>>> = current_year_review
+            .top_games
+            .iter()
+            .take(3)
+            .map(|g| self.game_cover_image(&g.game_key))
+            .collect();
+
+        let top_bar = self.overview_top_bar(period_controls, window, cx);
+
+        let recaps_strip = self.recap_launcher_cards(
+            current_year,
+            cached_steam.as_ref(),
+            &steam_years,
+            steam_card_covers,
+            &current_year_review,
+            &available_years,
+            raesir_card_covers,
+            cx,
+        );
+
+        let dash_epoch = (period as usize) * 10_000 + (stats.year.unsigned_abs() as usize) * 32;
+
+        div()
+            .id("stats-dashboard-fullscreen")
+            .track_focus(&focus)
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.dismiss_statistics(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(fullscreen_backdrop(blurred_backdrop, 0x0b0f12d4, 0x070a0cf4))
+            .child(
+                div()
+                    .id("stats-dashboard-scroll")
+                    .relative()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&scroll)
+                    .pt(rems(5.2))
+                    .pb(rems(3.5))
+                    .px(rems(2.8))
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(rems(108.))
+                            .mx_auto()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(3.2))
+                            .child(
                                 div()
+                                    .w_full()
                                     .flex()
-                                    .items_center()
-                                    .gap(rems(0.35))
-                                    .child(
+                                    .flex_wrap()
+                                    .items_end()
+                                    .justify_between()
+                                    .gap(rems(2.5))
+                                    .child(animated_entrance(
+                                        ("dash-hero", dash_epoch),
+                                        0,
+                                        480,
+                                        16.,
                                         div()
-                                            .id("stats-period-prev")
-                                            .size(rems(2.))
-                                            .rounded_full()
-                                            .bg(rgba(0xffffff10))
-                                            .hover(|s| s.bg(rgba(0xffffff20)))
-                                            .cursor_pointer()
                                             .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(icon("back").size(rems(1.)))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.step_statistics_period(-1, cx);
-                                            })),
-                                    )
+                                            .flex_col()
+                                            .gap(rems(0.25))
+                                            .child(
+                                                div()
+                                                    .text_size(rems(1.45))
+                                                    .text_color(rgb(theme::ACCENT))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(stats.label.clone()),
+                                            )
+                                            .child(animated_count_div(
+                                                ("dash-hero-hrs", dash_epoch),
+                                                stats.total_seconds,
+                                                30,
+                                                860,
+                                                7.4,
+                                                Some(7.4),
+                                                theme::TEXT_HI,
+                                                format_hours,
+                                            )),
+                                    ))
                                     .child(
                                         div()
-                                            .px(rems(0.4))
-                                            .text_color(rgb(0xdbe8e1))
-                                            .child(stats.label.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("stats-period-next")
-                                            .size(rems(2.))
-                                            .rounded_full()
-                                            .bg(rgba(0xffffff10))
                                             .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(can_step_forward, |d| {
-                                                d.cursor_pointer()
-                                                    .hover(|s| s.bg(rgba(0xffffff20)))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.step_statistics_period(1, cx);
-                                                    }))
+                                            .flex_wrap()
+                                            .gap(rems(3.6))
+                                            .pb(rems(0.4))
+                                            .when(stats.session_count > 0, |d| {
+                                                d.child(animated_stat_figure(
+                                                    ("dash-sess", dash_epoch),
+                                                    stats.session_count as u64,
+                                                    "Sessions",
+                                                    None,
+                                                    80,
+                                                    |n| n.to_string(),
+                                                ))
                                             })
-                                            .when(!can_step_forward, |d| d.opacity(0.35))
-                                            .child(icon("next").size(rems(1.))),
+                                            .when(stats.unique_games > 0, |d| {
+                                                d.child(animated_stat_figure(
+                                                    ("dash-games", dash_epoch),
+                                                    stats.unique_games as u64,
+                                                    "Games",
+                                                    None,
+                                                    140,
+                                                    |n| n.to_string(),
+                                                ))
+                                            })
+                                            .when(stats.active_days > 0, |d| {
+                                                d.child(animated_stat_figure(
+                                                    ("dash-days", dash_epoch),
+                                                    stats.active_days as u64,
+                                                    "Active days",
+                                                    None,
+                                                    200,
+                                                    |n| n.to_string(),
+                                                ))
+                                            })
+                                            .when(stats.streaks.longest_days > 0, |d| {
+                                                d.child(animated_stat_figure(
+                                                    ("dash-strk", dash_epoch),
+                                                    u64::from(stats.streaks.longest_days),
+                                                    "Best streak",
+                                                    Some(theme::ACCENT),
+                                                    260,
+                                                    |n| format!("{n}d"),
+                                                ))
+                                            }),
                                     ),
                             )
-                        }),
-                )
-                .child(
-                    div()
-                        .id("statistics-body")
-                        .w_full()
-                        .max_h(rems(35.))
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&scroll)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.85))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(rems(0.6))
-                                        .child(stat_tile(
-                                            "Total playtime",
-                                            format_hours(stats.total_seconds),
-                                            (stats.active_days > 0).then(|| {
-                                                format!("{} active days", stats.active_days)
-                                            }),
-                                        ))
-                                        .child(stat_tile(
-                                            "Sessions",
-                                            stats.session_count.to_string(),
-                                            (stats.average_session_seconds > 0).then(|| {
-                                                format!(
-                                                    "avg {}",
-                                                    format_duration(stats.average_session_seconds)
-                                                )
-                                            }),
-                                        ))
-                                        .child(stat_tile(
-                                            "Games",
-                                            stats.unique_games.to_string(),
-                                            stats.longest_session.as_ref().map(|s| {
-                                                format!("best {}", format_duration(s.duration_seconds))
-                                            }),
-                                        ))
-                                        .child(stat_tile(
-                                            "Streak",
-                                            if stats.streaks.current_days > 0 {
-                                                format!("{}d", stats.streaks.current_days)
-                                            } else {
-                                                "0d".into()
-                                            },
-                                            (stats.streaks.longest_days > 0).then(|| {
-                                                format!("best {}d", stats.streaks.longest_days)
-                                            }),
-                                        )),
-                                )
-                                .child(chart)
-                                .child(
+                            .child(recaps_strip)
+                            .when(max_bucket > 0 && !skyline_bars.is_empty(), |d| {
+                                d.child(
                                     div()
                                         .w_full()
-                                        .p(rems(0.95))
-                                        .rounded(rems(0.95))
-                                        .bg(rgba(0xffffff0f))
                                         .flex()
                                         .flex_col()
-                                        .gap(rems(0.65))
+                                        .gap(rems(0.85))
                                         .child(
                                             div()
                                                 .flex()
-                                                .items_center()
+                                                .items_baseline()
                                                 .justify_between()
                                                 .child(
                                                     div()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(0xf0f8f3))
-                                                        .child("Top games"),
+                                                        .text_size(rems(1.5))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .text_color(rgb(theme::TEXT_HI))
+                                                        .child("Activity"),
                                                 )
-                                                .when(!stats.top_games.is_empty(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .text_color(rgb(0xb4c0ba))
-                                                            .child(format!(
-                                                                "{} played",
-                                                                stats.unique_games
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                        .child(if stats.top_games.is_empty() {
-                                            div()
-                                                .py(rems(0.6))
-                                                .text_color(rgb(0xaabdb4))
-                                                .child("No sessions recorded in this period yet.")
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(rems(0.55))
-                                                .children(
-                                                    stats.top_games.iter().take(8).enumerate().map(
-                                                        |(idx, game)| {
-                                                            let key = game.game_key.clone();
-                                                            let ratio = (game.total_seconds as f32
-                                                                / max_game_secs as f32)
-                                                                .clamp(0.04, 1.);
-                                                            let cover =
-                                                                cover_map.get(&game.game_key).cloned();
-                                                            let has_library_game = self
-                                                                .games
-                                                                .iter()
-                                                                .any(|g| g.source.key == game.game_key);
+                                                .when_some(
+                                                    hovered_bar
+                                                        .and_then(|idx| stats.buckets.get(idx))
+                                                        .map(|b| {
+                                                            format!(
+                                                                "{} · {}",
+                                                                b.detail_label,
+                                                                format_duration(b.seconds)
+                                                            )
+                                                        })
+                                                        .or_else(|| {
+                                                            stats
+                                                                .peak_bucket_label
+                                                                .as_ref()
+                                                                .map(|peak| format!("Peak {peak}"))
+                                                        }),
+                                                    |d, note| {
+                                                        d.child(
                                                             div()
-                                                                .id(("stats-top-game", idx))
-                                                                .flex()
-                                                                .items_center()
-                                                                .gap(rems(0.65))
-                                                                .p(rems(0.45))
-                                                                .rounded(rems(0.75))
-                                                                .when(has_library_game, |d| {
-                                                                    d.cursor_pointer()
-                                                                        .hover(|s| {
-                                                                            s.bg(rgba(0xffffff12))
-                                                                        })
-                                                                        .on_click(cx.listener(
-                                                                            move |this, _, _, cx| {
-                                                                                this.close_statistics(cx);
-                                                                                this.open_details(&key, cx);
-                                                                            },
-                                                                        ))
-                                                                })
-                                                                .child(
-                                                                    div()
-                                                                        .w(rems(2.))
-                                                                        .h(rems(2.75))
-                                                                        .flex_none()
-                                                                        .rounded(rems(0.35))
-                                                                        .overflow_hidden()
-                                                                        .bg(rgba(0xffffff14))
-                                                                        .flex()
-                                                                        .items_center()
-                                                                        .justify_center()
-                                                                        .when_some(cover, |d, img_data| {
-                                                                            d.child(
-                                                                                img(img_data)
-                                                                                    .size_full()
-                                                                                    .object_fit(
-                                                                                        ObjectFit::Cover,
-                                                                                    ),
-                                                                            )
-                                                                        })
-                                                                        .when(
-                                                                            !cover_map.contains_key(
-                                                                                &game.game_key,
-                                                                            ),
-                                                                            |d| {
-                                                                                d.child(
-                                                                                    div()
-                                                                                        .text_color(rgb(0xb4c0ba))
-                                                                                        .child(format!(
-                                                                                            "{}",
-                                                                                            idx + 1
-                                                                                        )),
-                                                                                )
-                                                                            },
-                                                                        ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .flex()
-                                                                        .flex_col()
-                                                                        .gap(rems(0.3))
-                                                                        .child(
-                                                                            div()
-                                                                                .flex()
-                                                                                .items_center()
-                                                                                .justify_between()
-                                                                                .gap(rems(0.5))
-                                                                                .child(
-                                                                                    div()
-                                                                                        .flex_1()
-                                                                                        .min_w_0()
-                                                                                        .truncate()
-                                                                                        .font_weight(
-                                                                                            FontWeight::MEDIUM,
-                                                                                        )
-                                                                                        .child(
-                                                                                            game.title
-                                                                                                .clone(),
-                                                                                        ),
-                                                                                )
-                                                                                .child(
-                                                                                    div()
-                                                                                        .flex_none()
-                                                                                        .flex()
-                                                                                        .items_center()
-                                                                                        .gap(rems(0.45))
-                                                                                        .when(
-                                                                                            game.beaten,
-                                                                                            |d| {
-                                                                                                d.child(
-                                                                                                    div()
-                                                                                                        .px(rems(0.5))
-                                                                                                        .py(rems(0.15))
-                                                                                                        .rounded_full()
-                                                                                                        .bg(rgba(0xffffff22))
-                                                                                                        .text_color(rgb(0xf0f8f3))
-                                                                                                        .child("Beaten"),
-                                                                                                )
-                                                                                            },
-                                                                                        )
-                                                                                        .child(
-                                                                                            div()
-                                                                                                .font_weight(
-                                                                                                    FontWeight::SEMIBOLD,
-                                                                                                )
-                                                                                                .text_color(rgb(0xf0f8f3))
-                                                                                                .child(format_duration(
-                                                                                                    game.total_seconds,
-                                                                                                )),
-                                                                                        ),
-                                                                                ),
-                                                                        )
-                                                                        .child(
-                                                                            div()
-                                                                                .w_full()
-                                                                                .h(rems(0.35))
-                                                                                .rounded_full()
-                                                                                .overflow_hidden()
-                                                                                .bg(rgba(0xffffff14))
-                                                                                .child(
-                                                                                    div()
-                                                                                        .h_full()
-                                                                                        .rounded_full()
-                                                                                        .w(relative(ratio))
-                                                                                        .bg(if idx == 0 {
-                                                                                            rgb(0xf0f8f3)
-                                                                                        } else {
-                                                                                            rgb(0xb4c0ba)
-                                                                                        }),
-                                                                                ),
-                                                                        ),
-                                                                )
-                                                        },
-                                                    ),
-                                                )
-                                                .into_any_element()
-                                        }),
+                                                                .text_size(rems(1.18))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(theme::TEXT_MID))
+                                                                .child(note),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .child(animated_skyline(
+                                            ("dash-skyline", dash_epoch),
+                                            skyline_bars,
+                                            10.5,
+                                            theme::ACCENT,
+                                            hovered_bar,
+                                            cx.weak_entity(),
+                                        )),
                                 )
-                                .child(self.yearly_goal_card(
-                                    review_year,
-                                    stats.yearly_goal.as_ref(),
-                                    goal_picker_open,
-                                    year_candidates,
-                                    cx,
-                                ))
-                                .when(
-                                    !stats.milestones.is_empty()
-                                        || stats.peak_weekday.is_some()
-                                        || stats.time_of_day_label.is_some(),
-                                    |d| {
-                                        d.child(milestones_and_habits_card(&stats))
-                                    },
-                                ),
-                        ),
-                )
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.close_statistics(cx);
-                cx.stop_propagation();
-            }),
-        )
-        .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_start()
+                                    .gap(rems(4.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rems(1.1))
+                                            .child(
+                                                div()
+                                                    .text_size(rems(1.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(theme::TEXT_HI))
+                                                    .child("Top games"),
+                                            )
+                                            .child(if stats.top_games.is_empty() {
+                                                div()
+                                                    .text_size(rems(1.15))
+                                                    .text_color(rgb(theme::TEXT_MID))
+                                                    .child("No recorded playtime in this period.")
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(rems(0.95))
+                                                    .children(
+                                                        stats.top_games.iter().take(6).enumerate().map(
+                                                            |(idx, game)| {
+                                                                let ratio =
+                                                                    game.total_seconds as f32
+                                                                        / max_game_secs as f32;
+                                                                let cover = cover_map
+                                                                    .get(&game.game_key)
+                                                                    .cloned();
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(rems(0.9))
+                                                                    .child(poster_art(
+                                                                        cover, 2.6, 3.6, 0.45, None,
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .flex_1()
+                                                                            .min_w_0()
+                                                                            .child(
+                                                                                animated_meter_bar(
+                                                                                    (
+                                                                                        "dash-game",
+                                                                                        dash_epoch
+                                                                                            + idx,
+                                                                                    ),
+                                                                                    game.title
+                                                                                        .clone(),
+                                                                                    format_duration(
+                                                                                        game.total_seconds,
+                                                                                    ),
+                                                                                    ratio,
+                                                                                    if idx == 0 {
+                                                                                        theme::ACCENT
+                                                                                    } else {
+                                                                                        0xb8c9c0
+                                                                                    },
+                                                                                    (idx as u64)
+                                                                                        * 50,
+                                                                                    false,
+                                                                                    Some((
+                                                                                        game.title
+                                                                                            .clone(),
+                                                                                        Some((
+                                                                                            format_duration(
+                                                                                                game.total_seconds,
+                                                                                            ),
+                                                                                            theme::ACCENT_HI,
+                                                                                        )),
+                                                                                        vec![format!(
+                                                                                            "{:.1}% of period",
+                                                                                            game.share * 100.
+                                                                                        )],
+                                                                                    )),
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                            },
+                                                        ),
+                                                    )
+                                                    .into_any_element()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(rems(22.))
+                                            .flex_none()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(rems(2.))
+                                            .child(self.yearly_goal_section(
+                                                review_year,
+                                                stats.yearly_goal.as_ref(),
+                                                goal_picker_open,
+                                                &year_candidates,
+                                                cx,
+                                            ))
+                                            .when(!stats.milestones.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap(rems(0.6))
+                                                        .child(
+                                                            div()
+                                                                .text_size(rems(1.4))
+                                                                .font_weight(FontWeight::BOLD)
+                                                                .text_color(rgb(theme::TEXT_HI))
+                                                                .child("Milestones"),
+                                                        )
+                                                        .children(stats.milestones.iter().take(5).map(|m| {
+                                                            div()
+                                                                .text_size(rems(1.12))
+                                                                .text_color(rgb(theme::TEXT_MID))
+                                                                .child(m.label.clone())
+                                                        })),
+                                                )
+                                            }),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(top_bar)
+            .into_any_element()
     }
 
-    fn yearly_goal_card(
+    #[allow(clippy::too_many_arguments)]
+    fn recap_launcher_cards(
         &self,
-        year: i32,
-        goal: Option<&raesir_backend::game_sessions::GoalProgress>,
-        picker_open: bool,
-        candidates: Vec<(String, String, bool)>,
+        current_year: i32,
+        cached_steam: Option<&raesir_backend::steam::replay::SteamReplay>,
+        steam_years: &[i32],
+        steam_covers: Vec<Option<Arc<RenderImage>>>,
+        raesir_review: &YearInReview,
+        raesir_years: &[i32],
+        raesir_covers: Vec<Option<Arc<RenderImage>>>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let target = goal.map(|g| g.target).unwrap_or(0);
-        let beaten_count = goal.map(|g| g.beaten_count).unwrap_or(0);
-        let percent = goal.map(|g| g.percent).unwrap_or(0.);
+        let steam_summary = cached_steam
+            .map(|r| {
+                let top = r
+                    .top_games
+                    .first()
+                    .map(|g| format!(" · {}", g.title))
+                    .unwrap_or_default();
+                format!(
+                    "{} · {} games{top}",
+                    format_hours(r.total_seconds),
+                    r.games_played
+                )
+            })
+            .unwrap_or_else(|| "Playtime, platforms, tags & top games".into());
 
-        div()
-            .w_full()
-            .p(rems(0.95))
-            .rounded(rems(0.95))
-            .bg(rgba(0xffffff0f))
+        let raesir_summary = if raesir_review.total_seconds > 0 {
+            let top = raesir_review
+                .top_game
+                .as_ref()
+                .map(|g| format!(" · {}", g.title))
+                .unwrap_or_default();
+            format!(
+                "{} · {} games{top}",
+                format_hours(raesir_review.total_seconds),
+                raesir_review.unique_games
+            )
+        } else {
+            "Across every store in your library".into()
+        };
+
+        let poster_stack = |covers: Vec<Option<Arc<RenderImage>>>| {
+            div()
+                .relative()
+                .w(rems(16.5))
+                .h_full()
+                .flex_none()
+                .when_some(covers.get(2).cloned(), |d, img_opt| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(rems(0.2))
+                            .bottom(rems(-1.5))
+                            .opacity(0.68)
+                            .child(poster_art(img_opt, 7.6, 11.2, 0.85, None)),
+                    )
+                })
+                .when_some(covers.get(1).cloned(), |d, img_opt| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(rems(3.8))
+                            .bottom(rems(-1.0))
+                            .opacity(0.86)
+                            .child(poster_art(img_opt, 8.2, 12.2, 0.9, None)),
+                    )
+                })
+                .when_some(covers.first().cloned(), |d, img_opt| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .right(rems(7.4))
+                            .bottom(rems(-0.4))
+                            .child(poster_art(img_opt, 9.0, 13.4, 1.0, None)),
+                    )
+                })
+        };
+
+        let steam_card = div()
+            .id("launch-card-steam-replay")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(rems(15.5))
+            .rounded(rems(2.0))
+            .overflow_hidden()
+            .cursor_pointer()
+            .bg(rgba(0x162b3d96))
+            .hover(|s| s.bg(rgba(0x1d384fba)))
+            .px(rems(2.2))
+            .py(rems(1.8))
             .flex()
-            .flex_col()
-            .gap(rems(0.6))
+            .items_stretch()
+            .justify_between()
+            .gap(rems(1.2))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_steam_replay(current_year, false, cx);
+            }))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
+                    .flex_col()
                     .justify_between()
-                    .gap(rems(0.5))
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .gap(rems(0.5))
+                            .flex_col()
+                            .gap(rems(0.55))
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf0f8f3))
-                                    .child(format!("{year} beaten goal")),
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.7))
+                                    .child(icon("steam").size(rems(1.75)).text_color(rgb(0x66c0f4)))
+                                    .child(
+                                        div()
+                                            .text_size(rems(2.05))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_HI))
+                                            .child("Steam Replay"),
+                                    ),
                             )
-                            .when(target > 0, |d| {
-                                d.child(
-                                    div()
-                                        .text_color(rgb(0xdce6e1))
-                                        .child(format!(
-                                            "{beaten_count} / {target} ({:.0}%)",
-                                            percent * 100.
-                                        )),
-                                )
+                            .child(
+                                div()
+                                    .text_size(rems(1.2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xc6dfef))
+                                    .truncate()
+                                    .child(steam_summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(rems(0.5))
+                            .children(steam_years.iter().take(5).copied().map(|yr| {
+                                let is_latest = yr == current_year;
+                                div()
+                                    .id(("card-steam-year", yr as usize))
+                                    .px(rems(0.95))
+                                    .py(rems(0.42))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_size(rems(1.12))
+                                    .font_weight(if is_latest {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if is_latest {
+                                        rgba(0x66c0f44a)
+                                    } else {
+                                        rgba(0xffffff16)
+                                    })
+                                    .text_color(if is_latest {
+                                        rgb(theme::TEXT_HI)
+                                    } else {
+                                        rgb(0xc8dceb)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(rgba(0x66c0f470)).text_color(rgb(theme::TEXT_HI))
+                                    })
+                                    .child(yr.to_string())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_steam_replay(yr, false, cx);
+                                    }))
+                            })),
+                    ),
+            )
+            .when(!steam_covers.is_empty(), |d| d.child(poster_stack(steam_covers)));
+
+        let raesir_card = div()
+            .id("launch-card-year-in-review")
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h(rems(15.5))
+            .rounded(rems(2.0))
+            .overflow_hidden()
+            .cursor_pointer()
+            .bg(rgba(0x2e1f1c96))
+            .hover(|s| s.bg(rgba(0x3d2925ba)))
+            .px(rems(2.2))
+            .py(rems(1.8))
+            .flex()
+            .items_stretch()
+            .justify_between()
+            .gap(rems(1.2))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_year_in_review(current_year, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.55))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.7))
+                                    .child(
+                                        icon("star")
+                                            .size(rems(1.7))
+                                            .text_color(rgb(theme::ACCENT)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(rems(2.05))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(theme::TEXT_HI))
+                                            .child("Year in review"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(1.2))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xe8d4ce))
+                                    .truncate()
+                                    .child(raesir_summary),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(rems(0.5))
+                            .children(raesir_years.iter().take(5).copied().map(|yr| {
+                                let is_latest = yr == current_year;
+                                div()
+                                    .id(("card-raesir-year", yr as usize))
+                                    .px(rems(0.95))
+                                    .py(rems(0.42))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_size(rems(1.12))
+                                    .font_weight(if is_latest {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if is_latest {
+                                        rgba(theme::ACCENT_HOVER)
+                                    } else {
+                                        rgba(0xffffff16)
+                                    })
+                                    .text_color(if is_latest {
+                                        rgb(theme::TEXT_HI)
+                                    } else {
+                                        rgb(0xe0cdc7)
+                                    })
+                                    .hover(|s| {
+                                        s.bg(rgba(0xd8887666)).text_color(rgb(theme::TEXT_HI))
+                                    })
+                                    .child(yr.to_string())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_year_in_review(yr, cx);
+                                    }))
+                            })),
+                    ),
+            )
+            .when(!raesir_covers.is_empty(), |d| d.child(poster_stack(raesir_covers)));
+
+        div()
+            .w_full()
+            .flex()
+            .gap(rems(2.))
+            .child(steam_card)
+            .child(raesir_card)
+    }
+
+    fn yearly_goal_section(
+        &self,
+        year: i32,
+        goal: Option<&GoalProgress>,
+        picker_open: bool,
+        candidates: &[(String, String, bool)],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let beaten = goal.map_or(0, |g| g.beaten_count);
+        let target = goal.map_or(0, |g| g.target);
+        let pct = if target > 0 {
+            (beaten as f32 / target as f32).clamp(0., 1.)
+        } else {
+            0.
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.8))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(rems(1.4))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_HI))
+                            .child(format!("{year} goal")),
+                    )
+                    .child(
+                        div()
+                            .id("toggle-goal-picker")
+                            .cursor_pointer()
+                            .text_size(rems(1.12))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::ACCENT))
+                            .hover(|s| s.text_color(rgb(theme::ACCENT_HI)))
+                            .child(if picker_open { "Done" } else { "Edit" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(state) = this.stats_modal.as_mut() {
+                                    state.goal_picker_open = !state.goal_picker_open;
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(rems(2.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_HI))
+                            .child(if target > 0 {
+                                format!("{beaten} / {target}")
+                            } else {
+                                format!("{beaten} beaten")
                             }),
                     )
-                    .child(if target == 0 {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(rems(0.35))
-                            .children([6u32, 12, 24].into_iter().map(|preset| {
-                                div()
-                                    .id(("goal-preset", preset as usize))
-                                    .px(rems(0.75))
-                                    .py(rems(0.3))
-                                    .rounded_full()
-                                    .bg(rgba(0xffffff14))
-                                    .hover(|s| s.bg(rgba(0xffffff26)))
-                                    .cursor_pointer()
-                                    .child(format!("{preset} games"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.update_yearly_goal_target(year, Some(preset), cx);
-                                    }))
-                            }))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(rems(0.35))
-                            .child(
-                                div()
-                                    .id("goal-target-dec")
-                                    .px(rems(0.65))
-                                    .py(rems(0.25))
-                                    .rounded(rems(0.5))
-                                    .bg(rgba(0xffffff12))
-                                    .hover(|s| s.bg(rgba(0xffffff22)))
-                                    .cursor_pointer()
-                                    .child("-")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next = target.saturating_sub(1);
-                                        this.update_yearly_goal_target(
-                                            year,
-                                            (next > 0).then_some(next),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("goal-target-inc")
-                                    .px(rems(0.65))
-                                    .py(rems(0.25))
-                                    .rounded(rems(0.5))
-                                    .bg(rgba(0xffffff12))
-                                    .hover(|s| s.bg(rgba(0xffffff22)))
-                                    .cursor_pointer()
-                                    .child("+")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.update_yearly_goal_target(
-                                            year,
-                                            Some(target.saturating_add(1)),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("goal-toggle-picker")
-                                    .px(rems(0.75))
-                                    .py(rems(0.25))
-                                    .rounded(rems(0.5))
-                                    .bg(rgba(0xffffff12))
-                                    .hover(|s| s.bg(rgba(0xffffff22)))
-                                    .cursor_pointer()
-                                    .child(if picker_open { "Done" } else { "Mark beaten" })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(state) = this.stats_modal.as_mut() {
-                                            state.goal_picker_open = !state.goal_picker_open;
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("goal-clear")
-                                    .px(rems(0.65))
-                                    .py(rems(0.25))
-                                    .rounded(rems(0.5))
-                                    .bg(rgba(0xffffff12))
-                                    .hover(|s| s.bg(rgba(0xff8f8f26)))
-                                    .cursor_pointer()
-                                    .text_color(rgb(0xb4c0ba))
-                                    .child("Clear")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(state) = this.stats_modal.as_mut() {
-                                            state.goal_picker_open = false;
-                                        }
-                                        this.update_yearly_goal_target(year, None, cx);
-                                    })),
-                            )
-                            .into_any_element()
+                    .when(target > 0, |d| {
+                        d.child(
+                            div()
+                                .text_size(rems(1.12))
+                                .text_color(rgb(theme::TEXT_MID))
+                                .child(format!("{:.0}%", pct * 100.)),
+                        )
                     }),
             )
             .when(target > 0, |d| {
-                d.child(
-                    div()
-                        .w_full()
-                        .h(rems(0.4))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .bg(rgba(0xffffff18))
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded_full()
-                                .w(relative(percent))
-                                .bg(rgb(0xf0f8f3)),
-                        ),
-                )
+                d.child(animated_progress_line(
+                    ("dash-goal-bar", (year as usize) * 100 + target as usize + beaten as usize),
+                    pct,
+                    0.55,
+                    theme::ACCENT,
+                ))
             })
-            .when(picker_open && !candidates.is_empty(), |d| {
+            .when(picker_open, |d| {
                 d.child(
                     div()
                         .flex()
                         .flex_wrap()
-                        .gap(rems(0.35))
+                        .gap(rems(0.45))
                         .pt(rems(0.25))
-                        .children(candidates.into_iter().enumerate().map(
-                            |(idx, (key, title, beaten))| {
+                        .children([6u32, 12, 24, 36].into_iter().map(|preset| {
+                            let active = target == preset;
+                            div()
+                                .id(("goal-preset", preset as usize))
+                                .px(rems(0.7))
+                                .py(rems(0.28))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .bg(if active {
+                                    rgba(theme::ACCENT_SOFT)
+                                } else {
+                                    rgba(0xffffff14)
+                                })
+                                .text_color(if active {
+                                    rgb(theme::ACCENT)
+                                } else {
+                                    rgb(theme::TEXT_MID)
+                                })
+                                .hover(|s| s.bg(rgba(0xffffff24)).text_color(rgb(theme::TEXT_HI)))
+                                .child(preset.to_string())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.update_yearly_goal_target(year, Some(preset), cx);
+                                }))
+                        }))
+                        .when(target > 0, |d| {
+                            d.child(
                                 div()
-                                    .id(("goal-pick-game", idx))
-                                    .px(rems(0.75))
-                                    .py(rems(0.35))
+                                    .id("goal-clear")
+                                    .px(rems(0.7))
+                                    .py(rems(0.28))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .bg(if beaten {
-                                        rgba(0xffffff28)
-                                    } else {
-                                        rgba(0xffffff12)
-                                    })
-                                    .text_color(if beaten {
-                                        rgb(0xf0f8f3)
-                                    } else {
-                                        rgb(0xc8d2cd)
-                                    })
-                                    .hover(|s| s.bg(rgba(0xffffff24)))
-                                    .child(title)
+                                    .bg(rgba(0xffffff10))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .hover(|s| s.bg(rgba(0xffffff20)).text_color(rgb(theme::TEXT_HI)))
+                                    .child("Clear")
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_statistics_beaten(year, key.clone(), cx);
-                                    }))
-                            },
-                        )),
+                                        this.update_yearly_goal_target(year, None, cx);
+                                    })),
+                            )
+                        }),
                 )
+                .when(!candidates.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.25))
+                            .pt(rems(0.3))
+                            .children(candidates.iter().take(8).enumerate().map(
+                                |(idx, (key, title, is_beaten))| {
+                                    let key = key.clone();
+                                    let checked = *is_beaten;
+                                    div()
+                                        .id(("goal-game", idx))
+                                        .px(rems(0.55))
+                                        .py(rems(0.35))
+                                        .rounded(rems(0.55))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(rems(0.5))
+                                        .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(rems(0.95))
+                                                .text_color(if checked {
+                                                    rgb(theme::TEXT_HI)
+                                                } else {
+                                                    rgb(theme::TEXT_MID)
+                                                })
+                                                .child(title.clone()),
+                                        )
+                                        .child(
+                                            icon("check")
+                                                .size(rems(0.95))
+                                                .text_color(if checked {
+                                                    rgb(theme::ACCENT)
+                                                } else {
+                                                    rgb(0xffffff28)
+                                                }),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_statistics_beaten(year, key.clone(), cx);
+                                        }))
+                                },
+                            )),
+                    )
+                })
             })
     }
 
-    fn year_in_review_modal(
+    fn year_in_review_fullscreen(
         &mut self,
         year: i32,
         slide: usize,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(state) = self.stats_modal.as_ref() else {
@@ -1009,9 +1488,10 @@ impl Launcher {
             .review
             .clone()
             .unwrap_or_else(|| self.backend.year_in_review(year, &self.game_title_map()));
-        let available_years = state.available_years.clone();
         let focus = state.focus.clone();
         let exporting = state.exporting;
+        let hovered_bar = state.hovered_bar;
+        let hovered_donut = state.hovered_donut;
 
         let backdrop_key = match slide {
             0 | 1 | 4 => review.top_games.first().map(|g| g.game_key.clone()),
@@ -1029,1015 +1509,1027 @@ impl Launcher {
         let blurred_backdrop = backdrop_key
             .as_deref()
             .and_then(|key| self.blurred_cover_for_game(key));
-        let top_game_cover = review
-            .top_game
-            .as_ref()
-            .and_then(|g| self.game_cover_image(&g.game_key));
-        let top_covers: HashMap<String, Arc<RenderImage>> = review
+
+        let covers: HashMap<String, Arc<RenderImage>> = review
             .top_games
             .iter()
+            .take(5)
             .filter_map(|g| {
                 self.game_cover_image(&g.game_key)
                     .map(|img| (g.game_key.clone(), img))
             })
             .collect();
 
-        let card_body = match slide {
-            0 => review_slide_overview(&review),
-            1 => review_slide_top_game(&review, top_game_cover),
-            2 => review_slide_top_five(&review, &top_covers),
-            3 => review_slide_rhythm(&review),
-            _ => review_slide_summary(&review, exporting, cx),
+        let epoch = (year.unsigned_abs() as usize) * 16 + slide;
+        let stage_body = match slide {
+            0 => raesir_chapter_overview(&review, &covers, epoch),
+            1 => raesir_chapter_top_game(&review, &covers, epoch),
+            2 => raesir_chapter_top_five(&review, &covers, epoch),
+            3 => raesir_chapter_rhythm(&review, epoch, hovered_bar, hovered_donut, cx),
+            _ => raesir_chapter_collage(&review, &covers, exporting, epoch, cx),
         };
 
-        modal(42., |panel| {
-            panel
-                .track_focus(&focus)
-                .p_0()
-                .gap_0()
-                .overflow_hidden()
-                .bg(rgba(0x101412f2))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                    match event.keystroke.key.as_str() {
-                        "left" => {
-                            if this
-                                .stats_modal
-                                .as_mut()
-                                .is_some_and(|s| s.step_review_slide(-1))
-                            {
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
+        let top_bar = self.minimal_replay_top_bar(window, cx);
+
+        div()
+            .id("year-in-review-fullscreen")
+            .track_focus(&focus)
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                match event.keystroke.key.as_str() {
+                    "left" => {
+                        if this
+                            .stats_modal
+                            .as_mut()
+                            .is_some_and(|s| s.step_review_slide(-1))
+                        {
+                            cx.notify();
                         }
-                        "right" | "space" => {
-                            if this
-                                .stats_modal
-                                .as_mut()
-                                .is_some_and(|s| s.step_review_slide(1))
-                            {
-                                cx.notify();
-                            }
-                            cx.stop_propagation();
-                        }
-                        "escape" => {
-                            this.dismiss_statistics(cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
+                        cx.stop_propagation();
                     }
-                }))
-                .child(
-                    div()
-                        .id("review-card-stage")
-                        .relative()
-                        .w_full()
-                        .h(rems(36.))
-                        .overflow_hidden()
-                        .flex()
-                        .flex_col()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, _, _| {
-                                if let Some(state) = this.stats_modal.as_mut() {
-                                    state.drag_start_x = Some(f32::from(event.position.x));
-                                }
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseUpEvent, _, cx| {
-                                if let Some(state) = this.stats_modal.as_mut()
-                                    && let Some(start_x) = state.drag_start_x.take()
-                                {
-                                    let dx = f32::from(event.position.x) - start_x;
-                                    if dx < -44. && state.step_review_slide(1) {
-                                        cx.notify();
-                                    } else if dx > 44. && state.step_review_slide(-1) {
-                                        cx.notify();
-                                    }
-                                }
-                            }),
-                        )
-                        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
-                            let delta = event.delta.pixel_delta(window.rem_size() * 2.5);
-                            if delta.x.abs() > px(24.) && delta.x.abs() > delta.y.abs() {
-                                let step = if delta.x < px(0.) { 1 } else { -1 };
-                                if this
-                                    .stats_modal
-                                    .as_mut()
-                                    .is_some_and(|s| s.step_review_slide(step))
-                                {
-                                    cx.notify();
-                                }
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .when_some(blurred_backdrop, |d, blur| {
-                            d.child(
-                                img(blur)
-                                    .absolute()
-                                    .inset_0()
-                                    .size_full()
-                                    .object_fit(ObjectFit::Cover),
-                            )
-                        })
-                        .child(
-                            div().absolute().inset_0().bg(linear_gradient(
-                                180.,
-                                linear_color_stop(rgba(0x0b120ec4), 0.),
-                                linear_color_stop(rgba(0x080c0ae8), 1.),
-                            )),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .size_full()
-                                .p(rems(1.5))
-                                .flex()
-                                .flex_col()
-                                .justify_between()
-                                .gap(rems(1.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(rems(0.85))
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .flex()
-                                                .gap(rems(0.35))
-                                                .children((0..REVIEW_SLIDES).map(|idx| {
-                                                    div()
-                                                        .id(("review-dot", idx))
-                                                        .flex_1()
-                                                        .h(rems(0.28))
-                                                        .rounded_full()
-                                                        .cursor_pointer()
-                                                        .bg(if idx == slide {
-                                                            rgba(0xf0f8f3ff)
-                                                        } else if idx < slide {
-                                                            rgba(0xf0f8f388)
-                                                        } else {
-                                                            rgba(0xffffff33)
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                if this
-                                                                    .stats_modal
-                                                                    .as_mut()
-                                                                    .is_some_and(|s| {
-                                                                        s.jump_review_slide(idx)
-                                                                    })
-                                                                {
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        ))
-                                                })),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(rems(0.5))
-                                                .child(
-                                                    text_button("review-back", "Stats")
-                                                        .rounded_full()
-                                                        .bg(rgba(0xffffff16))
-                                                        .child(icon("back").size(rems(0.95)))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some(state) =
-                                                                this.stats_modal.as_mut()
-                                                            {
-                                                                state.view = StatsView::Dashboard;
-                                                            }
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(rems(0.35))
-                                                        .when(available_years.len() > 1, |d| {
-                                                            d.children(
-                                                                available_years.iter().take(4).map(
-                                                                    |&yr| {
-                                                                        let selected = yr == year;
-                                                                        div()
-                                                                            .id((
-                                                                                "review-year",
-                                                                                yr as usize,
-                                                                            ))
-                                                                            .px(rems(0.75))
-                                                                            .py(rems(0.3))
-                                                                            .rounded_full()
-                                                                            .cursor_pointer()
-                                                                            .bg(if selected {
-                                                                                rgba(0xffffff28)
-                                                                            } else {
-                                                                                rgba(0xffffff14)
-                                                                            })
-                                                                            .text_color(if selected {
-                                                                                rgb(0xf0f8f3)
-                                                                            } else {
-                                                                                rgb(0xc8d2cd)
-                                                                            })
-                                                                            .child(yr.to_string())
-                                                                            .on_click(cx.listener(
-                                                                                move |this, _, _, cx| {
-                                                                                    this.open_year_in_review(yr, cx);
-                                                                                },
-                                                                            ))
-                                                                    },
-                                                                ),
-                                                            )
-                                                        })
-                                                        .child(
-                                                            crate::header::button(
-                                                                "close-review",
-                                                                "close",
-                                                                false,
-                                                            )
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.close_statistics(cx);
-                                                                },
-                                                            )),
-                                                        ),
-                                                ),
-                                        ),
-                                )
-                                .child(div().flex_1().min_h_0().flex().items_center().child(card_body))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            text_button("review-prev", "Previous")
-                                                .rounded_full()
-                                                .bg(rgba(0xffffff14))
-                                                .when(slide == 0, |d| d.opacity(0.35).cursor_default())
-                                                .when(slide > 0, |d| {
-                                                    d.on_click(cx.listener(|this, _, _, cx| {
-                                                        if this
-                                                            .stats_modal
-                                                            .as_mut()
-                                                            .is_some_and(|s| s.step_review_slide(-1))
-                                                        {
-                                                            cx.notify();
-                                                        }
-                                                    }))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(rgb(0xb4c0ba))
-                                                .child(format!("{} / {}", slide + 1, REVIEW_SLIDES)),
-                                        )
-                                        .child(
-                                            text_button(
-                                                "review-next",
-                                                if slide + 1 == REVIEW_SLIDES {
-                                                    "Done"
-                                                } else {
-                                                    "Next"
-                                                },
-                                            )
-                                            .rounded_full()
-                                            .bg(rgba(0xffffff24))
-                                            .text_color(rgb(0xf0f8f3))
-                                            .hover(|s| s.bg(rgba(0xffffff34)))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if slide + 1 == REVIEW_SLIDES {
-                                                    if let Some(state) = this.stats_modal.as_mut() {
-                                                        state.view = StatsView::Dashboard;
-                                                    }
-                                                    cx.notify();
-                                                } else if this
-                                                    .stats_modal
-                                                    .as_mut()
-                                                    .is_some_and(|s| s.step_review_slide(1))
-                                                {
-                                                    cx.notify();
-                                                }
-                                            })),
-                                        ),
-                                ),
-                        ),
-                )
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.close_statistics(cx);
-                cx.stop_propagation();
-            }),
-        )
-        .into_any_element()
+                    "right" => {
+                        if this
+                            .stats_modal
+                            .as_mut()
+                            .is_some_and(|s| s.step_review_slide(1))
+                        {
+                            cx.notify();
+                        }
+                        cx.stop_propagation();
+                    }
+                    "escape" => {
+                        this.dismiss_statistics(cx);
+                        cx.stop_propagation();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(fullscreen_backdrop(blurred_backdrop, 0x101312d0, 0x080b0af2))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
+                    .pt(rems(4.2))
+                    .pb(rems(1.6))
+                    .px(rems(2.8))
+                    .child(
+                        div()
+                            .id("yr-stage-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .max_w(rems(108.))
+                            .mx_auto()
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_h_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(stage_body),
+                            ),
+                    )
+                    .child(chapter_scrubber(slide, theme::ACCENT, cx)),
+            )
+            .child(top_bar)
+            .into_any_element()
     }
 }
 
-fn stat_tile(label: &'static str, value: String, sub: Option<String>) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .p(rems(0.85))
-        .rounded(rems(0.9))
-        .bg(rgba(0xffffff0f))
-        .flex()
-        .flex_col()
-        .gap(rems(0.2))
-        .child(
-            div()
-                .text_color(rgb(0xb4c0ba))
-                .child(label),
-        )
-        .child(
-            div()
-                .text_size(rems(1.35))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xf0f8f3))
-                .child(value),
-        )
-        .when_some(sub, |d, text| {
-            d.child(
-                div()
-                    .text_color(rgb(0x98a8a0))
-                    .child(text),
-            )
-        })
-}
-
-fn stats_activity_chart(stats: &PeriodStats) -> Div {
-    let max_secs = stats
-        .buckets
-        .iter()
-        .map(|b| b.seconds)
-        .max()
-        .unwrap_or(0);
-    let dense = stats.buckets.len() > 14;
-
-    div()
-        .w_full()
-        .p(rems(0.95))
-        .rounded(rems(0.95))
-        .bg(rgba(0xffffff0f))
-        .flex()
-        .flex_col()
-        .gap(rems(0.55))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xf0f8f3))
-                        .child("Activity"),
-                )
-                .when_some(stats.peak_bucket_label.clone(), |d, peak| {
-                    d.child(
-                        div()
-                            .text_color(rgb(0xb4c0ba))
-                            .child(format!("Peak {peak}")),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(rems(6.))
-                .flex()
-                .items_end()
-                .gap(rems(if dense { 0.15 } else { 0.35 }))
-                .children(stats.buckets.iter().enumerate().map(|(idx, bucket)| {
-                    let ratio = if max_secs > 0 {
-                        bucket.seconds as f32 / max_secs as f32
-                    } else {
-                        0.
-                    };
-                    let tip = if bucket.seconds > 0 {
-                        format!(
-                            "{} · {} ({} {})",
-                            bucket.detail_label,
-                            format_duration(bucket.seconds),
-                            bucket.sessions,
-                            if bucket.sessions == 1 {
-                                "session"
-                            } else {
-                                "sessions"
-                            }
-                        )
-                    } else {
-                        format!("{} · No play", bucket.detail_label)
-                    };
-                    div()
-                        .id(("stats-bucket-bar", idx))
-                        .flex_1()
-                        .h_full()
-                        .flex()
-                        .items_end()
-                        .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
-                        .child(
-                            div()
-                                .w_full()
-                                .rounded(rems(if dense { 0.15 } else { 0.25 }))
-                                .bg(if bucket.seconds == 0 {
-                                    rgba(0xffffff16)
-                                } else if bucket.is_current {
-                                    rgba(0xf0f8f3ff)
-                                } else {
-                                    rgba(0xdce6e1b8)
-                                })
-                                .when(bucket.seconds == 0, |d| d.h(px(3.)))
-                                .when(bucket.seconds > 0, |d| d.h(relative(ratio.max(0.1)))),
-                        )
-                })),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .gap(rems(if dense { 0.15 } else { 0.35 }))
-                .children(stats.buckets.iter().map(|bucket| {
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_center()
-                        .text_color(if bucket.is_current {
-                            rgb(0xf0f8f3)
-                        } else {
-                            rgb(0x98a8a0)
-                        })
-                        .child(bucket.label.clone())
-                })),
-        )
-}
-
-fn milestones_and_habits_card(stats: &PeriodStats) -> Div {
-    let habit_line = match (&stats.peak_weekday, &stats.time_of_day_label) {
-        (Some((day, _)), Some(persona)) => Some(format!("Most active on {day}s · {persona}")),
-        (Some((day, _)), None) => Some(format!("Most active on {day}s")),
-        (None, Some(persona)) => Some(persona.clone()),
-        (None, None) => None,
-    };
-
-    div()
-        .w_full()
-        .p(rems(0.95))
-        .rounded(rems(0.95))
-        .bg(rgba(0xffffff0f))
-        .flex()
-        .flex_col()
-        .gap(rems(0.55))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(rems(0.5))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xf0f8f3))
-                        .child("Milestones"),
-                )
-                .when_some(habit_line, |d, text| {
-                    d.child(
-                        div()
-                            .text_color(rgb(0xb4c0ba))
-                            .child(text),
-                    )
-                }),
-        )
-        .when(!stats.milestones.is_empty(), |d| {
-            d.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(rems(0.4))
-                    .children(stats.milestones.iter().map(|m| {
-                        div()
-                            .px(rems(0.75))
-                            .py(rems(0.3))
-                            .rounded_full()
-                            .bg(rgba(0xffffff18))
-                            .text_color(rgb(0xe8f0ec))
-                            .child(m.label.clone())
-                    })),
-            )
-        })
-}
-
-fn review_eyebrow(text: impl Into<SharedString>) -> Div {
-    div()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(0xb4c0ba))
-        .child(text.into())
-}
-
-fn review_slide_overview(review: &YearInReview) -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_col()
-        .gap(rems(1.))
-        .child(review_eyebrow(format!("{} IN REVIEW", review.year)))
-        .child(
-            div()
-                .text_size(rems(3.4))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(0xf0f8f3))
-                .child(format_hours(review.total_seconds)),
-        )
-        .child(
-            div()
-                .text_color(rgb(0xdbe8e1))
-                .whitespace_normal()
-                .child(if review.total_seconds == 0 {
-                    format!(
-                        "No play history found for {} yet.",
-                        review.year
-                    )
-                } else if review.session_count == 0 {
-                    format!(
-                        "Across {} games played in {} (imported from store history).",
-                        review.unique_games, review.year
-                    )
-                } else {
-                    format!(
-                        "{} sessions across {} games over {} active days.",
-                        review.session_count, review.unique_games, review.active_days
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .gap(rems(0.65))
-                .pt(rems(0.5))
-                .child(review_metric_pill(
-                    "Longest streak",
-                    format!("{} days", review.longest_streak_days),
-                ))
-                .child(review_metric_pill(
-                    "Style",
-                    review.time_of_day_label.clone(),
-                ))
-                .when_some(review.peak_month.as_ref(), |d, (month, _)| {
-                    d.child(review_metric_pill("Peak month", month.clone()))
-                }),
-        )
-}
-
-fn review_slide_top_game(
+fn raesir_chapter_overview(
     review: &YearInReview,
-    cover: Option<Arc<RenderImage>>,
+    covers: &HashMap<String, Arc<RenderImage>>,
+    epoch: usize,
 ) -> Div {
-    let Some(top) = &review.top_game else {
-        return div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(rems(0.75))
-            .child(review_eyebrow("MOST PLAYED"))
-            .child(
-                div()
-                    .text_size(rems(1.8))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Your #1 game awaits"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(0xaabdb4))
-                    .child("Launch a game through Raesir to crown your game of the year."),
-            );
-    };
-    let share_pct = (top.share * 100.).round() as u32;
+    let fan: Vec<Option<Arc<RenderImage>>> = review
+        .top_games
+        .iter()
+        .take(3)
+        .map(|g| covers.get(&g.game_key).cloned())
+        .collect();
+
     div()
         .w_full()
         .flex()
         .items_center()
-        .gap(rems(1.5))
-        .when_some(cover, |d, img_data| {
-            d.child(
-                div()
-                    .w(rems(10.5))
-                    .h(rems(15.5))
-                    .flex_none()
-                    .rounded(rems(0.95))
-                    .overflow_hidden()
-                    .shadow_lg()
-                    .border_1()
-                    .border_color(rgba(0xffffff28))
-                    .child(img(img_data).size_full().object_fit(ObjectFit::Cover)),
-            )
-        })
+        .justify_between()
+        .gap(rems(4.))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(rems(0.65))
-                .child(review_eyebrow(format!("#1 GAME OF {}", review.year)))
-                .child(
+                .gap(rems(1.6))
+                .child(animated_entrance(
+                    ("yr-ov-hero", epoch),
+                    0,
+                    560,
+                    24.,
                     div()
-                        .text_size(rems(2.))
-                        .font_weight(FontWeight::BOLD)
-                        .whitespace_normal()
-                        .child(top.title.clone()),
-                )
-                .child(
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.4))
+                        .child(
+                            div()
+                                .text_size(rems(1.65))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ACCENT))
+                                .child(format!("{} in review", review.year)),
+                        )
+                        .child(animated_count_div(
+                            ("yr-ov-hrs", epoch),
+                            review.total_seconds,
+                            40,
+                            920,
+                            8.6,
+                            Some(8.6),
+                            theme::TEXT_HI,
+                            format_hours,
+                        )),
+                ))
+                .child(animated_entrance(
+                    ("yr-ov-figs", epoch),
+                    120,
+                    580,
+                    20.,
                     div()
-                        .text_size(rems(1.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xe8f0ec))
-                        .child(format_hours(top.total_seconds)),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(0xdbe8e1))
-                        .whitespace_normal()
-                        .child(if top.session_count > 0 {
-                            format!(
-                                "{share_pct}% of your total playtime across {} sessions.",
-                                top.session_count
-                            )
-                        } else {
-                            format!("{share_pct}% of your total playtime.")
+                        .flex()
+                        .flex_wrap()
+                        .gap(rems(3.8))
+                        .pt(rems(1.))
+                        .when(review.unique_games > 0, |d| {
+                            d.child(animated_stat_figure(
+                                ("yr-ov-games", epoch),
+                                review.unique_games as u64,
+                                "Games",
+                                None,
+                                120,
+                                |n| n.to_string(),
+                            ))
+                        })
+                        .when(review.session_count > 0, |d| {
+                            d.child(animated_stat_figure(
+                                ("yr-ov-sess", epoch),
+                                review.session_count as u64,
+                                "Sessions",
+                                None,
+                                180,
+                                |n| n.to_string(),
+                            ))
+                        })
+                        .when(review.active_days > 0, |d| {
+                            d.child(animated_stat_figure(
+                                ("yr-ov-days", epoch),
+                                review.active_days as u64,
+                                "Active days",
+                                None,
+                                240,
+                                |n| n.to_string(),
+                            ))
+                        })
+                        .when(review.longest_streak_days > 0, |d| {
+                            d.child(animated_stat_figure(
+                                ("yr-ov-strk", epoch),
+                                u64::from(review.longest_streak_days),
+                                "Streak",
+                                Some(theme::ACCENT),
+                                300,
+                                |n| format!("{n}d"),
+                            ))
+                        })
+                        .when(review.achievements_unlocked > 0, |d| {
+                            d.child(animated_stat_figure(
+                                ("yr-ov-ach", epoch),
+                                u64::from(review.achievements_unlocked),
+                                "Achievements",
+                                Some(theme::ACCENT_HI),
+                                360,
+                                |n| n.to_string(),
+                            ))
                         }),
-                )
-                .when_some(review.longest_session.as_ref(), |d, longest| {
-                    d.child(
-                        div()
-                            .text_color(rgb(0xb4c0ba))
-                            .child(format!(
-                                "Longest single session: {} ({})",
-                                format_duration(longest.duration_seconds),
-                                longest.title
-                            )),
-                    )
-                }),
+                )),
+        )
+        .when(!fan.is_empty(), |d| {
+            d.child(animated_entrance(
+                ("yr-ov-fan", epoch),
+                90,
+                680,
+                30.,
+                div()
+                    .relative()
+                    .w(rems(32.))
+                    .h(rems(26.5))
+                    .flex_none()
+                    .when_some(fan.get(2).cloned(), |d, img_opt| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .top(rems(3.4))
+                                .opacity(0.72)
+                                .child(poster_art(img_opt, 14., 20.8, 1.5, None)),
+                        )
+                    })
+                    .when_some(fan.get(1).cloned(), |d, img_opt| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(rems(8.2))
+                                .top(rems(1.7))
+                                .opacity(0.88)
+                                .child(poster_art(img_opt, 15.2, 22.6, 1.6, None)),
+                        )
+                    })
+                    .when_some(fan.first().cloned(), |d, img_opt| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .child(poster_art(
+                                    img_opt,
+                                    17.,
+                                    25.2,
+                                    1.8,
+                                    Some(("yr-ov-sheen", epoch).into()),
+                                )),
+                        )
+                    }),
+            ))
+        })
+}
+
+fn raesir_chapter_top_game(
+    review: &YearInReview,
+    covers: &HashMap<String, Arc<RenderImage>>,
+    epoch: usize,
+) -> Div {
+    let Some(top) = &review.top_game else {
+        return div()
+            .text_size(rems(2.2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(theme::TEXT_MID))
+            .child("Your #1 game awaits");
+    };
+    let cover = covers.get(&top.game_key).cloned();
+    let share_pct = (top.share * 100.).round() as u32;
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(rems(6.))
+        .child(animated_entrance(
+            ("yr-top1-poster", epoch),
+            0,
+            600,
+            26.,
+            poster_art(cover, 20.5, 30.5, 2.0, Some(("yr-top1-sheen", epoch).into())),
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .max_w(rems(46.))
+                .flex()
+                .flex_col()
+                .gap(rems(2.6))
+                .child(animated_entrance(
+                    ("yr-top1-title", epoch),
+                    80,
+                    560,
+                    18.,
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.5))
+                        .child(
+                            div()
+                                .text_size(rems(1.6))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme::ACCENT))
+                                .child(format!("#1 in {}", review.year)),
+                        )
+                        .child(
+                            div()
+                                .text_size(rems(5.0))
+                                .line_height(rems(5.2))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT_HI))
+                                .whitespace_normal()
+                                .child(top.title.clone()),
+                        ),
+                ))
+                .child(animated_entrance(
+                    ("yr-top1-ring", epoch),
+                    150,
+                    660,
+                    18.,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(3.5))
+                        .child(animated_donut_ring(
+                            ("yr-top1-donut", epoch),
+                            ("yr-top1-pct", epoch),
+                            13.5,
+                            22.,
+                            vec![DonutSegment {
+                                fraction: top.share.clamp(0., 1.),
+                                color: theme::ACCENT,
+                            }],
+                            share_pct,
+                            "of year".into(),
+                            None,
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(1.5))
+                                .child(animated_stat_figure(
+                                    ("yr-top1-hrs", epoch),
+                                    top.total_seconds,
+                                    "Total playtime",
+                                    Some(theme::ACCENT_HI),
+                                    100,
+                                    format_hours,
+                                ))
+                                .when(top.session_count > 0, |d| {
+                                    d.child(animated_stat_figure(
+                                        ("yr-top1-sess", epoch),
+                                        top.session_count as u64,
+                                        "Sessions",
+                                        None,
+                                        180,
+                                        |n| n.to_string(),
+                                    ))
+                                }),
+                        ),
+                )),
         )
 }
 
-fn review_slide_top_five(
+fn raesir_chapter_top_five(
     review: &YearInReview,
     covers: &HashMap<String, Arc<RenderImage>>,
+    epoch: usize,
 ) -> Div {
     let max_secs = review
         .top_games
         .first()
         .map_or(1, |g| g.total_seconds.max(1));
+
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(rems(0.85))
-        .child(review_eyebrow(format!("TOP GAMES OF {}", review.year)))
+        .gap(rems(2.6))
+        .child(animated_entrance(
+            ("yr-top5-head", epoch),
+            0,
+            480,
+            14.,
+            div()
+                .text_size(rems(3.2))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(theme::TEXT_HI))
+                .child(format!("Top games of {}", review.year)),
+        ))
         .child(if review.top_games.is_empty() {
             div()
-                .text_color(rgb(0xaabdb4))
+                .text_size(rems(1.2))
+                .text_color(rgb(theme::TEXT_DIM))
                 .child("No games played yet this year.")
                 .into_any_element()
         } else {
             div()
+                .w_full()
                 .flex()
-                .flex_col()
-                .gap(rems(0.65))
+                .items_end()
+                .gap(rems(2.4))
                 .children(review.top_games.iter().take(5).enumerate().map(|(idx, game)| {
-                    let ratio = (game.total_seconds as f32 / max_secs as f32).clamp(0.06, 1.);
+                    let ratio = (game.total_seconds as f32 / max_secs as f32).clamp(0.08, 1.);
                     let cover = covers.get(&game.game_key).cloned();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.75))
-                        .child(
-                            div()
-                                .w(rems(1.6))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if idx == 0 {
-                                    rgb(0xf0f8f3)
-                                } else {
-                                    rgb(0xb4c0ba)
-                                })
-                                .child(format!("#{}", idx + 1)),
-                        )
-                        .when_some(cover, |d, img_data| {
-                            d.child(
+                    let accent = if idx == 0 {
+                        theme::ACCENT
+                    } else if idx == 1 {
+                        0x66c0f4
+                    } else {
+                        0xb8c9c0
+                    };
+                    let poster_h = if idx == 0 { 22.5 } else { 19.5 };
+                    let mut tip_details = vec![format!("{:.1}% of year", game.share * 100.)];
+                    if game.session_count > 0 {
+                        tip_details.push(format!("{} sessions", game.session_count));
+                    }
+                    animated_entrance(
+                        ("yr-top5-card", epoch * 8 + idx),
+                        (idx as u64) * 70,
+                        560,
+                        24.,
+                        div()
+                            .id(("yr-top5-hover", idx))
+                            .flex_1()
+                            .min_w_0()
+                            .p(rems(0.55))
+                            .m(rems(-0.55))
+                            .rounded(rems(1.6))
+                            .hover(|s| s.bg(rgba(0xffffff0e)))
+                            .tooltip(stats_tooltip_builder(
+                                game.title.clone(),
+                                Some((format_duration(game.total_seconds), accent)),
+                                tip_details,
+                            ))
+                            .flex()
+                            .flex_col()
+                            .gap(rems(1.0))
+                            .child(
                                 div()
-                                    .w(rems(1.9))
-                                    .h(rems(2.6))
-                                    .flex_none()
-                                    .rounded(rems(0.35))
+                                    .w_full()
+                                    .h(rems(poster_h))
+                                    .rounded(rems(1.35))
                                     .overflow_hidden()
-                                    .child(img(img_data).size_full().object_fit(ObjectFit::Cover)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.28))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(rems(0.5))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(game.title.clone()),
+                                    .bg(rgba(0xffffff0c))
+                                    .shadow(vec![BoxShadow {
+                                        color: rgba(0x00000088).into(),
+                                        offset: point(px(0.), px(14.)),
+                                        blur_radius: px(32.),
+                                        spread_radius: px(0.),
+                                        inset: false,
+                                    }])
+                                    .when_some(cover, |d, img_data| {
+                                        d.child(
+                                            img(img_data)
+                                                .size_full()
+                                                .object_fit(ObjectFit::Cover),
                                         )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xf0f8f3))
-                                                .child(format_duration(game.total_seconds)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(rems(0.35))
-                                        .rounded_full()
-                                        .bg(rgba(0xffffff1a))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .rounded_full()
-                                                .w(relative(ratio))
-                                                .bg(if idx == 0 {
-                                                    rgb(0xf0f8f3)
-                                                } else {
-                                                    rgb(0xb4c0ba)
-                                                }),
-                                        ),
-                                ),
-                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .gap(rems(0.4))
+                                    .child(
+                                        div()
+                                            .text_size(rems(1.55))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(accent))
+                                            .child(format!("#{}", idx + 1)),
+                                    )
+                                    .child(animated_count_div(
+                                        ("yr-top5-hrs", epoch * 8 + idx),
+                                        game.total_seconds,
+                                        (idx as u64) * 70 + 80,
+                                        720,
+                                        1.3,
+                                        None,
+                                        theme::TEXT_HI,
+                                        format_duration,
+                                    )),
+                            )
+                            .child(animated_meter_bar(
+                                ("yr-top5-bar", epoch * 8 + idx),
+                                game.title.clone(),
+                                format!("{:.0}%", game.share * 100.),
+                                ratio,
+                                accent,
+                                (idx as u64) * 70 + 120,
+                                false,
+                                None,
+                            )),
+                    )
                 }))
                 .into_any_element()
         })
 }
 
-fn review_slide_rhythm(review: &YearInReview) -> Div {
+const STORE_COLORS: [u32; 6] = [
+    theme::ACCENT,
+    0x66c0f4,
+    0x89d6b3,
+    0xe8c47a,
+    0xa89cf0,
+    0x7fd4d4,
+];
+
+fn raesir_chapter_rhythm(
+    review: &YearInReview,
+    epoch: usize,
+    hovered_bar: Option<usize>,
+    hovered_donut: Option<usize>,
+    cx: &mut Context<Launcher>,
+) -> Div {
     let max_secs = review
         .monthly_buckets
         .iter()
         .map(|b| b.seconds)
         .max()
         .unwrap_or(0);
+    let bars: Vec<SkylineBar> = review
+        .monthly_buckets
+        .iter()
+        .map(|b| {
+            let is_peak = max_secs > 0 && b.seconds == max_secs;
+            let dur = format_duration(b.seconds);
+            let mut details = Vec::new();
+            if b.sessions > 0 {
+                details.push(format!(
+                    "{} {}",
+                    b.sessions,
+                    if b.sessions == 1 { "session" } else { "sessions" }
+                ));
+            }
+            SkylineBar {
+                label: b.label.clone(),
+                value: b.seconds,
+                highlight: is_peak,
+                peak_note: is_peak.then(|| dur.clone()),
+                value_note: (b.seconds > 0).then(|| dur.clone()),
+                tooltip_title: format!("{} {}", b.detail_label, review.year),
+                tooltip_value: if b.seconds > 0 {
+                    dur
+                } else {
+                    "No playtime".into()
+                },
+                tooltip_details: details,
+            }
+        })
+        .collect();
+
+    let header_note: Option<String> = hovered_bar
+        .and_then(|idx| review.monthly_buckets.get(idx))
+        .map(|b| {
+            let dur = format_duration(b.seconds);
+            if b.sessions > 0 {
+                format!("{} · {dur} · {} sess.", b.detail_label, b.sessions)
+            } else {
+                format!("{} · {dur}", b.detail_label)
+            }
+        })
+        .or_else(|| {
+            review
+                .peak_month
+                .as_ref()
+                .map(|(month, secs)| format!("Peak {month} · {}", format_duration(*secs)))
+        });
+
+    let total_store_pct: f32 = review
+        .store_breakdown
+        .iter()
+        .map(|s| s.share_pct)
+        .sum::<f32>()
+        .max(1.);
+    let store_segments: Vec<DonutSegment> = review
+        .store_breakdown
+        .iter()
+        .enumerate()
+        .map(|(i, s)| DonutSegment {
+            fraction: s.share_pct / total_store_pct,
+            color: STORE_COLORS[i % STORE_COLORS.len()],
+        })
+        .collect();
+    let top_store = review.store_breakdown.first();
+    let active_donut_override = hovered_donut
+        .and_then(|idx| review.store_breakdown.get(idx))
+        .map(|s| (s.share_pct.round() as u32, s.name.clone()));
+    let max_genre_secs = review.top_genres.first().map_or(1, |(_, s)| (*s).max(1));
+    let has_lower_grid = !store_segments.is_empty() || !review.top_genres.is_empty();
+    let weak = cx.weak_entity();
+
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(rems(1.))
-        .child(review_eyebrow("YOUR RHYTHM"))
-        .child(
-            div()
-                .text_size(rems(1.75))
-                .font_weight(FontWeight::BOLD)
-                .child(review.time_of_day_label.clone()),
-        )
+        .gap(rems(1.8))
         .child(
             div()
                 .w_full()
-                .p(rems(0.9))
-                .rounded(rems(0.95))
-                .bg(rgba(0xffffff12))
                 .flex()
                 .flex_col()
-                .gap(rems(0.45))
-                .child(
-                    div()
-                        .w_full()
-                        .h(rems(7.5))
-                        .flex()
-                        .items_end()
-                        .gap(rems(0.35))
-                        .children(review.monthly_buckets.iter().map(|bucket| {
-                            let ratio = if max_secs > 0 {
-                                bucket.seconds as f32 / max_secs as f32
-                            } else {
-                                0.
-                            };
-                            div()
-                                .flex_1()
-                                .h_full()
-                                .flex()
-                                .items_end()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .rounded(rems(0.25))
-                                        .bg(if bucket.seconds == 0 {
-                                            rgba(0xffffff18)
-                                        } else if bucket.seconds == max_secs {
-                                            rgba(0xf0f8f3ff)
-                                        } else {
-                                            rgba(0xdce6e1aa)
-                                        })
-                                        .when(bucket.seconds == 0, |d| d.h(px(3.)))
-                                        .when(bucket.seconds > 0, |d| {
-                                            d.h(relative(ratio.max(0.1)))
-                                        }),
-                                )
-                        })),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .gap(rems(0.35))
-                        .children(review.monthly_buckets.iter().map(|b| {
-                            div()
-                                .flex_1()
-                                .text_center()
-                                .text_color(rgb(0xb4c0ba))
-                                .child(b.label.clone())
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .flex()
                 .gap(rems(0.65))
-                .when_some(review.peak_month.as_ref(), |d, (month, secs)| {
-                    d.child(review_metric_pill(
-                        "Peak month",
-                        format!("{month} · {}", format_duration(*secs)),
-                    ))
-                })
-                .when_some(review.peak_weekday.as_ref(), |d, (day, _)| {
-                    d.child(review_metric_pill("Favorite day", day.clone()))
-                })
-                .child(review_metric_pill(
-                    "Longest streak",
-                    format!("{} days", review.longest_streak_days),
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(rems(2.3))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(theme::TEXT_HI))
+                                .child(if review.peak_weekday.is_some() {
+                                    review.time_of_day_label.clone()
+                                } else {
+                                    "Playtime rhythm".into()
+                                }),
+                        )
+                        .when_some(header_note, |d, note| {
+                            d.child(
+                                div()
+                                    .text_size(rems(1.22))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme::ACCENT))
+                                    .child(note),
+                            )
+                        }),
+                )
+                .child(animated_skyline(
+                    ("yr-skyline", epoch),
+                    bars,
+                    10.2,
+                    theme::ACCENT,
+                    hovered_bar,
+                    weak.clone(),
                 )),
         )
+        .when(has_lower_grid, |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap(rems(5.))
+                    .when(!store_segments.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(rems(2.4))
+                                .child(animated_donut_ring(
+                                    ("yr-store-donut", epoch),
+                                    ("yr-store-pct", epoch),
+                                    12.2,
+                                    19.,
+                                    store_segments,
+                                    top_store.map_or(0, |s| s.share_pct.round() as u32),
+                                    top_store.map(|s| s.name.clone()).unwrap_or_default(),
+                                    hovered_donut,
+                                    active_donut_override,
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(rems(0.5))
+                                        .children(
+                                            review.store_breakdown.iter().take(5).enumerate().map(
+                                                |(i, s)| {
+                                                    let color = STORE_COLORS[i % STORE_COLORS.len()];
+                                                    let row_weak = weak.clone();
+                                                    let active = hovered_donut == Some(i);
+                                                    div()
+                                                        .id(("yr-store-row", i))
+                                                        .px(rems(0.65))
+                                                        .py(rems(0.35))
+                                                        .mx(rems(-0.65))
+                                                        .rounded(rems(0.75))
+                                                        .bg(if active {
+                                                            rgba(0xffffff14)
+                                                        } else {
+                                                            rgba(0xffffff00)
+                                                        })
+                                                        .hover(|s| s.bg(rgba(0xffffff14)))
+                                                        .on_hover(move |entered, _, cx| {
+                                                            let _ = row_weak.update(cx, |this, cx| {
+                                                                if let Some(st) =
+                                                                    this.stats_modal.as_mut()
+                                                                {
+                                                                    if *entered {
+                                                                        st.hovered_donut = Some(i);
+                                                                    } else if st.hovered_donut
+                                                                        == Some(i)
+                                                                    {
+                                                                        st.hovered_donut = None;
+                                                                    }
+                                                                    cx.notify();
+                                                                }
+                                                            });
+                                                        })
+                                                        .tooltip(stats_tooltip_builder(
+                                                            s.name.clone(),
+                                                            Some((format_duration(s.seconds), color)),
+                                                            vec![format!(
+                                                                "{:.1}% · {} {}",
+                                                                s.share_pct,
+                                                                s.games,
+                                                                if s.games == 1 {
+                                                                    "game"
+                                                                } else {
+                                                                    "games"
+                                                                }
+                                                            )],
+                                                        ))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(rems(1.))
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap(rems(0.65))
+                                                                .child(
+                                                                    div()
+                                                                        .size(rems(0.72))
+                                                                        .rounded_full()
+                                                                        .bg(rgb(color)),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(rems(1.3))
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(rgb(
+                                                                            theme::TEXT_HI,
+                                                                        ))
+                                                                        .child(s.name.clone()),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(rems(1.2))
+                                                                .font_weight(FontWeight::MEDIUM)
+                                                                .text_color(rgb(theme::TEXT_MID))
+                                                                .child(format!(
+                                                                    "{:.0}% · {} {}",
+                                                                    s.share_pct,
+                                                                    s.games,
+                                                                    if s.games == 1 {
+                                                                        "game"
+                                                                    } else {
+                                                                        "games"
+                                                                    }
+                                                                )),
+                                                        )
+                                                },
+                                            ),
+                                        )
+                                        .when_some(review.peak_weekday.as_ref(), |d, (day, _)| {
+                                            d.child(
+                                                div()
+                                                    .pt(rems(0.2))
+                                                    .text_size(rems(1.15))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme::TEXT_MID))
+                                                    .child(format!("Favorite day · {day}")),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(!review.top_genres.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.6))
+                                .children(review.top_genres.iter().take(5).enumerate().map(
+                                    |(idx, (name, secs))| {
+                                        let ratio =
+                                            (*secs as f32 / max_genre_secs as f32).clamp(0.12, 1.);
+                                        let color = if idx == 0 {
+                                            theme::ACCENT
+                                        } else if idx == 1 {
+                                            0x66c0f4
+                                        } else {
+                                            0xb0c2ba
+                                        };
+                                        let dur = format_duration(*secs);
+                                        animated_meter_bar(
+                                            ("yr-genre-bar", epoch * 8 + idx),
+                                            name.clone(),
+                                            dur.clone(),
+                                            ratio,
+                                            color,
+                                            (idx as u64) * 55,
+                                            true,
+                                            Some((
+                                                name.clone(),
+                                                Some((dur, color)),
+                                                vec![format!(
+                                                    "Across cached {} games",
+                                                    review.year
+                                                )],
+                                            )),
+                                        )
+                                    },
+                                )),
+                        )
+                    }),
+            )
+        })
+        .when(!has_lower_grid, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .gap(rems(4.))
+                    .when_some(review.peak_weekday.as_ref(), |d, (day, _)| {
+                        d.child(static_stat_figure(day.clone(), "Favorite day", None))
+                    })
+                    .when(review.longest_streak_days > 0, |d| {
+                        d.child(animated_stat_figure(
+                            ("yr-rhy-strk", epoch),
+                            u64::from(review.longest_streak_days),
+                            "Longest streak",
+                            Some(theme::ACCENT),
+                            120,
+                            |n| format!("{n}d"),
+                        ))
+                    })
+                    .when(review.active_days > 0, |d| {
+                        d.child(animated_stat_figure(
+                            ("yr-rhy-days", epoch),
+                            review.active_days as u64,
+                            "Active days",
+                            None,
+                            200,
+                            |n| n.to_string(),
+                        ))
+                    }),
+            )
+        })
 }
 
-fn review_slide_summary(
+fn raesir_chapter_collage(
     review: &YearInReview,
+    covers: &HashMap<String, Arc<RenderImage>>,
     exporting: bool,
+    epoch: usize,
     cx: &mut Context<Launcher>,
 ) -> Div {
     div()
         .w_full()
         .flex()
         .flex_col()
-        .gap(rems(0.9))
-        .child(review_eyebrow(format!("{} SNAPSHOT", review.year)))
-        .child(
-            div()
-                .flex()
-                .gap(rems(0.65))
-                .child(review_metric_pill("Playtime", format_hours(review.total_seconds)))
-                .child(review_metric_pill("Games", review.unique_games.to_string()))
-                .child(review_metric_pill("Sessions", review.session_count.to_string()))
-                .child(review_metric_pill(
-                    "Streak",
-                    format!("{}d", review.longest_streak_days),
-                )),
-        )
+        .items_center()
+        .gap(rems(2.6))
         .when(!review.top_games.is_empty(), |d| {
             d.child(
                 div()
-                    .p(rems(0.85))
-                    .rounded(rems(0.9))
-                    .bg(rgba(0xffffff12))
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .gap(rems(0.4))
-                    .children(review.top_games.iter().take(3).enumerate().map(|(i, g)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(rems(0.5))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("{}. {}", i + 1, g.title)),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf0f8f3))
-                                    .child(format_duration(g.total_seconds)),
-                            )
+                    .justify_center()
+                    .gap(rems(2.0))
+                    .children(review.top_games.iter().take(5).enumerate().map(|(idx, g)| {
+                        let cover = covers.get(&g.game_key).cloned();
+                        animated_entrance(
+                            ("yr-collage", epoch * 8 + idx),
+                            (idx as u64) * 55,
+                            520,
+                            18.,
+                            div()
+                                .id(("yr-collage-hover", idx))
+                                .flex_1()
+                                .min_w_0()
+                                .h(rems(19.5))
+                                .rounded(rems(1.35))
+                                .overflow_hidden()
+                                .bg(rgba(0xffffff0c))
+                                .tooltip(stats_tooltip_builder(
+                                    g.title.clone(),
+                                    Some((format_duration(g.total_seconds), theme::ACCENT_HI)),
+                                    vec![format!("#{} · {:.1}% of year", idx + 1, g.share * 100.)],
+                                ))
+                                .shadow(vec![BoxShadow {
+                                    color: rgba(0x00000088).into(),
+                                    offset: point(px(0.), px(14.)),
+                                    blur_radius: px(32.),
+                                    spread_radius: px(0.),
+                                    inset: false,
+                                }])
+                                .when_some(cover, |d, img_data| {
+                                    d.child(img(img_data).size_full().object_fit(ObjectFit::Cover))
+                                }),
+                        )
                     })),
-            )
-        })
-        .when_some(review.goal_target, |d, target| {
-            let pct = (review.beaten_count as f32 / target.max(1) as f32).clamp(0., 1.);
-            d.child(
-                div()
-                    .p(rems(0.8))
-                    .rounded(rems(0.9))
-                    .bg(rgba(0xffffff12))
-                    .flex()
-                    .flex_col()
-                    .gap(rems(0.35))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(format!("{} beaten goal", review.year))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(0xf0f8f3))
-                                    .child(format!("{} / {}", review.beaten_count, target)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(rems(0.35))
-                            .rounded_full()
-                            .bg(rgba(0xffffff1a))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .rounded_full()
-                                    .w(relative(pct))
-                                    .bg(rgb(0xf0f8f3)),
-                            ),
-                    ),
             )
         })
         .child(
             div()
                 .flex()
                 .items_center()
-                .justify_end()
-                .pt(rems(0.25))
-                .child(
-                    text_button(
-                        "export-review-png",
-                        if exporting {
-                            "Exporting…"
-                        } else {
-                            "Export share card PNG"
-                        },
+                .justify_center()
+                .gap(rems(4.5))
+                .child(animated_stat_figure(
+                    ("yr-snap-h", epoch),
+                    review.total_seconds,
+                    "Playtime",
+                    Some(theme::ACCENT_HI),
+                    80,
+                    format_hours,
+                ))
+                .when(review.unique_games > 0, |d| {
+                    d.child(animated_stat_figure(
+                        ("yr-snap-g", epoch),
+                        review.unique_games as u64,
+                        "Games",
+                        None,
+                        140,
+                        |n| n.to_string(),
+                    ))
+                })
+                .when(review.session_count > 0, |d| {
+                    d.child(animated_stat_figure(
+                        ("yr-snap-s", epoch),
+                        review.session_count as u64,
+                        "Sessions",
+                        None,
+                        200,
+                        |n| n.to_string(),
+                    ))
+                })
+                .when(review.achievements_unlocked > 0, |d| {
+                    d.child(animated_stat_figure(
+                        ("yr-snap-a", epoch),
+                        u64::from(review.achievements_unlocked),
+                        "Achievements",
+                        Some(theme::ACCENT),
+                        240,
+                        |n| n.to_string(),
+                    ))
+                })
+                .when(review.longest_streak_days > 0, |d| {
+                    d.child(animated_stat_figure(
+                        ("yr-snap-d", epoch),
+                        u64::from(review.longest_streak_days),
+                        "Streak",
+                        None,
+                        280,
+                        |n| format!("{n}d"),
+                    ))
+                }),
+        )
+        .when_some(review.goal_target, |d, target| {
+            let pct = (review.beaten_count as f32 / target.max(1) as f32).clamp(0., 1.);
+            d.child(
+                div()
+                    .w(rems(28.))
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.45))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_size(rems(1.18))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme::TEXT_MID))
+                            .child(format!("{} goal", review.year))
+                            .child(format!("{} / {}", review.beaten_count, target)),
                     )
-                    .rounded_full()
-                    .bg(rgba(0xffffff24))
-                    .text_color(rgb(0xf0f8f3))
-                    .hover(|s| s.bg(rgba(0xffffff34)))
-                    .when(!exporting, |d| {
-                        d.on_click(cx.listener(|this, _, _, cx| {
-                            this.export_year_in_review_png(cx);
-                        }))
-                    }),
-                ),
-        )
-}
-
-fn review_metric_pill(label: &'static str, value: String) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .px(rems(0.8))
-        .py(rems(0.6))
-        .rounded(rems(0.85))
-        .bg(rgba(0xffffff14))
-        .flex()
-        .flex_col()
-        .gap(rems(0.15))
+                    .child(animated_progress_line(
+                        ("yr-snap-goal", epoch),
+                        pct,
+                        0.6,
+                        theme::ACCENT,
+                    )),
+            )
+        })
         .child(
-            div()
-                .text_color(rgb(0xb4c0ba))
-                .child(label),
-        )
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(0xf0f8f3))
-                .truncate()
-                .child(value),
+            text_button_base(
+                "yr-export-png",
+                if exporting {
+                    "Exporting…"
+                } else {
+                    "Export PNG card"
+                },
+            )
+            .min_h(rems(3.5))
+            .rounded_full()
+            .px(rems(1.9))
+            .text_size(rems(1.18))
+            .bg(rgb(theme::ACCENT))
+            .text_color(rgb(0x141010))
+            .font_weight(FontWeight::BOLD)
+            .hover(|s| s.bg(rgb(theme::ACCENT_HI)))
+            .when(!exporting, |d| {
+                d.on_click(cx.listener(|this, _, _, cx| {
+                    this.export_year_in_review_png(cx);
+                }))
+            }),
         )
 }
 
@@ -2052,8 +2544,11 @@ mod tests {
             slide: 0,
         };
         let step = |view: &mut StatsView, delta: isize| -> bool {
-            let StatsView::YearInReview { slide, .. } = view else {
-                return false;
+            let slide = match view {
+                StatsView::YearInReview { slide, .. } | StatsView::SteamReplay { slide, .. } => {
+                    slide
+                }
+                StatsView::Dashboard => return false,
             };
             let next = (*slide as isize + delta).clamp(0, (REVIEW_SLIDES - 1) as isize) as usize;
             if next != *slide {
@@ -2080,6 +2575,20 @@ mod tests {
             StatsView::YearInReview {
                 year: 2026,
                 slide: REVIEW_SLIDES - 1
+            }
+        );
+
+        let mut steam_view = StatsView::SteamReplay {
+            year: 2026,
+            slide: 0,
+        };
+        assert!(!step(&mut steam_view, -1));
+        assert!(step(&mut steam_view, 1));
+        assert_eq!(
+            steam_view,
+            StatsView::SteamReplay {
+                year: 2026,
+                slide: 1
             }
         );
     }

@@ -2248,13 +2248,16 @@ impl Render for ModBrowser {
         let first_row = {
             let scroll = self.scroll.0.borrow();
             scroll.deferred_scroll_to_item.map_or_else(
-                || (-f32::from(scroll.base_handle.offset().y) / row_height).max(0.) as usize,
+                || {
+                    ((-f32::from(scroll.base_handle.offset().y) - self.zoom * 1.3) / row_height)
+                        .max(0.) as usize
+                },
                 |request| request.item_index,
             )
         };
         let visible_rows =
-            (f32::from(window.viewport_size().height) / row_height).ceil() as usize + 1;
-        let (first, after) = if self.loading {
+            (f32::from(window.viewport_size().height) / row_height).ceil() as usize + 2;
+        let (first, after) = if self.rows.is_empty() {
             (0, 0)
         } else {
             (
@@ -2300,6 +2303,7 @@ impl Render for ModBrowser {
             .unwrap_or_default()
         })
         .track_scroll(&self.scroll)
+        .pt(rems(1.3))
         .flex_1()
         .min_h_0()
         .w_full();
@@ -2325,11 +2329,23 @@ impl Render for ModBrowser {
             .any(|warning| warning.starts_with("Steam Workshop:"));
         let empty = self.rows.is_empty() && !add_card;
         let waiting = empty && (self.loading || self.catalog_task.is_some());
+        let has_top_controls = (self.error.is_some() && self.dialog.is_none())
+            || import
+            || import_deadlock
+            || compact
+            || script_extender_toggle.is_some()
+            || self.snapshot.as_ref().is_some_and(|s| s.uses_smapi())
+            || (self.nexus_url().is_some() && self.can_install_nexus())
+            || !warnings.is_empty();
         div()
             .absolute()
             .inset_0()
             .occlude()
-            .pt(rems(4.9))
+            .pt(rems(if has_top_controls || self.filter == 3 {
+                4.5
+            } else {
+                3.6
+            }))
             .flex()
             .flex_col()
             .gap(rems(0.9))
@@ -2398,13 +2414,36 @@ impl Render for ModBrowser {
             )
             .when(self.filter == 3, |d| d.child(self.plugins_view(cx)))
             .when(self.filter != 3 && waiting, |d| {
+                let skeleton_rows = (f32::from(window.viewport_size().height) / row_height)
+                    .ceil()
+                    .max(2.) as usize;
+                let card_h = ArtworkCard::height(width, self.card_ratio(), self.zoom, true);
                 d.child(
                     div()
                         .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .pt(rems(1.3))
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(spinner("mods-loading", 1.8)),
+                        .flex_col()
+                        .children((0..skeleton_rows).map(|_| {
+                            div()
+                                .w_full()
+                                .h(px(row_height))
+                                .flex()
+                                .gap(rems(1.25))
+                                .px(rems(1.5))
+                                .pb(rems(1.15))
+                                .children((0..columns).map(|_| {
+                                    div()
+                                        .w(px(width))
+                                        .h(px(card_h))
+                                        .flex_none()
+                                        .rounded(rems(0.8))
+                                        .bg(rgba(0xffffff12))
+                                }))
+                        })),
                 )
             })
             .when_some(

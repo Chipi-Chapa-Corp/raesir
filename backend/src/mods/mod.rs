@@ -625,43 +625,59 @@ impl Manager {
             let (packages, warnings) = self.sneakout_catalog(game, refresh)?;
             (packages, warnings, None)
         } else {
-            let (ts_packages, mut warnings) =
-                if let Some(packages) = self.cached_thunderstore_packages(community, refresh) {
-                    (packages, Vec::new())
-                } else {
-                    match self.catalog(community, refresh) {
-                        Ok((_, packages)) => (packages, Vec::new()),
-                        Err(error) => {
-                            let stale = fs::read(self.thunderstore_cache_path(community))
-                                .ok()
-                                .and_then(|bytes| serde_json::from_slice::<Vec<Package>>(&bytes).ok())
-                                .map(Arc::new);
-                            (
-                                stale.unwrap_or_default(),
-                                vec![format!("Thunderstore could not load: {error}")],
-                            )
+            let ((ts_packages, mut warnings), (hexium_packages, hexium_warning)) =
+                std::thread::scope(|scope| {
+                    let ts = scope.spawn(|| {
+                        if let Some(packages) =
+                            self.cached_thunderstore_packages(community, refresh)
+                        {
+                            (packages, Vec::new())
+                        } else {
+                            match self.catalog(community, refresh) {
+                                Ok((_, packages)) => (packages, Vec::new()),
+                                Err(error) => {
+                                    let stale = fs::read(self.thunderstore_cache_path(community))
+                                        .ok()
+                                        .and_then(|bytes| {
+                                            serde_json::from_slice::<Vec<Package>>(&bytes).ok()
+                                        })
+                                        .map(Arc::new);
+                                    (
+                                        stale.unwrap_or_default(),
+                                        vec![format!("Thunderstore could not load: {error}")],
+                                    )
+                                }
+                            }
                         }
-                    }
-                };
-            let hexium_packages = if let Some(packages) =
-                self.cached_hexium_packages(community, refresh)
-            {
-                Some(packages)
-            } else if self.hexium_has_community(community, refresh).unwrap_or(false) {
-                match self.hexium_catalog(community, refresh) {
-                    Ok((_, packages)) => Some(packages),
-                    Err(error) => {
-                        let stale = fs::read(self.hexium_cache_path(community))
-                            .ok()
-                            .and_then(|bytes| serde_json::from_slice::<Vec<Package>>(&bytes).ok())
-                            .map(Arc::new);
-                        warnings.push(format!("Hexium could not load: {error}"));
-                        stale
-                    }
-                }
-            } else {
-                None
-            };
+                    });
+                    let hx = scope.spawn(|| {
+                        if let Some(packages) = self.cached_hexium_packages(community, refresh) {
+                            (Some(packages), None)
+                        } else if self.hexium_has_community(community, refresh).unwrap_or(false) {
+                            match self.hexium_catalog(community, refresh) {
+                                Ok((_, packages)) => (Some(packages), None),
+                                Err(error) => {
+                                    let stale = fs::read(self.hexium_cache_path(community))
+                                        .ok()
+                                        .and_then(|bytes| {
+                                            serde_json::from_slice::<Vec<Package>>(&bytes).ok()
+                                        })
+                                        .map(Arc::new);
+                                    (stale, Some(format!("Hexium could not load: {error}")))
+                                }
+                            }
+                        } else {
+                            (None, None)
+                        }
+                    });
+                    (
+                        ts.join().unwrap_or_else(|_| (Arc::default(), Vec::new())),
+                        hx.join().unwrap_or((None, None)),
+                    )
+                });
+            if let Some(warning) = hexium_warning {
+                warnings.push(warning);
+            }
             let packages = match hexium_packages {
                 Some(hx) if !hx.is_empty() && !ts_packages.is_empty() => {
                     let mut combined = Vec::with_capacity(ts_packages.len() + hx.len());

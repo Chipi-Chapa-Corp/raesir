@@ -1,10 +1,90 @@
 use gpui::RenderImage;
 use image_codec::{DynamicImage, ImageFormat, Rgba, RgbaImage, imageops};
 use raesir_backend::game_sessions::{YearInReview, format_duration, format_hours};
-use std::path::Path;
+use resvg::{tiny_skia, usvg};
+use std::{
+    f32::consts::TAU,
+    fmt::Write as _,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 
-pub(crate) const CARD_WIDTH: u32 = 1200;
-pub(crate) const CARD_HEIGHT: u32 = 675;
+pub(crate) const CARD_WIDTH: u32 = 1600;
+pub(crate) const CARD_HEIGHT: u32 = 900;
+
+const FONT_STACK: &str = "'Adwaita Sans', 'Inter', 'Cantarell', 'Segoe UI', 'Noto Sans', sans-serif";
+const RAESIR_ICON_PATH: &str = "M66 20C98 20 116 29 124 46C126 50 130 50 132 46C140 29 158 20 190 20C234 20 256 44 256 96C256 125 244 139 218 139H154C149 139 147 142 147 147C147 177 162 190 192 190C208 190 217 186 227 178A19.21 19.21 0 0 1 251 208C236 220 216 228 190 228C159 228 140 219 131 202C129 198 125 198 123 202C114 219 95 228 62 228C19 228 0 206 0 165C0 123 22 102 72 102H101C106 102 108 99 108 94C108 69 94 58 66 58C51 58 42 63 32 71A19.21 19.21 0 0 1 8 41C23 29 41 20 66 20ZM100 138H72C49 138 39 146 39 164C39 182 49 191 69 191C93 191 108 178 108 152V146C108 141 105 138 100 138ZM154 103H210C216 103 218 99 218 93C217 69 206 57 187 57C167 57 153 69 149 93C148 99 150 103 154 103Z";
+const STEAM_ICON_PATH: &str = "M11.979 0C5.678 0 .511 4.86.022 11.037l6.432 2.658c.545-.371 1.203-.59 1.912-.59.063 0 .125.004.188.006l2.861-4.142V8.91c0-2.495 2.028-4.524 4.524-4.524 2.494 0 4.524 2.031 4.524 4.527s-2.03 4.525-4.524 4.525h-.105l-4.076 2.911c0 .052.004.105.004.159 0 1.875-1.515 3.396-3.39 3.396-1.635 0-3.016-1.173-3.331-2.727L.436 15.27C1.862 20.307 6.486 24 11.979 24c6.627 0 11.999-5.373 11.999-12S18.605 0 11.979 0zM7.54 18.21l-1.473-.61c.262.543.714.999 1.314 1.25 1.297.539 2.793-.076 3.332-1.375.263-.63.264-1.319.005-1.949s-.75-1.121-1.377-1.383c-.624-.26-1.29-.249-1.878-.03l1.523.63c.956.4 1.409 1.5 1.009 2.455-.397.957-1.497 1.41-2.454 1.012H7.54zm11.415-9.303c0-1.662-1.353-3.015-3.015-3.015-1.665 0-3.015 1.353-3.015 3.015 0 1.665 1.35 3.015 3.015 3.015 1.663 0 3.015-1.35 3.015-3.015zm-5.273-.005c0-1.252 1.013-2.266 2.265-2.266 1.249 0 2.266 1.014 2.266 2.266 0 1.251-1.017 2.265-2.266 2.265-1.253 0-2.265-1.014-2.265-2.265z";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardTheme {
+    Raesir,
+    Steam,
+}
+
+impl CardTheme {
+    fn accent_hex(self) -> &'static str {
+        match self {
+            Self::Raesir => "#d88876",
+            Self::Steam => "#66c0f4",
+        }
+    }
+
+    fn accent_hi_hex(self) -> &'static str {
+        match self {
+            Self::Raesir => "#eaa68a",
+            Self::Steam => "#8cd2fb",
+        }
+    }
+
+    fn accent_rgb(self) -> [f32; 3] {
+        match self {
+            Self::Raesir => [216., 136., 118.],
+            Self::Steam => [102., 192., 244.],
+        }
+    }
+
+    fn ink_rgb(self) -> [f32; 3] {
+        match self {
+            Self::Raesir => [10., 12., 13.],
+            Self::Steam => [8., 13., 20.],
+        }
+    }
+
+    fn palette(self) -> [&'static str; 5] {
+        match self {
+            Self::Raesir => ["#d88876", "#66c0f4", "#89d6b3", "#e8c47a", "#a89cf0"],
+            Self::Steam => ["#66c0f4", "#d88876", "#89d6b3", "#e8c47a", "#a89cf0"],
+        }
+    }
+
+    fn brand_title(self) -> &'static str {
+        match self {
+            Self::Raesir => "Year in review",
+            Self::Steam => "Steam Replay",
+        }
+    }
+
+    fn footer_signature(self, year: i32) -> String {
+        match self {
+            Self::Raesir => format!("Raesir  ·  {year}"),
+            Self::Steam => format!("Steam Replay {year}  ·  Raesir"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CardDonutSlice {
+    pub label: String,
+    pub share_pct: f32,
+}
+
+pub(crate) struct ShareCardInput<'a> {
+    pub review: &'a YearInReview,
+    pub theme: CardTheme,
+    pub covers: &'a [RgbaImage],
+    pub donut_slices: &'a [CardDonutSlice],
+}
 
 pub(crate) fn extract_rgba(image: &RenderImage) -> Option<RgbaImage> {
     let size = image.size(0);
@@ -15,277 +95,656 @@ pub(crate) fn extract_rgba(image: &RenderImage) -> Option<RgbaImage> {
     RgbaImage::from_raw(size.width.0 as u32, size.height.0 as u32, bytes)
 }
 
-pub(crate) fn render_share_card(review: &YearInReview, cover: Option<&RgbaImage>) -> RgbaImage {
-    let mut canvas = build_background(cover);
+fn font_database() -> Arc<usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    })
+    .clone()
+}
 
-    let panel_x = 48;
-    let panel_y = 44;
-    let panel_w = CARD_WIDTH - 96;
-    let panel_h = CARD_HEIGHT - 88;
-    fill_rounded_rect(
-        &mut canvas,
-        panel_x,
-        panel_y,
-        panel_w,
-        panel_h,
-        28,
-        Rgba([24, 24, 24, 212]),
-    );
-    stroke_rounded_rect(
-        &mut canvas,
-        panel_x,
-        panel_y,
-        panel_w,
-        panel_h,
-        28,
-        Rgba([255, 255, 255, 38]),
-    );
+pub(crate) fn render_styled_share_card(input: &ShareCardInput<'_>) -> RgbaImage {
+    let mut canvas = build_background(input.covers.first(), input.theme);
 
-    let has_cover = cover.is_some();
-    let content_x = panel_x + 48;
-    let content_w = if has_cover {
-        panel_w - 96 - 236
-    } else {
-        panel_w - 96
-    };
+    let backdrop_svg = build_backdrop_svg(input.review.year, input.theme);
+    composite_svg(&mut canvas, &backdrop_svg);
 
-    if let Some(cover_img) = cover {
-        let thumb_w = 204;
-        let thumb_h = 306;
-        let thumb_x = panel_x + panel_w - 48 - thumb_w;
-        let thumb_y = panel_y + 52;
-        fill_rounded_rect(
-            &mut canvas,
-            thumb_x - 4,
-            thumb_y + 8,
-            thumb_w + 8,
-            thumb_h + 8,
-            18,
-            Rgba([0, 0, 0, 110]),
-        );
-        let resized = DynamicImage::ImageRgba8(cover_img.clone())
-            .resize_to_fill(thumb_w, thumb_h, imageops::FilterType::Lanczos3)
-            .into_rgba8();
-        blit_rounded(&mut canvas, &resized, thumb_x, thumb_y, 16);
-        stroke_rounded_rect(
-            &mut canvas,
-            thumb_x,
-            thumb_y,
-            thumb_w,
-            thumb_h,
-            16,
-            Rgba([255, 255, 255, 52]),
-        );
-    }
+    draw_poster_fan(&mut canvas, input.covers);
 
-    draw_text(
-        &mut canvas,
-        content_x,
-        panel_y + 44,
-        2,
-        Rgba([200, 210, 205, 255]),
-        &format!("RAESIR - {} YEAR IN REVIEW", review.year),
-    );
-
-    let hero = format_hours(review.total_seconds).to_ascii_uppercase();
-    draw_text(
-        &mut canvas,
-        content_x,
-        panel_y + 82,
-        6,
-        Rgba([240, 248, 243, 255]),
-        &hero,
-    );
-
-    let summary_line = format!(
-        "{} SESSIONS  |  {} GAMES  |  {} ACTIVE DAYS  |  {}D STREAK",
-        review.session_count,
-        review.unique_games,
-        review.active_days,
-        review.longest_streak_days
-    );
-    draw_text(
-        &mut canvas,
-        content_x,
-        panel_y + 148,
-        2,
-        Rgba([170, 189, 180, 255]),
-        &summary_line,
-    );
-
-    let mut y = panel_y + 206;
-    draw_text(
-        &mut canvas,
-        content_x,
-        y,
-        2,
-        Rgba([200, 218, 209, 255]),
-        "TOP GAMES",
-    );
-    y += 30;
-
-    let max_secs = review
-        .top_games
-        .first()
-        .map_or(1, |g| g.total_seconds.max(1));
-    let bar_w = content_w.saturating_sub(24);
-    for (idx, game) in review.top_games.iter().take(5).enumerate() {
-        let title = truncate_ascii(&game.title, 34);
-        let dur = format_duration(game.total_seconds).to_ascii_uppercase();
-        let label = format!("{}. {}", idx + 1, title);
-        draw_text(
-            &mut canvas,
-            content_x,
-            y,
-            2,
-            Rgba([240, 248, 243, 255]),
-            &label,
-        );
-        let dur_w = measure_text(&dur, 2);
-        let dur_x = content_x + bar_w.saturating_sub(dur_w);
-        draw_text(
-            &mut canvas,
-            dur_x,
-            y,
-            2,
-            Rgba([240, 248, 243, 255]),
-            &dur,
-        );
-        y += 22;
-        fill_rounded_rect(&mut canvas, content_x, y, bar_w, 12, 6, Rgba([255, 255, 255, 24]));
-        let fill_w = ((game.total_seconds as f32 / max_secs as f32) * bar_w as f32)
-            .round()
-            .clamp(12., bar_w as f32) as u32;
-        fill_rounded_rect(
-            &mut canvas,
-            content_x,
-            y,
-            fill_w,
-            12,
-            6,
-            if idx == 0 {
-                Rgba([240, 248, 243, 255])
-            } else {
-                Rgba([180, 192, 186, 220])
-            },
-        );
-        y += 30;
-    }
-
-    if review.top_games.is_empty() {
-        draw_text(
-            &mut canvas,
-            content_x,
-            y + 8,
-            2,
-            Rgba([170, 189, 180, 255]),
-            "NO SESSIONS RECORDED THIS YEAR YET",
-        );
-    }
-
-    let footer_y = panel_y + panel_h - 68;
-    if let Some(target) = review.goal_target {
-        let goal_text = format!(
-            "{} BEATEN GOAL: {} / {}",
-            review.year, review.beaten_count, target
-        );
-        draw_text(
-            &mut canvas,
-            content_x,
-            footer_y,
-            2,
-            Rgba([200, 218, 209, 255]),
-            &goal_text,
-        );
-        let progress_y = footer_y + 24;
-        fill_rounded_rect(
-            &mut canvas,
-            content_x,
-            progress_y,
-            panel_w - 96,
-            10,
-            5,
-            Rgba([255, 255, 255, 24]),
-        );
-        let pct = (review.beaten_count as f32 / target.max(1) as f32).clamp(0., 1.);
-        let fill_w = (pct * (panel_w - 96) as f32).round() as u32;
-        if fill_w > 0 {
-            fill_rounded_rect(
-                &mut canvas,
-                content_x,
-                progress_y,
-                fill_w.max(10),
-                10,
-                5,
-                Rgba([240, 248, 243, 255]),
-            );
-        }
-    } else if let Some((month, secs)) = &review.peak_month {
-        let footer = format!(
-            "PEAK MONTH: {} ({})  |  {}",
-            month.to_ascii_uppercase(),
-            format_duration(*secs).to_ascii_uppercase(),
-            review.time_of_day_label.to_ascii_uppercase()
-        );
-        draw_text(
-            &mut canvas,
-            content_x,
-            footer_y + 12,
-            2,
-            Rgba([170, 189, 180, 255]),
-            &footer,
-        );
-    }
+    let foreground_svg = build_foreground_svg(input);
+    composite_svg(&mut canvas, &foreground_svg);
 
     canvas
 }
 
-pub(crate) fn save_share_card(
+pub(crate) fn save_styled_share_card(
     path: &Path,
-    review: &YearInReview,
-    cover: Option<&RgbaImage>,
+    input: &ShareCardInput<'_>,
 ) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let image = render_share_card(review, cover);
+    let image = render_styled_share_card(input);
     image
         .save_with_format(path, ImageFormat::Png)
         .map_err(|e| format!("Could not save share card: {e}"))
 }
 
-fn build_background(cover: Option<&RgbaImage>) -> RgbaImage {
+#[cfg(test)]
+pub(crate) fn render_share_card(review: &YearInReview, cover: Option<&RgbaImage>) -> RgbaImage {
+    let covers: Vec<RgbaImage> = cover.cloned().into_iter().collect();
+    let slices: Vec<CardDonutSlice> = review
+        .store_breakdown
+        .iter()
+        .map(|s| CardDonutSlice {
+            label: s.name.clone(),
+            share_pct: s.share_pct,
+        })
+        .collect();
+    render_styled_share_card(&ShareCardInput {
+        review,
+        theme: CardTheme::Raesir,
+        covers: &covers,
+        donut_slices: &slices,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn save_share_card(
+    path: &Path,
+    review: &YearInReview,
+    cover: Option<&RgbaImage>,
+) -> Result<(), String> {
+    let covers: Vec<RgbaImage> = cover.cloned().into_iter().collect();
+    let slices: Vec<CardDonutSlice> = review
+        .store_breakdown
+        .iter()
+        .map(|s| CardDonutSlice {
+            label: s.name.clone(),
+            share_pct: s.share_pct,
+        })
+        .collect();
+    save_styled_share_card(
+        path,
+        &ShareCardInput {
+            review,
+            theme: CardTheme::Raesir,
+            covers: &covers,
+            donut_slices: &slices,
+        },
+    )
+}
+
+fn build_background(cover: Option<&RgbaImage>, theme: CardTheme) -> RgbaImage {
+    let ink = theme.ink_rgb();
+    let accent = theme.accent_rgb();
     let mut bg = if let Some(cover) = cover {
         let small = DynamicImage::ImageRgba8(cover.clone())
             .resize_to_fill(160, 90, imageops::FilterType::Triangle)
             .into_rgba8();
-        let blurred = imageops::fast_blur(&small, 12.);
+        let blurred = imageops::fast_blur(&small, 11.);
         DynamicImage::ImageRgba8(blurred)
-            .resize_exact(CARD_WIDTH, CARD_HEIGHT, imageops::FilterType::Triangle)
+            .resize_exact(CARD_WIDTH, CARD_HEIGHT, imageops::FilterType::CatmullRom)
             .into_rgba8()
     } else {
         RgbaImage::from_fn(CARD_WIDTH, CARD_HEIGHT, |x, y| {
             let fx = x as f32 / CARD_WIDTH as f32;
             let fy = y as f32 / CARD_HEIGHT as f32;
-            let r = (14. + 22. * (1. - fx) * (1. - fy)) as u8;
-            let g = (28. + 46. * (1. - fx) * (1. - fy * 0.6)) as u8;
-            let b = (24. + 32. * (1. - fy)) as u8;
+            let glow = ((1. - ((fx - 0.78).powi(2) + (fy - 0.32).powi(2)).sqrt() * 1.15).max(0.))
+                .powi(2);
+            let r = (ink[0] + accent[0] * 0.22 * glow).clamp(0., 255.) as u8;
+            let g = (ink[1] + accent[1] * 0.22 * glow).clamp(0., 255.) as u8;
+            let b = (ink[2] + accent[2] * 0.22 * glow).clamp(0., 255.) as u8;
             Rgba([r, g, b, 255])
         })
     };
 
     for y in 0..CARD_HEIGHT {
-        let t = y as f32 / CARD_HEIGHT as f32;
-        let alpha = (0.35 + 0.42 * t).clamp(0., 0.85);
+        let fy = y as f32 / CARD_HEIGHT as f32;
         for x in 0..CARD_WIDTH {
+            let fx = x as f32 / CARD_WIDTH as f32;
+            let left_weight = (1. - ((fx - 0.12) / 0.85).clamp(0., 1.)).powf(1.35);
+            let bottom_weight = ((fy - 0.38) / 0.62).clamp(0., 1.).powf(1.4);
+            let scrim = (0.50 + 0.38 * left_weight + 0.34 * bottom_weight).clamp(0.46, 0.93);
+
+            let dx = (fx - 0.74) * 1.35;
+            let dy = fy - 0.38;
+            let halo = (1. - (dx * dx + dy * dy).sqrt() * 1.45).max(0.).powi(2) * 0.14;
+
+            let hash = x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263);
+            let hash = (hash ^ (hash >> 13)).wrapping_mul(1_274_126_177);
+            let grain = (((hash >> 24) & 7) as f32 - 3.5) * 0.75;
+
             let p = bg.get_pixel_mut(x, y);
-            p.0[0] = ((p.0[0] as f32) * (1. - alpha) + 8. * alpha) as u8;
-            p.0[1] = ((p.0[1] as f32) * (1. - alpha) + 13. * alpha) as u8;
-            p.0[2] = ((p.0[2] as f32) * (1. - alpha) + 10. * alpha) as u8;
+            for c in 0..3 {
+                let base = p.0[c] as f32 * (1. - scrim) + ink[c] * scrim;
+                let lit = base * (1. - halo) + accent[c] * halo + grain;
+                p.0[c] = lit.clamp(0., 255.) as u8;
+            }
             p.0[3] = 255;
         }
     }
     bg
+}
+
+fn build_backdrop_svg(year: i32, theme: CardTheme) -> String {
+    let accent = theme.accent_hex();
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{CARD_WIDTH}" height="{CARD_HEIGHT}" viewBox="0 0 {CARD_WIDTH} {CARD_HEIGHT}">
+  <defs>
+    <radialGradient id="spot" cx="76%" cy="36%" r="44%">
+      <stop offset="0%" stop-color="{accent}" stop-opacity="0.22"/>
+      <stop offset="62%" stop-color="{accent}" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="{accent}" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="{CARD_WIDTH}" height="{CARD_HEIGHT}" fill="url(#spot)"/>
+  <text x="1556" y="236" text-anchor="end" font-family="{FONT_STACK}" font-size="252" font-weight="800" letter-spacing="-10" fill="#ffffff" fill-opacity="0.055">{year}</text>
+</svg>"##
+    )
+}
+
+fn draw_poster_fan(canvas: &mut RgbaImage, covers: &[RgbaImage]) {
+    if covers.is_empty() {
+        return;
+    }
+    let slots: [(usize, u32, u32, u32, u32, u32, f32, u32); 3] = [
+        (2, 1326, 248, 210, 315, 18, 0.74, 24),
+        (1, 1146, 194, 256, 384, 20, 0.90, 34),
+        (0, 944, 134, 318, 477, 24, 1.00, 48),
+    ];
+    for (idx, x, y, w, h, radius, opacity, shadow_blur) in slots {
+        let Some(cover) = covers.get(idx) else {
+            continue;
+        };
+        draw_soft_shadow(canvas, x, y + 18, w, h, radius, shadow_blur, opacity * 0.58);
+        let resized = DynamicImage::ImageRgba8(cover.clone())
+            .resize_to_fill(w, h, imageops::FilterType::Lanczos3)
+            .into_rgba8();
+        blit_rounded_alpha(canvas, &resized, x, y, radius, opacity);
+        stroke_rounded_rect(
+            canvas,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            Rgba([255, 255, 255, (opacity * 46.) as u8]),
+        );
+    }
+}
+
+fn draw_soft_shadow(
+    canvas: &mut RgbaImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    radius: u32,
+    spread: u32,
+    strength: f32,
+) {
+    let layers = 7u32;
+    for step in (0..layers).rev() {
+        let pad = (step + 1) * spread / layers;
+        let frac = 1. - (step as f32 / layers as f32);
+        let alpha = (strength * frac * frac * 54.).clamp(2., 90.) as u8;
+        let sx = x.saturating_sub(pad);
+        let sy = y.saturating_sub(pad / 2);
+        let sw = (w + pad * 2).min(CARD_WIDTH.saturating_sub(sx));
+        let sh = (h + pad * 2).min(CARD_HEIGHT.saturating_sub(sy));
+        fill_rounded_rect(canvas, sx, sy, sw, sh, radius + pad / 2, Rgba([0, 0, 0, alpha]));
+    }
+}
+
+fn build_foreground_svg(input: &ShareCardInput<'_>) -> String {
+    let review = input.review;
+    let theme = input.theme;
+    let accent = theme.accent_hex();
+    let accent_hi = theme.accent_hi_hex();
+    let palette = theme.palette();
+
+    let mut svg = String::with_capacity(12_000);
+    let _ = write!(
+        svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{CARD_WIDTH}" height="{CARD_HEIGHT}" viewBox="0 0 {CARD_WIDTH} {CARD_HEIGHT}">
+  <defs>
+    <linearGradient id="brand-coral" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#eaa68a"/>
+      <stop offset="55%" stop-color="#d77f6b"/>
+      <stop offset="100%" stop-color="#b75b57"/>
+    </linearGradient>
+    <linearGradient id="brand-steam" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#8cd2fb"/>
+      <stop offset="100%" stop-color="#4093cc"/>
+    </linearGradient>
+  </defs>
+"##
+    );
+
+    match theme {
+        CardTheme::Raesir => {
+            let _ = write!(
+                svg,
+                r##"  <g transform="translate(76 52)">
+    <rect width="38" height="38" rx="10" fill="url(#brand-coral)"/>
+    <g transform="translate(5.5 5.8) scale(0.105)">
+      <path fill="#fff7f0" fill-rule="evenodd" d="{RAESIR_ICON_PATH}"/>
+    </g>
+  </g>
+"##
+            );
+        }
+        CardTheme::Steam => {
+            let _ = write!(
+                svg,
+                r##"  <g transform="translate(76 52) scale(1.583)">
+    <path fill="url(#brand-steam)" d="{STEAM_ICON_PATH}"/>
+  </g>
+"##
+            );
+        }
+    }
+
+    let _ = write!(
+        svg,
+        r##"  <text x="128" y="79" font-family="{FONT_STACK}" font-size="23" font-weight="700" fill="#eef4f2">{brand}</text>
+  <text x="{year_x}" y="79" font-family="{FONT_STACK}" font-size="23" font-weight="700" fill="{accent_hi}">{year}</text>
+"##,
+        brand = escape_xml(theme.brand_title()),
+        year_x = match theme {
+            CardTheme::Raesir => 298,
+            CardTheme::Steam => 286,
+        },
+        year = review.year,
+    );
+
+    let hero = format_hours(review.total_seconds);
+    let _ = write!(
+        svg,
+        r##"  <text x="74" y="232" font-family="{FONT_STACK}" font-size="136" font-weight="800" letter-spacing="-4.5" fill="#f5f8f6">{hero}</text>
+"##,
+        hero = escape_xml(&hero),
+    );
+
+    let mut kpis: Vec<(String, &str, &str)> = Vec::new();
+    if review.session_count > 0 {
+        kpis.push((review.session_count.to_string(), "Sessions", "#f3f7f5"));
+    }
+    if review.unique_games > 0 {
+        kpis.push((review.unique_games.to_string(), "Games", "#f3f7f5"));
+    }
+    if review.longest_streak_days > 0 {
+        kpis.push((
+            format!("{}d", review.longest_streak_days),
+            "Streak",
+            if review.achievements_unlocked == 0 {
+                accent_hi
+            } else {
+                "#f3f7f5"
+            },
+        ));
+    }
+    if review.achievements_unlocked > 0 {
+        kpis.push((
+            review.achievements_unlocked.to_string(),
+            "Achievements",
+            accent_hi,
+        ));
+    } else if review.active_days > 0 && kpis.len() < 4 {
+        kpis.push((review.active_days.to_string(), "Active days", "#f3f7f5"));
+    }
+    kpis.truncate(4);
+
+    let mut kx = 76.0f32;
+    for (val, label, color) in &kpis {
+        let _ = write!(
+            svg,
+            r##"  <text x="{kx:.1}" y="314" font-family="{FONT_STACK}" font-size="44" font-weight="800" fill="{color}">{val}</text>
+  <text x="{kx:.1}" y="342" font-family="{FONT_STACK}" font-size="17" font-weight="500" fill="#9fb0b8">{label}</text>
+"##,
+            val = escape_xml(val),
+            label = escape_xml(label),
+        );
+        let col_step = (val.len().max(label.len()) as f32 * 13.5).clamp(152., 210.);
+        kx += col_step;
+    }
+
+    let max_month_secs = review
+        .monthly_buckets
+        .iter()
+        .map(|b| b.seconds)
+        .max()
+        .unwrap_or(0);
+    let has_skyline = review.monthly_buckets.len() == 12 && max_month_secs > 0;
+    if has_skyline {
+        let _ = write!(
+            svg,
+            r##"  <text x="76" y="396" font-family="{FONT_STACK}" font-size="17" font-weight="600" fill="#9fb0b8">Playtime rhythm</text>
+"##
+        );
+        if let Some((month, secs)) = &review.peak_month {
+            let peak_text = format!("Peak {month} · {}", format_duration(*secs));
+            let _ = write!(
+                svg,
+                r##"  <text x="858" y="396" text-anchor="end" font-family="{FONT_STACK}" font-size="17" font-weight="600" fill="{accent_hi}">{peak}</text>
+"##,
+                peak = escape_xml(&peak_text),
+            );
+        }
+
+        let bar_area_x = 76.0f32;
+        let bar_area_w = 782.0f32;
+        let gap = 14.0f32;
+        let bar_w = (bar_area_w - gap * 11.) / 12.;
+        let base_y = 516.0f32;
+        let max_bar_h = 84.0f32;
+
+        for (i, b) in review.monthly_buckets.iter().enumerate() {
+            let bx = bar_area_x + i as f32 * (bar_w + gap);
+            let cx = bx + bar_w * 0.5;
+            let is_peak = b.seconds == max_month_secs;
+            if b.seconds == 0 {
+                let _ = write!(
+                    svg,
+                    r##"  <rect x="{bx:.1}" y="{y:.1}" width="{bar_w:.1}" height="4" rx="2" fill="#ffffff" fill-opacity="0.10"/>
+"##,
+                    y = base_y - 4.,
+                );
+            } else {
+                let h = ((b.seconds as f32 / max_month_secs as f32) * max_bar_h).max(10.);
+                let by = base_y - h;
+                let fill_op = if is_peak { "1.0" } else { "0.36" };
+                let _ = write!(
+                    svg,
+                    r##"  <rect x="{bx:.1}" y="{by:.1}" width="{bar_w:.1}" height="{h:.1}" rx="8" fill="{accent}" fill-opacity="{fill_op}"/>
+"##
+                );
+                if is_peak {
+                    let peak_dur = format_duration(b.seconds);
+                    let _ = write!(
+                        svg,
+                        r##"  <text x="{cx:.1}" y="{ty:.1}" text-anchor="middle" font-family="{FONT_STACK}" font-size="14" font-weight="700" fill="{accent_hi}">{peak_dur}</text>
+"##,
+                        ty = by - 8.,
+                        peak_dur = escape_xml(&peak_dur),
+                    );
+                }
+            }
+            let lbl_color = if is_peak { "#f4f7f5" } else { "#8d9ea8" };
+            let lbl_weight = if is_peak { "700" } else { "500" };
+            let _ = write!(
+                svg,
+                r##"  <text x="{cx:.1}" y="539" text-anchor="middle" font-family="{FONT_STACK}" font-size="14" font-weight="{lbl_weight}" fill="{lbl_color}">{lbl}</text>
+"##,
+                lbl = escape_xml(&b.label),
+            );
+        }
+    }
+
+    let has_donut = !input.donut_slices.is_empty();
+    let list_top_y = if has_skyline { 588.0f32 } else { 420.0f32 };
+    let list_w = if has_donut { 508.0f32 } else { 782.0f32 };
+
+    let max_game_secs = review
+        .top_games
+        .first()
+        .map_or(1, |g| g.total_seconds.max(1));
+
+    if review.top_games.is_empty() {
+        let _ = write!(
+            svg,
+            r##"  <text x="76" y="{y:.1}" font-family="{FONT_STACK}" font-size="22" font-weight="500" fill="#8ea0aa">No recorded playtime for {year} yet.</text>
+"##,
+            y = list_top_y + 32.,
+            year = review.year,
+        );
+    } else {
+        for (idx, game) in review.top_games.iter().take(5).enumerate() {
+            let ry = list_top_y + idx as f32 * 51.;
+            let bar_color = if idx == 0 {
+                palette[0]
+            } else if idx == 1 {
+                palette[1]
+            } else {
+                "#a8bac4"
+            };
+            let rank_color = if idx == 0 {
+                accent_hi
+            } else if idx == 1 {
+                palette[1]
+            } else {
+                "#8ea0aa"
+            };
+            let title = truncate_chars(&game.title, if has_donut { 26 } else { 44 });
+            let dur = format_duration(game.total_seconds);
+            let fill_w = ((game.total_seconds as f32 / max_game_secs as f32) * list_w)
+                .clamp(12., list_w);
+            let _ = write!(
+                svg,
+                r##"  <text x="76" y="{ry:.1}" font-family="{FONT_STACK}" font-size="18" font-weight="700" fill="{rank_color}">#{rank}</text>
+  <text x="112" y="{ry:.1}" font-family="{FONT_STACK}" font-size="20" font-weight="600" fill="#f2f6f4">{title}</text>
+  <text x="{end_x:.1}" y="{ry:.1}" text-anchor="end" font-family="{FONT_STACK}" font-size="18" font-weight="600" fill="#c6d3da">{dur}</text>
+  <rect x="76" y="{by:.1}" width="{list_w:.1}" height="7" rx="3.5" fill="#ffffff" fill-opacity="0.10"/>
+  <rect x="76" y="{by:.1}" width="{fill_w:.1}" height="7" rx="3.5" fill="{bar_color}"/>
+"##,
+                rank = idx + 1,
+                title = escape_xml(&title),
+                end_x = 76. + list_w,
+                dur = escape_xml(&dur),
+                by = ry + 11.,
+            );
+        }
+    }
+
+    if has_donut {
+        let dcx = 740.0f32;
+        let dcy = list_top_y + 78.;
+        let r_out = 72.0f32;
+        let r_in = 51.0f32;
+        let total_pct: f32 = input
+            .donut_slices
+            .iter()
+            .map(|s| s.share_pct.max(0.))
+            .sum::<f32>()
+            .max(1.);
+        let _ = write!(
+            svg,
+            r##"  <circle cx="{dcx:.1}" cy="{dcy:.1}" r="{rmid:.1}" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="{sw:.1}"/>
+"##,
+            rmid = (r_out + r_in) * 0.5,
+            sw = r_out - r_in,
+        );
+
+        let gap = if input.donut_slices.len() > 1 { 0.06 } else { 0. };
+        let mut angle = -TAU * 0.25;
+        for (i, slice) in input.donut_slices.iter().take(4).enumerate() {
+            let frac = (slice.share_pct.max(0.) / total_pct).clamp(0., 1.);
+            let sweep = (frac * TAU - gap).max(0.);
+            if sweep > 0.02 {
+                let color = palette[i % palette.len()];
+                if sweep >= TAU - 0.02 {
+                    let _ = write!(
+                        svg,
+                        r##"  <circle cx="{dcx:.1}" cy="{dcy:.1}" r="{rmid:.1}" fill="none" stroke="{color}" stroke-width="{sw:.1}"/>
+"##,
+                        rmid = (r_out + r_in) * 0.5,
+                        sw = r_out - r_in,
+                    );
+                } else {
+                    let path = svg_arc_ring(dcx, dcy, r_in, r_out, angle, angle + sweep);
+                    let _ = write!(svg, r##"  <path d="{path}" fill="{color}"/>"##);
+                    svg.push('\n');
+                }
+            }
+            angle += frac * TAU;
+        }
+
+        if let Some(top_slice) = input.donut_slices.first() {
+            let pct_label = format!("{:.0}%", top_slice.share_pct.round());
+            let name_label = truncate_chars(&top_slice.label, 11);
+            let _ = write!(
+                svg,
+                r##"  <text x="{dcx:.1}" y="{py:.1}" text-anchor="middle" font-family="{FONT_STACK}" font-size="31" font-weight="800" fill="#f5f8f6">{pct_label}</text>
+  <text x="{dcx:.1}" y="{ly:.1}" text-anchor="middle" font-family="{FONT_STACK}" font-size="14" font-weight="600" fill="#a2b4bd">{name_label}</text>
+"##,
+                py = dcy + 6.,
+                ly = dcy + 27.,
+                pct_label = escape_xml(&pct_label),
+                name_label = escape_xml(&name_label),
+            );
+        }
+
+        for (i, slice) in input.donut_slices.iter().take(3).enumerate() {
+            let ly = dcy + r_out + 30. + i as f32 * 27.;
+            let color = palette[i % palette.len()];
+            let label = truncate_chars(&slice.label, 14);
+            let pct = format!("{:.0}%", slice.share_pct.round());
+            let _ = write!(
+                svg,
+                r##"  <circle cx="{dot_x:.1}" cy="{dot_y:.1}" r="5" fill="{color}"/>
+  <text x="{tx:.1}" y="{ly:.1}" font-family="{FONT_STACK}" font-size="16" font-weight="600" fill="#e6eff2">{label}</text>
+  <text x="{rx:.1}" y="{ly:.1}" text-anchor="end" font-family="{FONT_STACK}" font-size="16" font-weight="600" fill="#9eb0b9">{pct}</text>
+"##,
+                dot_x = dcx - 88.,
+                dot_y = ly - 5.,
+                tx = dcx - 75.,
+                rx = dcx + 96.,
+                label = escape_xml(&label),
+                pct = escape_xml(&pct),
+            );
+        }
+    }
+
+    if let Some(top) = review.top_game.as_ref().or_else(|| review.top_games.first()) {
+        let title_size = if top.title.chars().count() > 20 {
+            30
+        } else if top.title.chars().count() > 14 {
+            36
+        } else {
+            42
+        };
+        let top_title = truncate_chars(&top.title, 28);
+        let share_pct = (top.share * 100.).round() as u32;
+        let sub = if share_pct > 0 {
+            format!(
+                "{}  ·  {}% of {}",
+                format_hours(top.total_seconds),
+                share_pct,
+                review.year
+            )
+        } else {
+            format_hours(top.total_seconds)
+        };
+        let _ = write!(
+            svg,
+            r##"  <text x="944" y="666" font-family="{FONT_STACK}" font-size="17" font-weight="700" fill="{accent_hi}">#1 in {year}</text>
+  <text x="944" y="716" font-family="{FONT_STACK}" font-size="{title_size}" font-weight="800" letter-spacing="-1" fill="#f5f8f6">{top_title}</text>
+  <text x="944" y="752" font-family="{FONT_STACK}" font-size="20" font-weight="500" fill="#b4c4cd">{sub}</text>
+"##,
+            year = review.year,
+            top_title = escape_xml(&top_title),
+            sub = escape_xml(&sub),
+        );
+    }
+
+    if let Some(target) = review.goal_target {
+        let pct = (review.beaten_count as f32 / target.max(1) as f32).clamp(0., 1.);
+        let bar_w = 310.0f32;
+        let fill_w = (pct * bar_w).clamp(0., bar_w);
+        let _ = write!(
+            svg,
+            r##"  <text x="944" y="810" font-family="{FONT_STACK}" font-size="16" font-weight="600" fill="#a2b4bd">{year} goal</text>
+  <text x="1254" y="810" text-anchor="end" font-family="{FONT_STACK}" font-size="16" font-weight="700" fill="#eef4f2">{beaten} / {target}</text>
+  <rect x="944" y="822" width="{bar_w:.1}" height="8" rx="4" fill="#ffffff" fill-opacity="0.12"/>
+  <rect x="944" y="822" width="{fill_w:.1}" height="8" rx="4" fill="{accent}"/>
+"##,
+            year = review.year,
+            beaten = review.beaten_count,
+        );
+    }
+
+    let _ = write!(
+        svg,
+        r##"  <text x="1536" y="846" text-anchor="end" font-family="{FONT_STACK}" font-size="16" font-weight="600" fill="#ffffff" fill-opacity="0.44">{sig}</text>
+</svg>"##,
+        sig = escape_xml(&theme.footer_signature(review.year)),
+    );
+
+    svg
+}
+
+fn svg_arc_ring(cx: f32, cy: f32, r_in: f32, r_out: f32, a0: f32, a1: f32) -> String {
+    let x0_out = cx + r_out * a0.cos();
+    let y0_out = cy + r_out * a0.sin();
+    let x1_out = cx + r_out * a1.cos();
+    let y1_out = cy + r_out * a1.sin();
+    let x1_in = cx + r_in * a1.cos();
+    let y1_in = cy + r_in * a1.sin();
+    let x0_in = cx + r_in * a0.cos();
+    let y0_in = cy + r_in * a0.sin();
+    let large = if (a1 - a0).abs() > std::f32::consts::PI {
+        1
+    } else {
+        0
+    };
+    format!(
+        "M {x0_out:.2} {y0_out:.2} A {r_out:.2} {r_out:.2} 0 {large} 1 {x1_out:.2} {y1_out:.2} L {x1_in:.2} {y1_in:.2} A {r_in:.2} {r_in:.2} 0 {large} 0 {x0_in:.2} {y0_in:.2} Z"
+    )
+}
+
+fn composite_svg(canvas: &mut RgbaImage, svg: &str) {
+    let options = usvg::Options {
+        fontdb: font_database(),
+        ..Default::default()
+    };
+    let Ok(tree) = usvg::Tree::from_str(svg, &options) else {
+        return;
+    };
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(CARD_WIDTH, CARD_HEIGHT) else {
+        return;
+    };
+    resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+    let src = pixmap.data();
+    for (idx, dst) in canvas.pixels_mut().enumerate() {
+        let base = idx * 4;
+        let sa = src[base + 3];
+        if sa == 0 {
+            continue;
+        }
+        let inv = 1. - (sa as f32 / 255.);
+        dst.0[0] = (src[base] as f32 + dst.0[0] as f32 * inv).clamp(0., 255.) as u8;
+        dst.0[1] = (src[base + 1] as f32 + dst.0[1] as f32 * inv).clamp(0., 255.) as u8;
+        dst.0[2] = (src[base + 2] as f32 + dst.0[2] as f32 * inv).clamp(0., 255.) as u8;
+        dst.0[3] = 255;
+    }
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
 }
 
 fn blend_pixel(dst: &mut Rgba<u8>, src: Rgba<u8>) {
@@ -297,252 +756,222 @@ fn blend_pixel(dst: &mut Rgba<u8>, src: Rgba<u8>) {
     dst.0[3] = 255;
 }
 
-fn inside_rounded_rect(x: u32, y: u32, rx: u32, ry: u32, rw: u32, rh: u32, radius: u32) -> bool {
-    if x < rx || y < ry || x >= rx + rw || y >= ry + rh {
-        return false;
-    }
-    let r = radius.min(rw / 2).min(rh / 2) as i64;
-    let lx = (x - rx) as i64;
-    let ly = (y - ry) as i64;
-    let w = rw as i64;
-    let h = rh as i64;
-    let cx = if lx < r {
-        r - lx
-    } else if lx >= w - r {
-        lx - (w - r - 1)
-    } else {
-        0
-    };
-    let cy = if ly < r {
-        r - ly
-    } else if ly >= h - r {
-        ly - (h - r - 1)
-    } else {
-        0
-    };
-    cx * cx + cy * cy <= r * r
+fn inside_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> bool {
+    let r = r.min(w * 0.5).min(h * 0.5);
+    let dx = (r - x).max(0.).max(x - (w - r));
+    let dy = (r - y).max(0.).max(y - (h - r));
+    dx * dx + dy * dy <= r * r
 }
 
 fn fill_rounded_rect(
-    img: &mut RgbaImage,
-    rx: u32,
-    ry: u32,
-    rw: u32,
-    rh: u32,
+    canvas: &mut RgbaImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
     radius: u32,
     color: Rgba<u8>,
 ) {
-    let x_end = (rx + rw).min(img.width());
-    let y_end = (ry + rh).min(img.height());
-    for y in ry..y_end {
-        for x in rx..x_end {
-            if inside_rounded_rect(x, y, rx, ry, rw, rh, radius) {
-                blend_pixel(img.get_pixel_mut(x, y), color);
+    let wf = w as f32;
+    let hf = h as f32;
+    let rf = radius as f32;
+    for ly in 0..h {
+        let py = y + ly;
+        if py >= canvas.height() {
+            break;
+        }
+        for lx in 0..w {
+            let px = x + lx;
+            if px >= canvas.width() {
+                break;
+            }
+            if inside_rounded_rect(lx as f32 + 0.5, ly as f32 + 0.5, wf, hf, rf) {
+                blend_pixel(canvas.get_pixel_mut(px, py), color);
             }
         }
     }
 }
 
 fn stroke_rounded_rect(
-    img: &mut RgbaImage,
-    rx: u32,
-    ry: u32,
-    rw: u32,
-    rh: u32,
+    canvas: &mut RgbaImage,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
     radius: u32,
     color: Rgba<u8>,
 ) {
-    let x_end = (rx + rw).min(img.width());
-    let y_end = (ry + rh).min(img.height());
-    for y in ry..y_end {
-        for x in rx..x_end {
-            if inside_rounded_rect(x, y, rx, ry, rw, rh, radius)
-                && !inside_rounded_rect(
-                    x,
-                    y,
-                    rx + 1,
-                    ry + 1,
-                    rw.saturating_sub(2),
-                    rh.saturating_sub(2),
-                    radius.saturating_sub(1),
-                )
+    let wf = w as f32;
+    let hf = h as f32;
+    let rf = radius as f32;
+    for ly in 0..h {
+        let py = y + ly;
+        if py >= canvas.height() {
+            break;
+        }
+        for lx in 0..w {
+            let px = x + lx;
+            if px >= canvas.width() {
+                break;
+            }
+            let cx = lx as f32 + 0.5;
+            let cy = ly as f32 + 0.5;
+            if inside_rounded_rect(cx, cy, wf, hf, rf)
+                && !inside_rounded_rect(cx - 1.5, cy - 1.5, wf - 3., hf - 3., (rf - 1.5).max(0.))
             {
-                blend_pixel(img.get_pixel_mut(x, y), color);
+                blend_pixel(canvas.get_pixel_mut(px, py), color);
             }
         }
     }
 }
 
-fn blit_rounded(dst: &mut RgbaImage, src: &RgbaImage, dx: u32, dy: u32, radius: u32) {
-    let w = src.width();
-    let h = src.height();
-    for y in 0..h {
-        for x in 0..w {
-            let tx = dx + x;
-            let ty = dy + y;
-            if tx < dst.width()
-                && ty < dst.height()
-                && inside_rounded_rect(tx, ty, dx, dy, w, h, radius)
-            {
-                blend_pixel(dst.get_pixel_mut(tx, ty), *src.get_pixel(x, y));
+fn blit_rounded_alpha(
+    canvas: &mut RgbaImage,
+    src: &RgbaImage,
+    x: u32,
+    y: u32,
+    radius: u32,
+    opacity: f32,
+) {
+    let wf = src.width() as f32;
+    let hf = src.height() as f32;
+    let rf = radius as f32;
+    for ly in 0..src.height() {
+        let py = y + ly;
+        if py >= canvas.height() {
+            break;
+        }
+        for lx in 0..src.width() {
+            let px = x + lx;
+            if px >= canvas.width() {
+                break;
+            }
+            if inside_rounded_rect(lx as f32 + 0.5, ly as f32 + 0.5, wf, hf, rf) {
+                let mut sp = *src.get_pixel(lx, ly);
+                sp.0[3] = (sp.0[3] as f32 * opacity).round().clamp(0., 255.) as u8;
+                blend_pixel(canvas.get_pixel_mut(px, py), sp);
             }
         }
-    }
-}
-
-fn truncate_ascii(text: &str, max_chars: usize) -> String {
-    let clean: String = text
-        .chars()
-        .map(|c| if c.is_ascii() { c.to_ascii_uppercase() } else { ' ' })
-        .collect();
-    if clean.len() <= max_chars {
-        clean
-    } else {
-        format!("{}...", &clean[..max_chars.saturating_sub(3)])
-    }
-}
-
-fn measure_text(text: &str, scale: u32) -> u32 {
-    if text.is_empty() {
-        return 0;
-    }
-    text.chars().count() as u32 * 6 * scale - scale
-}
-
-fn draw_text(img: &mut RgbaImage, x: u32, y: u32, scale: u32, color: Rgba<u8>, text: &str) {
-    let mut cx = x;
-    for ch in text.chars() {
-        let rows = glyph(ch.to_ascii_uppercase());
-        for (ry, &bits) in rows.iter().enumerate() {
-            for rx in 0..5 {
-                if (bits >> (4 - rx)) & 1 == 1 {
-                    for sy in 0..scale {
-                        for sx in 0..scale {
-                            let px = cx + rx * scale + sx;
-                            let py = y + ry as u32 * scale + sy;
-                            if px < img.width() && py < img.height() {
-                                blend_pixel(img.get_pixel_mut(px, py), color);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        cx += 6 * scale;
-    }
-}
-
-fn glyph(ch: char) -> [u8; 7] {
-    match ch {
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
-        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
-        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
-        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        '%' => [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13],
-        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        _ => [0x00; 7],
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raesir_backend::game_sessions::{GamePlaytime, TimeBucket};
+    use raesir_backend::game_sessions::{GamePlaytime, StoreShare, TimeBucket};
 
     fn sample_review() -> YearInReview {
+        let months = [
+            ("Jan", "January", 80_000),
+            ("Feb", "February", 110_000),
+            ("Mar", "March", 210_000),
+            ("Apr", "April", 195_000),
+            ("May", "May", 328_320),
+            ("Jun", "June", 130_000),
+            ("Jul", "July", 98_000),
+            ("Aug", "August", 108_000),
+            ("Sep", "September", 115_000),
+            ("Oct", "October", 243_360),
+            ("Nov", "November", 68_000),
+            ("Dec", "December", 14_300),
+        ];
         YearInReview {
             year: 2026,
-            total_seconds: 180_000,
-            session_count: 42,
-            unique_games: 8,
-            active_days: 35,
-            longest_streak_days: 9,
+            total_seconds: 1_738_080,
+            session_count: 857,
+            unique_games: 34,
+            active_days: 120,
+            longest_streak_days: 15,
             longest_session: None,
             top_game: Some(GamePlaytime {
-                game_key: "steam:1".into(),
-                title: "Elden Ring".into(),
-                total_seconds: 90_000,
-                session_count: 18,
-                share: 0.5,
-                last_played: 1_700_000_000,
-                beaten: true,
+                game_key: "steam:3241660".into(),
+                title: "R.E.P.O.".into(),
+                total_seconds: 504_000,
+                session_count: 96,
+                share: 0.29,
+                last_played: 1_790_000_000,
+                beaten: false,
             }),
             top_games: vec![
                 GamePlaytime {
-                    game_key: "steam:1".into(),
-                    title: "Elden Ring".into(),
-                    total_seconds: 90_000,
-                    session_count: 18,
-                    share: 0.5,
-                    last_played: 1_700_000_000,
-                    beaten: true,
+                    game_key: "steam:3241660".into(),
+                    title: "R.E.P.O.".into(),
+                    total_seconds: 504_000,
+                    session_count: 96,
+                    share: 0.29,
+                    last_played: 1_790_000_000,
+                    beaten: false,
                 },
                 GamePlaytime {
-                    game_key: "steam:2".into(),
-                    title: "Hades II".into(),
-                    total_seconds: 54_000,
-                    session_count: 12,
-                    share: 0.3,
-                    last_played: 1_700_000_000,
+                    game_key: "steam:2410490".into(),
+                    title: "Sneak Out".into(),
+                    total_seconds: 244_440,
+                    session_count: 64,
+                    share: 0.14,
+                    last_played: 1_790_000_000,
+                    beaten: false,
+                },
+                GamePlaytime {
+                    game_key: "steam:1329500".into(),
+                    title: "SpiderHeck".into(),
+                    total_seconds: 191_520,
+                    session_count: 42,
+                    share: 0.11,
+                    last_played: 1_790_000_000,
+                    beaten: false,
+                },
+                GamePlaytime {
+                    game_key: "steam:881100".into(),
+                    title: "Noita".into(),
+                    total_seconds: 134_280,
+                    session_count: 30,
+                    share: 0.08,
+                    last_played: 1_790_000_000,
+                    beaten: false,
+                },
+                GamePlaytime {
+                    game_key: "steam:730".into(),
+                    title: "Counter-Strike 2".into(),
+                    total_seconds: 66_600,
+                    session_count: 20,
+                    share: 0.04,
+                    last_played: 1_790_000_000,
                     beaten: false,
                 },
             ],
-            monthly_buckets: vec![TimeBucket {
-                label: "Jan".into(),
-                detail_label: "January 2026".into(),
-                seconds: 180_000,
-                sessions: 42,
-                is_current: false,
-            }],
-            peak_month: Some(("January".into(), 180_000)),
-            peak_weekday: Some(("Saturday".into(), 72_000)),
-            time_of_day_label: "Night owl".into(),
+            monthly_buckets: months
+                .into_iter()
+                .map(|(s, f, secs)| TimeBucket {
+                    label: s.into(),
+                    detail_label: f.into(),
+                    seconds: secs,
+                    sessions: 20,
+                    is_current: false,
+                })
+                .collect(),
+            peak_month: Some(("May".into(), 328_320)),
+            peak_weekday: None,
+            time_of_day_label: "Playtime rhythm".into(),
             beaten_count: 4,
             goal_target: Some(12),
             milestones: Vec::new(),
+            store_breakdown: vec![
+                StoreShare {
+                    name: "Steam".into(),
+                    seconds: 1_500_000,
+                    games: 30,
+                    share_pct: 86.3,
+                },
+                StoreShare {
+                    name: "Epic Games".into(),
+                    seconds: 238_080,
+                    games: 4,
+                    share_pct: 13.7,
+                },
+            ],
+            top_genres: Vec::new(),
+            achievements_unlocked: 171,
+            rare_achievements: 17,
         }
     }
 
@@ -565,7 +994,10 @@ mod tests {
         let decoded_cover = image_codec::open(&with_cover).unwrap();
         assert_eq!(decoded_cover.width(), CARD_WIDTH);
         assert_eq!(decoded_cover.height(), CARD_HEIGHT);
-        assert_ne!(decoded.into_rgba8().into_raw(), decoded_cover.into_rgba8().into_raw());
+        assert_ne!(
+            decoded.into_rgba8().into_raw(),
+            decoded_cover.into_rgba8().into_raw()
+        );
     }
 
     #[test]
@@ -587,8 +1019,20 @@ mod tests {
             beaten_count: 0,
             goal_target: None,
             milestones: Vec::new(),
+            store_breakdown: Vec::new(),
+            top_genres: Vec::new(),
+            achievements_unlocked: 0,
+            rare_achievements: 0,
         };
         let rendered = render_share_card(&empty, None);
         assert_eq!(rendered.dimensions(), (CARD_WIDTH, CARD_HEIGHT));
+
+        let steam_card = render_styled_share_card(&ShareCardInput {
+            review: &empty,
+            theme: CardTheme::Steam,
+            covers: &[],
+            donut_slices: &[],
+        });
+        assert_eq!(steam_card.dimensions(), (CARD_WIDTH, CARD_HEIGHT));
     }
 }

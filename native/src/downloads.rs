@@ -3,6 +3,7 @@ use crate::{
     Launcher,
     header::{action_button, pill},
     icons::icon,
+    theme,
 };
 use raesir_backend::{
     downloads::format_bytes,
@@ -159,13 +160,15 @@ pub fn queue_pill(
         .id("downloads-button")
         .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
         .h(rems(2.9))
-        .px(rems(0.85))
-        .gap(rems(if label.is_empty() { 0. } else { 0.5 }))
+        .px(rems(0.9))
+        .gap(rems(if label.is_empty() { 0. } else { 0.55 }))
         .cursor_pointer()
-        .hover(|s| s.bg(rgba(0x303030b3)))
+        .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
         .when(selected, |d| d.bg(rgba(0x303030e6)))
         .child(icon("install"))
-        .text_size(rems(1.125))
+        .text_size(rems(1.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme::TEXT_HI))
         .child(label)
         .tooltip(|_, cx| {
             cx.new(|_| crate::header::Tooltip("Downloads".into()))
@@ -478,66 +481,104 @@ impl Launcher {
                 }),
             ))
             .child(
-                pill()
+                theme::ink_popover()
                     .id("downloads-popup")
                     .absolute()
+                    .overflow_hidden()
                     .top(px(top))
                     .left(px(left))
                     .w(px(width))
-                    .text_size(rems(1.125))
+                    .text_size(rems(1.0))
                     .max_h(px((self.viewport_height - self.zoom * 5.).max(120.)))
-                    .rounded(rems(1.2))
-                    .shadow_lg()
-                    .p(rems(1.))
+                    .rounded(rems(1.3))
+                    .p(rems(1.25))
+                    .flex()
                     .flex_col()
                     .items_stretch()
-                    .gap(rems(0.9))
+                    .gap(rems(0.95))
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_baseline()
                             .justify_between()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child("Downloads"))
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(rems(1.2))
+                                    .text_color(rgb(theme::TEXT_HI))
+                                    .child("Downloads"),
+                            )
                             .when_some(speed, |d, speed| {
-                                d.child(div().text_color(rgb(0xaabbb2)).child(speed))
+                                d.child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(rems(1.05))
+                                        .text_color(rgb(theme::ACCENT))
+                                        .child(speed),
+                                )
                             }),
                     )
                     .children(runtimes.iter().map(|(title, state)| {
+                        let pct = state.percent.map(|p| (p as f32 / 100.).clamp(0., 1.));
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(rems(0.3))
-                            .child(*title)
-                            .child(
-                                div()
-                                    .text_color(rgb(0xaabbb2))
-                                    .whitespace_normal()
-                                    .child(state.label()),
-                            )
-                            .when_some(state.percent, |d, percent| {
+                            .relative()
+                            .overflow_hidden()
+                            .rounded(rems(0.85))
+                            .bg(rgba(theme::INK_ELEVATED))
+                            .px(rems(0.9))
+                            .py(rems(0.75))
+                            .when_some(pct, |d, ratio| {
                                 d.child(
                                     div()
-                                        .w_full()
-                                        .h(rems(0.3))
-                                        .rounded_full()
-                                        .bg(rgba(0xffffff1a))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .rounded_full()
-                                                .bg(rgb(0x9ff4bc))
-                                                .w(relative(percent as f32 / 100.)),
-                                        ),
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left_0()
+                                        .w(relative(ratio))
+                                        .bg(linear_gradient(
+                                            90.,
+                                            linear_color_stop(rgba(0xd8887614), 0.),
+                                            linear_color_stop(rgba(0xd8887634), 1.),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(relative(ratio))
+                                        .w(px(2.))
+                                        .bg(rgb(theme::ACCENT))
+                                        .shadow(theme::accent_glow(14.)),
                                 )
                             })
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(rems(0.2))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::TEXT_HI))
+                                            .child(*title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(rems(0.9))
+                                            .text_color(rgb(theme::TEXT_MID))
+                                            .whitespace_normal()
+                                            .child(state.label()),
+                                    ),
+                            )
                     }))
                     .when(count == 0 && runtimes.is_empty(), |d| {
                         d.child(
                             div()
-                                .py(rems(1.))
-                                .text_color(rgb(0xaabbb2))
-                                .child("No downloads"),
+                                .py(rems(1.1))
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child("No active downloads"),
                         )
                     })
                     .when(count > 0, |d| d.child(rows)),
@@ -595,13 +636,50 @@ impl Launcher {
                     .find(|item| item.source.key == game.source.key)
                     .and_then(|item| item.poster.clone().or_else(|| item.card_poster.clone()))
             });
+        let liquid_ratio = state
+            .percent
+            .filter(|_| state.active())
+            .map(|p| (p as f32 / 100.).clamp(0., 1.));
         div()
             .id(SharedString::from(format!("download-{key}")))
+            .relative()
+            .overflow_hidden()
             .w_full()
-            .min_h(rems(5.1))
-            .py(rems(0.25))
-            .px(rems(0.35))
-            .rounded(rems(0.75))
+            .min_h(rems(5.2))
+            .my(rems(0.2))
+            .py(rems(0.45))
+            .px(rems(0.55))
+            .rounded(rems(0.9))
+            .bg(if liquid_ratio.is_some() {
+                rgba(theme::INK_ELEVATED)
+            } else {
+                rgba(0x00000000)
+            })
+            .when_some(liquid_ratio, |d, ratio| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(relative(ratio))
+                        .bg(linear_gradient(
+                            90.,
+                            linear_color_stop(rgba(0xd8887614), 0.),
+                            linear_color_stop(rgba(0xd8887634), 1.),
+                        )),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(relative(ratio))
+                        .w(px(2.))
+                        .bg(rgb(theme::ACCENT))
+                        .shadow(theme::accent_glow(14.)),
+                )
+            })
             .when(focused, |d| {
                 d.border_1()
                     .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
@@ -609,32 +687,32 @@ impl Launcher {
             })
             .flex()
             .items_center()
-            .gap(rems(0.55))
+            .gap(rems(0.65))
             .child(
                 div()
                     .id(SharedString::from(format!("download-open-{key}")))
+                    .relative()
                     .flex_1()
                     .min_w_0()
-                    .py(rems(0.2))
-                    .px(rems(0.3))
-                    .mx(rems(-0.3))
+                    .py(rems(0.15))
+                    .px(rems(0.25))
                     .rounded(rems(0.65))
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff12)))
+                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
                     .flex()
                     .items_center()
-                    .gap(rems(0.8))
+                    .gap(rems(0.85))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_details(&open_key, cx);
                     }))
                     .child(
                         div()
-                            .w(rems(3.))
-                            .h(rems(4.2))
+                            .w(rems(3.1))
+                            .h(rems(4.3))
                             .flex_none()
-                            .rounded(rems(0.45))
+                            .rounded(rems(0.5))
                             .overflow_hidden()
-                            .bg(rgba(0xffffff14))
+                            .bg(rgba(theme::INK_SUBTLE))
                             .when_some(cover.clone(), |d, poster| {
                                 d.child(img(poster).size_full().object_fit(ObjectFit::Cover))
                             })
@@ -642,7 +720,7 @@ impl Launcher {
                                 d.flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(icon("install"))
+                                    .child(icon("install").text_color(rgb(theme::TEXT_DIM)))
                             }),
                     )
                     .child(
@@ -651,55 +729,53 @@ impl Launcher {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(rems(0.4))
+                            .gap(rems(0.25))
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_HI))
+                                    .child(game.title.clone()),
+                            )
                             .child(
                                 div()
                                     .flex()
-                                    .flex_wrap()
                                     .items_center()
-                                    .gap(rems(0.55))
-                                    .child(
-                                        div()
-                                            .whitespace_normal()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .child(game.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(rems(0.25))
-                                            .px(rems(0.4))
-                                            .py(rems(0.15))
-                                            .rounded_full()
-                                            .bg(rgba(0xffffff15))
-                                            .text_size(rems(0.85))
-                                            .child(icon(crate::STORES[game.store]).size(rems(1.)))
-                                            .child(crate::STORE_NAMES[game.store]),
-                                    ),
+                                    .gap(rems(0.4))
+                                    .text_size(rems(0.86))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child(icon(crate::STORES[game.store]).size(rems(0.95)))
+                                    .child(crate::STORE_NAMES[game.store]),
                             )
                             .child(
                                 div()
                                     .whitespace_normal()
-                                    .text_color(rgb(0xaabbb2))
+                                    .text_size(rems(0.9))
+                                    .text_color(if liquid_ratio.is_some() {
+                                        rgb(theme::TEXT_PRIMARY)
+                                    } else {
+                                        rgb(theme::TEXT_MID)
+                                    })
                                     .child(label),
                             )
-                            .when_some(state.percent, |d, percent| {
-                                d.child(
-                                    div()
-                                        .w_full()
-                                        .h(rems(0.3))
-                                        .rounded_full()
-                                        .bg(rgba(0xffffff1a))
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .h_full()
-                                                .rounded_full()
-                                                .bg(rgb(0x9ff4bc))
-                                                .w(relative(percent as f32 / 100.)),
-                                        ),
-                                )
+                            .when(liquid_ratio.is_none(), |d| {
+                                d.when_some(state.percent, |d, percent| {
+                                    d.child(
+                                        div()
+                                            .w_full()
+                                            .h(rems(0.22))
+                                            .rounded_full()
+                                            .bg(rgba(theme::INK_TRACK))
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .rounded_full()
+                                                    .bg(rgb(theme::ACCENT))
+                                                    .w(relative(percent as f32 / 100.)),
+                                            ),
+                                    )
+                                })
                             }),
                     ),
             )

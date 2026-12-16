@@ -5748,6 +5748,7 @@ dependencies = [
  "libloading",
  "raesir-backend",
  "raw-window-handle",
+ "resvg",
  "serde_json",
  "tempfile",
  "unicode-segmentation",

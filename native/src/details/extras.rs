@@ -230,7 +230,7 @@ impl DetailsPage {
     }
 
     pub(super) fn has_extra_modal_open(&self) -> bool {
-        self.extras.specs_open || self.extras.active_capture.is_some()
+        self.extras.specs_open || self.extras.active_capture.is_some() || self.live_stats.open
     }
 
     pub(super) fn show_notes_and_captures(&self) -> bool {
@@ -285,6 +285,9 @@ impl DetailsPage {
         self.extras.specs_open = false;
         self.extras.active_capture = None;
         self.extras.active_capture_image = None;
+        self.live_stats.open = false;
+        self.live_stats.task = None;
+        self.live_stats.loading = false;
         window.focus(&self.return_focus, cx);
         cx.notify();
     }
@@ -341,13 +344,29 @@ impl DetailsPage {
             .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
     }
 
-    pub(super) fn online_players_bubble(&self, count: u64) -> Stateful<Div> {
+    pub(super) fn online_players_bubble(
+        &self,
+        count: u64,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let label = format!("{} online", compact_count(count));
-        let tip = format!("{count} players currently in game on Steam");
+        let clickable = self.resolved_steam_appid().is_some();
+        let tip = if clickable {
+            format!("{count} in game on Steam · click for charts")
+        } else {
+            format!("{count} players currently in game on Steam")
+        };
         bubble()
             .id("details-online-players")
             .child(icon("eye"))
             .child(label)
+            .when(clickable, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_online_stats(window, cx);
+                    }))
+            })
             .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
     }
 

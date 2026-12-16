@@ -13,6 +13,7 @@ use std::{
 };
 pub mod comments;
 mod extras;
+pub mod live_stats;
 pub mod media;
 mod providers;
 pub(crate) use providers::{ea_cover, epic_cover, steam_parent, steam_product};
@@ -103,6 +104,8 @@ pub struct Details {
     pub opencritic: Option<OpenCritic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_players: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_appid: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -576,6 +579,9 @@ impl Details {
         if self.current_players.is_none() {
             self.current_players = other.current_players;
         }
+        if self.steam_appid.is_none() {
+            self.steam_appid = other.steam_appid;
+        }
         fill!(tags);
         fill!(poll_tags);
         fill!(capabilities);
@@ -743,6 +749,9 @@ pub fn fetch_core(game: &LibraryGame, root: &Path) -> Result<(Details, Option<St
         if details.current_players.is_none() {
             details.current_players = previous.current_players;
         }
+        if details.steam_appid.is_none() {
+            details.steam_appid = previous.steam_appid;
+        }
         if details.tags.is_empty() {
             details.tags = previous.tags;
         }
@@ -834,6 +843,9 @@ pub fn enrich_with_report(
     }
     if resolved_steam_id.is_none() {
         resolved_steam_id = parent;
+    }
+    if resolved_steam_id.is_some() {
+        details.steam_appid = resolved_steam_id.clone();
     }
     let dlc_ids = details.steam_dlc_ids.clone();
     extras::enrich_extras(

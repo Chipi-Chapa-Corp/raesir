@@ -13,7 +13,7 @@ pub fn check_manage(game: &LibraryGame) -> Result<(), &'static str> {
 }
 
 fn management_target(game: &LibraryGame) -> Result<(u32, PathBuf, PathBuf), &'static str> {
-    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    if !cfg!(all(any(target_os = "linux", windows), target_arch = "x86_64")) {
         return Err("Manage Workshop items in Steam on this device.");
     }
     let app = game
@@ -311,26 +311,70 @@ impl Manager {
         let app = game.id.parse::<u64>().map_err(|_| "Invalid Steam app ID")?;
         let page = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}");
         let url = format!("{page}&l=english");
-        let html = self.provider_json_inner(&url, false, true, || {
+        let html_result = self.provider_json_inner(&url, false, true, || {
             providers::html(&url).map(Value::String)
-        })?;
-        let html = html.as_str().ok_or("Invalid Workshop item page")?;
-        let mut details = workshop_detail_page(html, &page, app, id)?;
-        if html.contains("detailsStatNumChangeNotes") {
-            let url = format!(
-                "https://steamcommunity.com/sharedfiles/filedetails/changelog/{id}?l=english"
-            );
-            let logs = self.provider_json_inner(&url, false, true, || {
-                providers::html(&url).map(Value::String)
-            });
-            if let Some(html) = logs.as_ref().ok().and_then(Value::as_str) {
-                details.mod_metadata.as_mut().unwrap().changelog = workshop_changelog(html);
-            }
-        }
+        });
+        let html = match html_result {
+            Ok(value) => value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "Invalid Workshop item page".to_owned()),
+            Err(error) => Err(error),
+        };
+        let mut details = match html {
+            Ok(html) => match workshop_detail_page(&html, &page, app, id) {
+                Ok(mut details) => {
+                    if html.contains("detailsStatNumChangeNotes") {
+                        let url = format!(
+                            "https://steamcommunity.com/sharedfiles/filedetails/changelog/{id}?l=english"
+                        );
+                        let logs = self.provider_json_inner(&url, false, true, || {
+                            providers::html(&url).map(Value::String)
+                        });
+                        if let Some(html) = logs.as_ref().ok().and_then(Value::as_str) {
+                            details.mod_metadata.as_mut().unwrap().changelog =
+                                workshop_changelog(html);
+                        }
+                    }
+                    details
+                }
+                Err(_) => self.workshop_details_from_api(app, id, &page)?,
+            },
+            Err(error) => self.workshop_details_from_api(app, id, &page).map_err(|_| {
+                if error.contains("429") {
+                    "Steam Workshop is temporarily rate-limiting requests. Try again shortly."
+                        .to_owned()
+                } else {
+                    "Steam Workshop details are temporarily unavailable.".to_owned()
+                }
+            })?,
+        };
         if let Some(meta) = details.mod_metadata.as_mut() {
             self.fill_workshop_covers(&mut meta.compatibility);
         }
         Ok(details)
+    }
+
+    fn workshop_details_from_api(
+        &self,
+        app: u64,
+        id: u64,
+        page: &str,
+    ) -> Result<crate::details::Details, String> {
+        let cache_key = format!("workshop-api-details:{id}");
+        let value = self.provider_json_inner(&cache_key, false, true, || {
+            let params = [
+                ("itemcount", "1".to_owned()),
+                ("publishedfileids[0]", id.to_string()),
+            ];
+            providers::read_json(|| {
+                Ok(providers::http()?
+                    .post("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/")
+                    .form(&params)
+                    .timeout(Duration::from_secs(8)))
+            })
+        })?;
+        workshop_detail_api(&value, page, app, id)
     }
 
     fn fill_workshop_covers(&self, groups: &mut [crate::details::ModCompatibilityGroup]) {
@@ -424,6 +468,91 @@ fn item_image(value: &str) -> Option<String> {
     }
     url.set_query(None);
     Some(url.to_string())
+}
+
+fn workshop_detail_api(
+    value: &Value,
+    page: &str,
+    app: u64,
+    id: u64,
+) -> Result<crate::details::Details, String> {
+    use crate::details::{Details, Media, ModMetadata, display_date, rich};
+    let entry = value["response"]["publishedfiledetails"]
+        .as_array()
+        .and_then(|rows| rows.first())
+        .ok_or("Steam did not return this Workshop item")?;
+    if entry["result"].as_u64().is_some_and(|r| r != 1) {
+        return Err("Steam did not return a public Workshop item".into());
+    }
+    if entry["consumer_app_id"]
+        .as_u64()
+        .is_some_and(|consumer| consumer != app)
+    {
+        return Err("This Workshop item belongs to another Steam game".into());
+    }
+    let title = entry["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("Steam did not return a public Workshop item")?
+        .to_owned();
+    let raw_desc = entry["description"].as_str().unwrap_or_default();
+    let markup = super::nexus_details::description_html(raw_desc);
+    let description_blocks = rich::parse(&markup, page);
+    let description: String = providers::plain_text(&markup).chars().take(600).collect();
+    let media = entry["preview_url"]
+        .as_str()
+        .and_then(item_image)
+        .map(|url| {
+            vec![Media {
+                url,
+                preview: String::new(),
+                title: String::new(),
+                video: false,
+            }]
+        })
+        .unwrap_or_default();
+    let mut genres = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for tag in entry["tags"].as_array().into_iter().flatten() {
+        if let Some(name) = tag["tag"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && seen.insert(name.to_lowercase())
+        {
+            genres.push(name.to_owned());
+        }
+    }
+    let released = entry["time_created"]
+        .as_u64()
+        .filter(|&t| t > 0)
+        .map(|t| display_date(&t.to_string()))
+        .unwrap_or_default();
+    let last_updated = entry["time_updated"]
+        .as_u64()
+        .filter(|&t| t > 0)
+        .map(|t| display_date(&t.to_string()))
+        .unwrap_or_default();
+    Ok(Details {
+        key: format!("workshop:{id}"),
+        title,
+        store_url: Some(page.into()),
+        description,
+        description_blocks,
+        description_html: Some(markup),
+        genres,
+        released,
+        media,
+        mod_metadata: Some(ModMetadata {
+            last_updated,
+            downloads: entry["subscriptions"].as_u64(),
+            likes: entry["favorited"].as_u64(),
+            views: entry["views"].as_u64(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
 }
 
 fn workshop_detail_page(
@@ -813,5 +942,42 @@ mod tests {
         assert_eq!(changelog[0].text, "Fixed a wall & a door.");
         assert_eq!(changelog[0].author, "Creator");
         assert!(!changelog[0].date.is_empty());
+    }
+
+    #[test]
+    fn workshop_api_fallback_parses_bbcode_and_rejects_wrong_app() {
+        let payload = serde_json::json!({
+            "response": {
+                "publishedfiledetails": [{
+                    "result": 1,
+                    "publishedfileid": "1279316927",
+                    "consumer_app_id": 320240,
+                    "title": "We Happy Few Deutsch",
+                    "description": "[img]https://i.imgur.com/example.png[/img]\r\n[b]German[/b] translation.",
+                    "preview_url": "https://images.steamusercontent.com/ugc/1/cover/?imw=200",
+                    "time_created": 1517599700u64,
+                    "time_updated": 1517599729u64,
+                    "subscriptions": 1078,
+                    "favorited": 50,
+                    "views": 11091,
+                    "tags": [{"tag": "l10n"}]
+                }]
+            }
+        });
+        let page = "https://steamcommunity.com/sharedfiles/filedetails/?id=1279316927";
+        let details = workshop_detail_api(&payload, page, 320240, 1279316927).unwrap();
+        assert_eq!(details.title, "We Happy Few Deutsch");
+        assert!(!details.description.contains("[img]"));
+        assert!(details.description.contains("German translation."));
+        assert_eq!(details.genres, ["l10n"]);
+        assert_eq!(
+            details.media[0].url,
+            "https://images.steamusercontent.com/ugc/1/cover/"
+        );
+        let meta = details.mod_metadata.unwrap();
+        assert_eq!(meta.downloads, Some(1078));
+        assert_eq!(meta.likes, Some(50));
+        assert_eq!(meta.views, Some(11091));
+        assert!(workshop_detail_api(&payload, page, 730, 1279316927).is_err());
     }
 }

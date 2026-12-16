@@ -298,6 +298,39 @@ pub struct StorePlaytimeSnapshot {
     pub last_played: Option<u64>,
 }
 
+pub fn yearly_achievements_summary(cache_root: &Path, year: i32) -> (u32, u32) {
+    use chrono::Datelike;
+    let Ok(entries) = fs::read_dir(cache_root) else {
+        return (0, 0);
+    };
+    let mut total = 0u32;
+    let mut rare = 0u32;
+    for entry in entries.flatten() {
+        let Some(bytes) = read(&entry.path(), 2 * 1024 * 1024) else {
+            continue;
+        };
+        let Ok(saved) = serde_json::from_slice::<PlayerStats>(&bytes) else {
+            continue;
+        };
+        for ach in &saved.achievements {
+            if !ach.unlocked {
+                continue;
+            }
+            let Some(ts) = ach.unlocked_at.filter(|&t| t > 0) else {
+                continue;
+            };
+            let date = crate::game_sessions::date_from_unix(ts);
+            if date.year() == year {
+                total = total.saturating_add(1);
+                if ach.rarity.is_some_and(|r| r < 10.) {
+                    rare = rare.saturating_add(1);
+                }
+            }
+        }
+    }
+    (total, rare)
+}
+
 pub fn library_playtime_snapshots(
     report: &Report,
     cache_root: &Path,
@@ -416,6 +449,7 @@ pub fn library_playtime_snapshots(
         }
     }
 
+    let shortcut_map = crate::steam::userdata::shortcut_playtimes(report);
     let mut out = Vec::new();
     for game in &report.catalog {
         let mut secs = 0u64;
@@ -426,6 +460,13 @@ pub fn library_playtime_snapshots(
                 secs = secs.max(m.saturating_mul(60));
             }
             last = last.max(hist.last_played.filter(|&t| t > 0));
+        }
+
+        if let Some(shortcut_id) = crate::steam::userdata::steam_shortcut_appid(game)
+            && let Some(sc) = shortcut_map.get(&shortcut_id)
+        {
+            secs = secs.max(sc.playtime_seconds);
+            last = last.max(sc.last_played);
         }
 
         if matches!(game.store.as_str(), "epic" | "epic_v2")
@@ -466,6 +507,43 @@ pub fn library_playtime_snapshots(
     out
 }
 
+pub fn recent_shortcut_sessions(
+    report: &Report,
+    now: u64,
+) -> Vec<crate::game_sessions::PlaySession> {
+    let shortcut_map = crate::steam::userdata::shortcut_playtimes(report);
+    if shortcut_map.is_empty() {
+        return Vec::new();
+    }
+    let window_start = now.saturating_sub(30 * 86_400);
+    let mut out = Vec::new();
+    for game in &report.catalog {
+        let Some(shortcut_id) = crate::steam::userdata::steam_shortcut_appid(game) else {
+            continue;
+        };
+        let Some(sc) = shortcut_map.get(&shortcut_id) else {
+            continue;
+        };
+        if sc.recent_2wks_seconds == 0 {
+            continue;
+        }
+        let anchor = sc
+            .last_played
+            .filter(|&t| t >= window_start && t <= now)
+            .unwrap_or(now);
+        out.push(crate::game_sessions::PlaySession {
+            id: format!("shortcut:{shortcut_id}"),
+            game_key: game.key.clone(),
+            title: game.title.clone(),
+            started_at: anchor,
+            ended_at: anchor,
+            duration_seconds: sc.recent_2wks_seconds,
+            imported: true,
+        });
+    }
+    out
+}
+
 pub fn cached(game: &LibraryGame, report: &Report, root: &Path) -> PlayerStats {
     cached_with_data(game, report, root, None)
 }
@@ -502,6 +580,22 @@ pub fn cached_with_data(
     }
     if stats.playtime_seconds.is_none() {
         stats.playtime_seconds = local::playtime(game, report);
+    }
+    if game.store != "steam"
+        && let Some(shortcut_id) = crate::steam::userdata::steam_shortcut_appid(game)
+        && let Some(sc) = crate::steam::userdata::shortcut_playtimes(report).get(&shortcut_id)
+    {
+        if sc.playtime_seconds > 0 {
+            stats.playtime_seconds = Some(
+                stats
+                    .playtime_seconds
+                    .unwrap_or(0)
+                    .max(sc.playtime_seconds),
+            );
+        }
+        if let Some(last) = sc.last_played {
+            stats.last_played = Some(stats.last_played.unwrap_or(0).max(last));
+        }
     }
     if stats.account.is_empty() {
         return stats;

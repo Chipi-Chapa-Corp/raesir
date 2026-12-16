@@ -604,16 +604,162 @@ impl Launcher {
     }
 }
 
+pub(crate) const PASSIVE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct PassiveTrackerDelta {
+    pub started: Vec<(String, String)>,
+    pub continued: Vec<String>,
+    pub finished: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct PassivePlaytimeTracker {
+    active: std::collections::HashMap<String, String>,
+}
+
+impl PassivePlaytimeTracker {
+    pub(crate) fn reconcile(
+        &mut self,
+        candidates: &[LibraryGame],
+        observed: &std::collections::HashMap<String, Vec<ProcessId>>,
+    ) -> PassiveTrackerDelta {
+        let mut delta = PassiveTrackerDelta::default();
+        let mut still_running = std::collections::HashSet::new();
+
+        for game in candidates {
+            if observed.get(&game.key).is_some_and(|procs| !procs.is_empty()) {
+                still_running.insert(game.key.as_str());
+                if self.active.contains_key(&game.key) {
+                    delta.continued.push(game.key.clone());
+                } else {
+                    self.active.insert(game.key.clone(), game.title.clone());
+                    delta.started.push((game.key.clone(), game.title.clone()));
+                }
+            }
+        }
+
+        let gone: Vec<String> = self
+            .active
+            .keys()
+            .filter(|key| !still_running.contains(key.as_str()))
+            .cloned()
+            .collect();
+        for key in gone {
+            self.active.remove(&key);
+            delta.finished.push(key);
+        }
+
+        delta
+    }
+}
+
+pub(crate) fn non_steam_trackable_games(
+    report: &raesir_backend::model::Report,
+) -> Vec<LibraryGame> {
+    let host = raesir_backend::model::Os::host();
+    report
+        .catalog
+        .iter()
+        .filter(|game| {
+            game.store != "steam"
+                && game.installations.iter().any(|install| {
+                    install.os == host && matches!(install.state.as_str(), "installed" | "external")
+                })
+        })
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Activity, CANCEL_START_TIMEOUT, PlayButton, QUIT_TIMEOUT, Transition, next_transition,
+        Activity, CANCEL_START_TIMEOUT, PassivePlaytimeTracker, PlayButton, QUIT_TIMEOUT,
+        Transition, next_transition, non_steam_trackable_games,
     };
-    use raesir_backend::game_sessions::ProcessId;
-    use std::time::{Duration, Instant};
+    use raesir_backend::{
+        game_sessions::ProcessId,
+        model::{Installation, LibraryGame, Os, Report},
+    };
+    use std::{
+        collections::HashMap,
+        time::{Duration, Instant},
+    };
 
     fn pid(id: u32) -> ProcessId {
         serde_json::from_value(serde_json::json!({ "pid": id, "started": 1 })).unwrap()
+    }
+
+    fn installed_game(store: &str, id: &str, title: &str, state: &str) -> LibraryGame {
+        raesir_backend::catalog::entry(
+            store,
+            id,
+            title,
+            vec![Installation {
+                library: store.into(),
+                path: format!("/games/{id}"),
+                os: Os::host(),
+                state: state.into(),
+                last_seen: 0,
+            }],
+            store,
+        )
+    }
+
+    #[test]
+    fn passive_tracker_filters_installed_non_steam_games_and_tracks_lifecycle() {
+        let report = Report {
+            host_os: Os::host(),
+            games: Vec::new(),
+            libraries: Vec::new(),
+            volumes: Vec::new(),
+            linux_systems: Vec::new(),
+            warnings: Vec::new(),
+            owned_account: None,
+            owned_source: String::new(),
+            epic: Default::default(),
+            ea: Default::default(),
+            catalog: vec![
+                installed_game("steam", "730", "Counter-Strike 2", "installed"),
+                installed_game("ea", "bf6", "Battlefield 6", "installed"),
+                installed_game("wargaming", "wot", "World of Tanks", "installed"),
+                installed_game("xbox", "inc", "Incomplete Game", "incomplete"),
+            ],
+            scanned_at: 0,
+        };
+        let candidates = non_steam_trackable_games(&report);
+        let keys: Vec<&str> = candidates.iter().map(|g| g.key.as_str()).collect();
+        assert_eq!(keys, vec!["ea:bf6", "wargaming:wot"]);
+
+        let mut tracker = PassivePlaytimeTracker::default();
+        let mut observed = HashMap::new();
+        observed.insert("ea:bf6".into(), vec![pid(101)]);
+
+        let first = tracker.reconcile(&candidates, &observed);
+        assert_eq!(first.started, vec![("ea:bf6".into(), "Battlefield 6".into())]);
+        assert!(first.continued.is_empty());
+        assert!(first.finished.is_empty());
+
+        observed.insert("wargaming:wot".into(), vec![pid(202)]);
+        let second = tracker.reconcile(&candidates, &observed);
+        assert_eq!(
+            second.started,
+            vec![("wargaming:wot".into(), "World of Tanks".into())]
+        );
+        assert_eq!(second.continued, vec!["ea:bf6".to_owned()]);
+        assert!(second.finished.is_empty());
+
+        observed.remove("ea:bf6");
+        let third = tracker.reconcile(&candidates, &observed);
+        assert!(third.started.is_empty());
+        assert_eq!(third.continued, vec!["wargaming:wot".to_owned()]);
+        assert_eq!(third.finished, vec!["ea:bf6".to_owned()]);
+
+        observed.clear();
+        let fourth = tracker.reconcile(&candidates, &observed);
+        assert!(fourth.started.is_empty());
+        assert!(fourth.continued.is_empty());
+        assert_eq!(fourth.finished, vec!["wargaming:wot".to_owned()]);
     }
 
     #[test]

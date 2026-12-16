@@ -62,14 +62,14 @@ impl ModBrowser {
             {
                 continue;
             }
-            if self.thumbnails.pending.len() >= 24
+            if self.thumbnails.pending.len() >= 32
                 || self
                     .thumbnails
                     .pending
                     .values()
                     .filter(|c| !c.load(Ordering::Relaxed))
                     .count()
-                    >= 12
+                    >= 16
             {
                 break;
             }
@@ -96,6 +96,7 @@ impl ModBrowser {
                         load(&backend, &icon, shape, &worker_cancel)
                     };
                     if result.is_err()
+                        && !id.starts_with("workshop:")
                         && !worker_cancel.load(Ordering::Relaxed)
                         && let Ok(details) = backend.mod_details(&game, &id, domain.as_deref())
                         && let Some(media) = details.first_screenshot()

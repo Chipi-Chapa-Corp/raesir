@@ -1,7 +1,8 @@
 use crate::{
     Launcher,
     icons::icon,
-    views::{modal, switch_pill, text_button, wrap_warning_paths},
+    theme,
+    views::{modal, wrap_warning_paths},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{
@@ -47,16 +48,6 @@ impl SettingsSection {
             Self::Sync => "Sync & Data",
         }
     }
-
-    pub(crate) fn icon_name(self) -> &'static str {
-        match self {
-            Self::General => "cogged-wheel-system-symbolic",
-            Self::Performance => "rare",
-            Self::Overlay => "eye",
-            Self::Library => "library-symbolic",
-            Self::Sync => "cloud",
-        }
-    }
 }
 
 fn row_shell(id: impl Into<ElementId>) -> Stateful<Div> {
@@ -64,68 +55,78 @@ fn row_shell(id: impl Into<ElementId>) -> Stateful<Div> {
         .id(id)
         .w_full()
         .min_w_0()
-        .min_h(rems(2.85))
+        .min_h(rems(3.5))
         .px(rems(0.65))
-        .py(rems(0.45))
+        .py(rems(0.65))
         .rounded(rems(0.75))
         .flex()
         .items_center()
         .justify_between()
-        .gap(rems(0.85))
-        .hover(|s| s.bg(rgba(0xffffff0e)))
+        .gap(rems(1.1))
+        .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
 }
 
-fn row_label(icon_name: &'static str, label: &'static str) -> Div {
+fn row_copy(label: &'static str, desc: &'static str) -> Div {
     div()
         .flex_1()
         .min_w_0()
         .flex()
-        .items_center()
-        .gap(rems(0.7))
+        .flex_col()
+        .gap(rems(0.1))
         .child(
-            icon(icon_name)
-                .size(rems(1.15))
-                .text_color(rgb(0xc2d2ca)),
+            div()
+                .whitespace_normal()
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(rems(1.08))
+                .text_color(rgb(theme::TEXT_PRIMARY))
+                .child(label),
         )
         .child(
             div()
-                .flex_1()
-                .min_w_0()
                 .whitespace_normal()
-                .text_color(rgb(0xf0f8f3))
-                .child(label),
+                .text_size(rems(0.95))
+                .text_color(rgb(theme::TEXT_DIM))
+                .child(desc),
         )
 }
 
 fn switch_row(
     id: impl Into<ElementId>,
-    icon_name: &'static str,
     label: &'static str,
+    desc: &'static str,
     enabled: bool,
 ) -> Stateful<Div> {
     row_shell(id)
         .cursor_pointer()
-        .child(row_label(icon_name, label))
-        .child(switch_pill(enabled))
+        .child(row_copy(label, desc))
+        .child(theme::filament_switch(enabled, true))
 }
 
-fn action_pill(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-    text_button(id, label)
-        .min_h(rems(2.25))
-        .px(rems(0.85))
-        .py(rems(0.35))
+fn action_link(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .px(rems(0.75))
+        .py(rems(0.4))
         .rounded_full()
-        .bg(rgba(0xffffff14))
-        .text_color(rgb(0xf0f8f3))
-        .hover(|s| s.bg(rgba(0xffffff24)))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(rems(0.35))
+        .text_size(rems(1.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(theme::ACCENT))
+        .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)).text_color(rgb(theme::ACCENT_HI)))
+        .child(label)
+        .child(
+            icon("next")
+                .size(rems(0.85))
+                .text_color(rgb(theme::ACCENT)),
+        )
 }
 
 fn divider() -> Div {
-    div()
-        .w_full()
-        .h(px(1.))
-        .my(rems(0.4))
-        .bg(rgba(0xffffff14))
+    div().w_full().py(rems(0.15)).child(theme::hairline())
 }
 
 impl Launcher {
@@ -246,65 +247,45 @@ impl Launcher {
         let console_active = self.console_mode;
 
         let sidebar = div()
-            .w(rems(13.))
+            .w(rems(13.5))
             .flex_none()
             .flex()
             .flex_col()
             .justify_between()
-            .gap(rems(0.75))
-            .pr(rems(1.))
+            .gap(rems(1.))
+            .py(rems(0.35))
+            .pr(rems(0.75))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(rems(0.25))
-                    .child(
-                        div()
-                            .px(rems(0.75))
-                            .pb(rems(0.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(rems(1.25))
-                            .text_color(rgb(0xf0f8f3))
-                            .child("Settings"),
-                    )
+                    .gap(rems(0.35))
                     .children(sections.into_iter().enumerate().map(|(idx, section)| {
                         let selected = section == active;
                         div()
                             .id(("settings-nav", idx))
                             .w_full()
-                            .px(rems(0.75))
-                            .py(rems(0.55))
-                            .rounded(rems(0.8))
+                            .pl(rems(0.35))
+                            .py(rems(0.25))
                             .cursor_pointer()
                             .flex()
                             .items_center()
-                            .gap(rems(0.65))
-                            .bg(if selected {
-                                rgba(0xffffff1c)
-                            } else {
-                                rgba(0x00000000)
-                            })
+                            .gap(rems(0.6))
+                            .text_size(rems(1.4))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if selected {
-                                rgb(0xf0f8f3)
+                                rgb(theme::TEXT_HI)
                             } else {
-                                rgb(0xc4d0ca)
+                                rgb(theme::TEXT_DIM)
                             })
-                            .hover(|s| {
-                                s.bg(if selected {
-                                    rgba(0xffffff22)
-                                } else {
-                                    rgba(0xffffff10)
-                                })
+                            .hover(move |s| {
+                                s.text_color(rgb(theme::TEXT_HI))
                             })
-                            .child(
-                                icon(section.icon_name())
-                                    .size(rems(1.15))
-                                    .text_color(if selected {
-                                        rgb(0xf0f8f3)
-                                    } else {
-                                        rgb(0xb4c2bc)
-                                    }),
-                            )
+                            .child(if selected {
+                                theme::accent_dot(0.36)
+                            } else {
+                                div().size(rems(0.36)).flex_none()
+                            })
                             .child(div().child(section.label()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings_section = section;
@@ -316,25 +297,42 @@ impl Launcher {
                 div()
                     .id("settings-console-mode-btn")
                     .w_full()
-                    .px(rems(0.75))
+                    .px(rems(0.55))
                     .py(rems(0.55))
-                    .rounded(rems(0.8))
+                    .rounded(rems(0.75))
                     .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(rems(0.65))
+                    .gap(rems(0.6))
+                    .text_size(rems(1.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .bg(if console_active {
-                        rgba(0x9ff4bc28)
+                        rgba(theme::ACCENT_SOFT)
                     } else {
-                        rgba(0xffffff10)
+                        rgba(0x00000000)
                     })
-                    .text_color(rgb(0xf0f8f3))
-                    .hover(|s| s.bg(rgba(0xffffff1c)))
-                    .child(icon("gamepad").size(rems(1.15)).text_color(rgb(0xdce6e1)))
+                    .text_color(if console_active {
+                        rgb(theme::ACCENT)
+                    } else {
+                        rgb(theme::TEXT_MID)
+                    })
+                    .hover(|s| {
+                        s.bg(rgba(theme::HOVER_WASH))
+                            .text_color(rgb(theme::ACCENT))
+                    })
+                    .child(
+                        icon("gamepad")
+                            .size(rems(1.1))
+                            .text_color(if console_active {
+                                rgb(theme::ACCENT)
+                            } else {
+                                rgb(theme::TEXT_MID)
+                            }),
+                    )
                     .child(if console_active {
                         "Exit Console Mode"
                     } else {
-                        "Console Mode"
+                        "Enter Console Mode"
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.menu = false;
@@ -356,27 +354,35 @@ impl Launcher {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(rems(0.85))
-            .pl(rems(0.5))
+            .gap(rems(0.75))
+            .pl(rems(0.75))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .px(rems(0.65))
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(rems(1.25))
-                            .text_color(rgb(0xf0f8f3))
-                            .child(active.label()),
+                            .text_size(rems(0.9))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(format!("Raesir {} · {}", env!("CARGO_PKG_VERSION"), active.label())),
                     )
                     .child(
-                        crate::header::button("close-settings", "close", false).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        div()
+                            .id("close-settings")
+                            .px(rems(0.55))
+                            .py(rems(0.25))
+                            .rounded(rems(0.5))
+                            .cursor_pointer()
+                            .text_size(rems(0.9))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .hover(|s| s.text_color(rgb(theme::TEXT_HI)))
+                            .child("Esc")
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.menu = false;
                                 cx.notify();
-                            }),
-                        ),
+                            })),
                     ),
             )
             .child(
@@ -388,15 +394,15 @@ impl Launcher {
                     .track_scroll(&self.settings_scroll)
                     .flex()
                     .flex_col()
-                    .gap(rems(0.15))
+                    .gap(rems(0.1))
                     .child(body),
             );
 
-        modal(46., |panel| {
+        modal(48., |panel| {
             panel
-                .h(rems(34.))
+                .h(rems(35.))
                 .max_h(relative(0.84))
-                .p(rems(1.5))
+                .p(rems(1.8))
                 .flex_row()
                 .items_stretch()
                 .gap(rems(0.5))
@@ -409,7 +415,6 @@ impl Launcher {
                     }
                 }))
                 .child(sidebar)
-                .child(div().w(px(1.)).my(rems(0.25)).bg(rgba(0xffffff14)))
                 .child(content)
         })
     }
@@ -424,14 +429,13 @@ impl Launcher {
         div()
             .flex()
             .flex_col()
-            .gap(rems(0.15))
             .child(
                 focus_row(
                     0,
                     switch_row(
                         "automatic-game-updates-setting",
-                        "sync",
                         "Automatic game updates",
+                        "Download patches quietly when clients are ready",
                         self.backend.automatic_game_updates(),
                     ),
                 )
@@ -445,13 +449,14 @@ impl Launcher {
                     cx.notify();
                 })),
             )
+            .child(divider())
             .child(
                 focus_row(
                     1,
                     switch_row(
                         "exit-with-game-setting",
-                        "stop",
                         "Exit with game",
+                        "Quit Raesir as soon as a game starts",
                         self.backend.exit_with_game(),
                     ),
                 )
@@ -464,33 +469,36 @@ impl Launcher {
                     cx.notify();
                 })),
             )
+            .child(divider())
             .child(
                 switch_row(
                     "close-to-tray-setting",
-                    "minimize",
                     "Close to tray",
+                    "Keep Raesir resident for instant game launch",
                     self.backend.close_to_tray(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_close_to_tray(cx);
                 })),
             )
+            .child(divider())
             .child(
                 switch_row(
                     "start-with-system-setting",
-                    "this",
                     "Start with system",
+                    "Launch silently in the background on login",
                     self.backend.start_with_system(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_start_with_system(cx);
                 })),
             )
+            .child(divider())
             .child(
                 switch_row(
                     "mod-uri-handlers-setting",
-                    "mods",
                     "Handle nxm:// & ror2mm:// links",
+                    "Send one-click mod downloads straight to Raesir",
                     self.uri_handlers_registered,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -512,18 +520,20 @@ impl Launcher {
         div()
             .flex()
             .flex_col()
-            .gap(rems(0.15))
             .child(
                 row_shell("global-gamemode-row")
-                    .child(row_label("rare", "GameMode"))
+                    .child(row_copy(
+                        "GameMode",
+                        "Request performance CPU governor during gameplay",
+                    ))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.5))
+                            .gap(rems(0.6))
                             .when(gm_state == GameModeInstallState::NotInstalled, |d| {
                                 d.child(
-                                    action_pill(
+                                    action_link(
                                         "install-gamemode-btn",
                                         if gm_busy { "Installing…" } else { "Install" },
                                     )
@@ -536,7 +546,7 @@ impl Launcher {
                             })
                             .when(gm_state == GameModeInstallState::Managed, |d| {
                                 d.child(
-                                    action_pill(
+                                    action_link(
                                         "uninstall-gamemode-btn",
                                         if gm_busy { "Removing…" } else { "Remove" },
                                     )
@@ -551,7 +561,7 @@ impl Launcher {
                                 div()
                                     .id("global-gamemode-switch")
                                     .cursor_pointer()
-                                    .child(switch_pill(defaults.gamemode))
+                                    .child(theme::filament_switch(defaults.gamemode, true))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.update_launch_defaults(
                                             |d| d.gamemode = !d.gamemode,
@@ -562,11 +572,11 @@ impl Launcher {
                     ),
             )
             .when(show_anti_lag, |d| {
-                d.child(
+                d.child(divider()).child(
                     switch_row(
                         "global-antilag-setting",
-                        "trending",
                         "Mesa Anti-Lag",
+                        "Lower frame queue latency on AMD and Intel GPUs",
                         defaults.anti_lag,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -574,22 +584,24 @@ impl Launcher {
                     })),
                 )
             })
+            .child(divider())
             .child(
                 switch_row(
                     "global-wayland-setting",
-                    "fullscreen",
                     "Native Wayland (Proton)",
+                    "Prefer native Wayland driver for supported Proton builds",
                     defaults.wayland,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.update_launch_defaults(|d| d.wayland = !d.wayland, cx);
                 })),
             )
+            .child(divider())
             .child(
                 switch_row(
                     "global-low-latency-setting",
-                    "rare",
                     "Low-Latency Queue (DXVK)",
+                    "Limit swapchain buffering to cut input lag",
                     defaults.low_latency,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -599,21 +611,22 @@ impl Launcher {
             .child(divider())
             .child(
                 row_shell("manage-proton-row")
-                    .child(row_label("linux", "Proton"))
-                    .child(action_pill("manage-proton-setting", "Manage").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.open_proton_manager(None, cx);
-                        }),
-                    )),
+                    .cursor_pointer()
+                    .child(row_copy("Proton", "Manage GE-Proton and custom runtime builds"))
+                    .child(action_link("manage-proton-setting", "Manage"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_proton_manager(None, cx);
+                    })),
             )
+            .child(divider())
             .child(
                 row_shell("configure-mangohud-row")
-                    .child(row_label("trending", "MangoHud"))
-                    .child(action_pill("configure-mangohud-setting", "Configure").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.open_mangohud_settings(None, cx);
-                        }),
-                    )),
+                    .cursor_pointer()
+                    .child(row_copy("MangoHud", "Frame pacing, FPS counter, and GPU thermals"))
+                    .child(action_link("configure-mangohud-setting", "Configure"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_mangohud_settings(None, cx);
+                    })),
             )
     }
 
@@ -622,18 +635,20 @@ impl Launcher {
         div()
             .flex()
             .flex_col()
-            .gap(rems(0.15))
             .child(
                 row_shell("in-game-overlay-row")
-                    .child(row_label("eye", "In-game overlay"))
+                    .child(row_copy(
+                        "In-game overlay",
+                        "Instant HUD for audio mixer, media, and tools",
+                    ))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.5))
+                            .gap(rems(0.6))
                             .when(overlay_enabled, |d| {
                                 d.child(
-                                    action_pill("configure-overlay-setting", "Configure").on_click(
+                                    action_link("configure-overlay-setting", "Configure").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.open_overlay_settings(cx);
                                         }),
@@ -644,21 +659,25 @@ impl Launcher {
                                 div()
                                     .id("in-game-overlay-setting")
                                     .cursor_pointer()
-                                    .child(switch_pill(overlay_enabled))
+                                    .child(theme::filament_switch(overlay_enabled, true))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.update_overlay_config(|c| c.enabled = !c.enabled, cx);
                                     })),
                             ),
                     ),
             )
+            .child(divider())
             .child(
                 row_shell("configure-replay-row")
-                    .child(row_label("fullscreen", "Instant Replay"))
-                    .child(action_pill("configure-replay-setting", "Configure").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.open_replay_settings(cx);
-                        }),
-                    )),
+                    .cursor_pointer()
+                    .child(row_copy(
+                        "Instant Replay",
+                        "Continuous background ring buffer for clip saving",
+                    ))
+                    .child(action_link("configure-replay-setting", "Configure"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_replay_settings(cx);
+                    })),
             )
     }
 
@@ -667,12 +686,11 @@ impl Launcher {
         div()
             .flex()
             .flex_col()
-            .gap(rems(0.15))
             .child(
                 switch_row(
                     "always-show-drive-filter-setting",
-                    "other",
                     "Always show drive filter",
+                    "Keep dual-boot partition switcher visible in the header",
                     self.backend.always_show_drive_filter(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -684,11 +702,12 @@ impl Launcher {
                     this.sync_drive_filter_visibility(cx);
                 })),
             )
+            .child(divider())
             .child(
                 switch_row(
                     "always-show-linux-compatibility-setting",
-                    "linux",
                     "Always show Linux compatibility",
+                    "Display ProtonDB ratings on posters and header filters",
                     self.backend.always_show_linux_compatibility(),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -702,11 +721,12 @@ impl Launcher {
                     this.sync_linux_compatibility_visibility(cx);
                 })),
             )
+            .child(divider())
             .child(
                 switch_row(
                     "console-on-connect-setting",
-                    "gamepad",
                     "Open Console Mode on controller connect",
+                    "Enter fullscreen gamepad UI automatically",
                     self.backend.console_on_connect(),
                 )
                 .when(focused == Some(2), |d| {
@@ -724,33 +744,35 @@ impl Launcher {
             .child(divider())
             .child(
                 row_shell("configure-providers-row")
+                    .cursor_pointer()
                     .when(focused == Some(3), |d| {
                         d.bg(rgba(crate::console::glyphs::FOCUS_BG))
                     })
-                    .child(row_label("store", "Providers"))
-                    .child(action_pill("configure-providers-setting", "Configure").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.open_providers(cx);
-                        }),
-                    )),
+                    .child(row_copy("Providers", "Connected storefronts, clients, and emulators"))
+                    .child(action_link("configure-providers-setting", "Configure"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_providers(cx);
+                    })),
             )
+            .child(divider())
             .child(
                 row_shell("inspect-storage-row")
-                    .child(row_label("other", "Storage"))
-                    .child(action_pill("inspect-storage-setting", "Inspect").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.open_storage_modal(cx);
-                        }),
-                    )),
+                    .cursor_pointer()
+                    .child(row_copy("Storage", "Inspect disk usage and clean caches across drives"))
+                    .child(action_link("inspect-storage-setting", "Inspect"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_storage_modal(cx);
+                    })),
             )
+            .child(divider())
             .child(
                 row_shell("open-statistics-row")
-                    .child(row_label("trending", "Statistics"))
-                    .child(action_pill("open-statistics-setting", "Open").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.open_statistics(cx);
-                        }),
-                    )),
+                    .cursor_pointer()
+                    .child(row_copy("Statistics", "Playtime trends, genres, and library overview"))
+                    .child(action_link("open-statistics-setting", "Open"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_statistics(cx);
+                    })),
             )
     }
 
@@ -759,22 +781,21 @@ impl Launcher {
         div()
             .flex()
             .flex_col()
-            .gap(rems(0.25))
             .child(
                 row_shell("configure-sync-row")
-                    .child(row_label("cloud", "Sync & Backups"))
-                    .child(action_pill("configure-sync-setting", "Configure").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.open_sync_modal(cx);
-                        }),
-                    )),
+                    .cursor_pointer()
+                    .child(row_copy("Sync & Backups", "Cloud save snapshots and cross-device sync"))
+                    .child(action_link("configure-sync-setting", "Configure"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_sync_modal(cx);
+                    })),
             )
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
                 d.child(divider()).child(
                     div()
                         .rounded(rems(0.75))
                         .px(rems(0.65))
-                        .py(rems(0.35))
+                        .py(rems(0.45))
                         .when(focused == Some(4), |d| {
                             d.bg(rgba(crate::console::glyphs::FOCUS_BG))
                         })
@@ -787,7 +808,7 @@ impl Launcher {
                         .w_full()
                         .min_w_0()
                         .px(rems(0.65))
-                        .py(rems(0.35))
+                        .py(rems(0.45))
                         .flex()
                         .flex_col()
                         .gap(rems(0.45))
@@ -801,13 +822,13 @@ impl Launcher {
                                 .child(
                                     icon("warning")
                                         .size(rems(1.1))
-                                        .text_color(rgb(0xd8c39b)),
+                                        .text_color(rgb(theme::WARNING)),
                                 )
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_color(rgb(0xd8c39b))
+                                        .text_color(rgb(theme::WARNING))
                                         .whitespace_normal()
                                         .child(wrap_warning_paths(&warning)),
                                 )

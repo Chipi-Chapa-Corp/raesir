@@ -181,7 +181,9 @@ pub(super) fn enrich_extras(
 
     let (players, news, browse, store_html, community, opencritic, friend_reviews) =
         std::thread::scope(|scope| {
-            let players = scope.spawn(|| steam_id.and_then(|id| fetch_steam_live_players(client, id)));
+            let players = scope.spawn(|| {
+                steam_id.and_then(|id| super::live_stats::fetch_current_players(client, id))
+            });
             let news = scope.spawn(|| {
                 steam_id
                     .map(|id| fetch_steam_news(client, id))
@@ -261,21 +263,6 @@ pub(super) fn enrich_extras(
     if !friend_reviews.is_empty() {
         details.friend_reviews = friend_reviews;
     }
-}
-
-fn fetch_steam_live_players(client: &Client, appid: &str) -> Option<u64> {
-    let value = get_json(
-        client,
-        &format!(
-            "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"
-        ),
-    )
-    .ok()?;
-    let response = &value["response"];
-    (response["result"].as_u64() == Some(1))
-        .then(|| response["player_count"].as_u64())
-        .flatten()
-        .filter(|&n| n > 0)
 }
 
 fn fetch_steam_news(client: &Client, appid: &str) -> Vec<NewsItem> {

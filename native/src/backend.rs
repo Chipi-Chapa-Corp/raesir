@@ -53,6 +53,7 @@ pub struct Backend {
     client_downloads: raesir_backend::client_downloads::Manager,
     epic_v2_downloads: raesir_backend::epic_v2::downloads::Manager,
     replay: raesir_backend::replay::Manager,
+    social: raesir_backend::steam::social::SocialManager,
     overlay_config: Mutex<raesir_backend::overlay::config::OverlayConfig>,
     maintenance: raesir_backend::moves::MaintenanceManager,
     handoffs: Mutex<HashMap<String, Progress>>,
@@ -63,6 +64,7 @@ pub struct Backend {
     partition_mounts: Mutex<HashMap<String, Result<(), String>>>,
     provider_statuses_cache: Mutex<Option<Vec<raesir_backend::providers::ProviderStatus>>>,
     sessions: Mutex<raesir_backend::game_sessions::SessionStore>,
+    live_stats_cache: Mutex<HashMap<String, raesir_backend::details::live_stats::GameLiveStats>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +142,11 @@ impl Backend {
         let epic_v2_downloads = raesir_backend::epic_v2::downloads::Manager::new(&data);
         let sessions = raesir_backend::game_sessions::SessionStore::load(&data);
         let replay = raesir_backend::replay::Manager::new(&data);
+        let fixture = std::env::var_os("RAESIR_LIBRARY_FIXTURE").map(PathBuf::from);
+        let social = raesir_backend::steam::social::SocialManager::new(&data, &cache);
+        if fixture.is_none() {
+            social.start();
+        }
         let overlay_config = Mutex::new(raesir_backend::overlay::config::OverlayConfig::load(&data));
         Arc::new(Self {
             data,
@@ -150,7 +157,7 @@ impl Backend {
             mangohud,
             tuning,
             last_diagnostic: Mutex::new(None),
-            fixture: std::env::var_os("RAESIR_LIBRARY_FIXTURE").map(PathBuf::from),
+            fixture,
             report: RwLock::new(None),
             raw_report: RwLock::new(None),
             achievement_icons: Mutex::new(HashMap::new()),
@@ -172,6 +179,7 @@ impl Backend {
             client_downloads,
             epic_v2_downloads,
             replay,
+            social,
             overlay_config,
             maintenance: raesir_backend::moves::MaintenanceManager::new(),
             handoffs: Default::default(),
@@ -182,6 +190,7 @@ impl Backend {
             partition_mounts: Default::default(),
             provider_statuses_cache: Mutex::new(None),
             sessions: Mutex::new(sessions),
+            live_stats_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -203,6 +212,17 @@ impl Backend {
     fn set(&self, mut report: Report) -> Arc<Report> {
         report.catalog.retain(raesir_backend::catalog::visible);
         if self.fixture.is_none() {
+            let mut steam_names = HashMap::new();
+            for game in &report.catalog {
+                if game.store == "steam"
+                    && let Ok(appid) = game.id.parse::<u32>()
+                {
+                    steam_names.insert(appid, game.title.clone());
+                }
+            }
+            if !steam_names.is_empty() {
+                self.social.update_app_names(steam_names);
+            }
             report.warnings.extend(self.mod_manager.recover_staging());
             self.steam_actions(&mut report);
             self.observe_handoffs(&report);
@@ -2872,9 +2892,23 @@ impl Backend {
                 None => Default::default(),
             }
         };
-        let local_seconds = self.local_playtime_seconds(&game.key);
+        let now = raesir_backend::util::unix_now();
+        let (local_seconds, local_last_played) = {
+            let store = lock(&self.sessions);
+            let secs = store.local_playtime_seconds(&game.key, now);
+            let last = store
+                .all_sessions_including_active(now)
+                .into_iter()
+                .filter(|s| s.game_key == game.key)
+                .map(|s| s.ended_at.max(s.started_at))
+                .max();
+            (secs, last)
+        };
         if local_seconds > 0 {
             stats.playtime_seconds = Some(stats.playtime_seconds.unwrap_or(0).max(local_seconds));
+        }
+        if let Some(last) = local_last_played {
+            stats.last_played = Some(stats.last_played.unwrap_or(0).max(last));
         }
         stats
     }
@@ -2910,7 +2944,7 @@ impl Backend {
         raesir_backend::game_sessions::game_history(&sessions, game_key, today, recent_limit)
     }
 
-    fn combined_sessions(&self, now: u64) -> Vec<raesir_backend::game_sessions::PlaySession> {
+    fn all_time_sessions(&self, now: u64) -> Vec<raesir_backend::game_sessions::PlaySession> {
         let mut sessions = lock(&self.sessions).all_sessions_including_active(now);
         let report = self.latest_report();
         let Some(report) = report else {
@@ -2944,6 +2978,40 @@ impl Backend {
         sessions
     }
 
+    fn beaten_set(&self, year: i32) -> std::collections::HashSet<String> {
+        lock(&self.sessions)
+            .goals()
+            .get(&year)
+            .map(|g| g.beaten_games.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn tracked_sessions(&self, now: u64) -> Vec<raesir_backend::game_sessions::PlaySession> {
+        let mut sessions = lock(&self.sessions).all_sessions_including_active(now);
+        if let Some(report) = self.latest_report() {
+            let mut local_recent_by_game: HashMap<String, u64> = HashMap::new();
+            let window_start = now.saturating_sub(30 * 86_400);
+            for s in &sessions {
+                if s.started_at >= window_start {
+                    *local_recent_by_game.entry(s.game_key.clone()).or_default() +=
+                        s.duration_seconds;
+                }
+            }
+            for mut sc in raesir_backend::player_stats::recent_shortcut_sessions(&report, now) {
+                let local = local_recent_by_game
+                    .get(&sc.game_key)
+                    .copied()
+                    .unwrap_or(0);
+                let extra = sc.duration_seconds.saturating_sub(local);
+                if extra > 0 {
+                    sc.duration_seconds = extra;
+                    sessions.push(sc);
+                }
+            }
+        }
+        sessions
+    }
+
     pub fn period_stats(
         &self,
         period: raesir_backend::game_sessions::StatsPeriod,
@@ -2952,16 +3020,36 @@ impl Backend {
     ) -> raesir_backend::game_sessions::PeriodStats {
         let now = raesir_backend::util::unix_now();
         let today = raesir_backend::game_sessions::date_from_unix(now);
-        let sessions = self.combined_sessions(now);
-        let store = lock(&self.sessions);
-        raesir_backend::game_sessions::aggregate_period(
-            &sessions,
-            period,
-            anchor,
-            today,
-            store.goals(),
-            titles,
-        )
+        if period == raesir_backend::game_sessions::StatsPeriod::AllTime {
+            let sessions = self.all_time_sessions(now);
+            let store = lock(&self.sessions);
+            return raesir_backend::game_sessions::aggregate_period(
+                &sessions,
+                period,
+                anchor,
+                today,
+                store.goals(),
+                titles,
+            );
+        }
+        let local = self.tracked_sessions(now);
+        let mut stats = {
+            let store = lock(&self.sessions);
+            raesir_backend::game_sessions::aggregate_period(
+                &local,
+                period,
+                anchor,
+                today,
+                store.goals(),
+                titles,
+            )
+        };
+        let year = raesir_backend::game_sessions::date_year(anchor);
+        if let Some(replay) = self.any_cached_steam_replay(year) {
+            let beaten = self.beaten_set(year);
+            replay.merge_into_period_stats(&mut stats, period, anchor, &local, &beaten);
+        }
+        stats
     }
 
     pub fn year_in_review(
@@ -2971,16 +3059,88 @@ impl Backend {
     ) -> raesir_backend::game_sessions::YearInReview {
         let now = raesir_backend::util::unix_now();
         let today = raesir_backend::game_sessions::date_from_unix(now);
-        let sessions = self.combined_sessions(now);
-        let store = lock(&self.sessions);
-        raesir_backend::game_sessions::year_in_review(&sessions, year, today, store.goals(), titles)
+        let local = self.tracked_sessions(now);
+        let mut review = {
+            let store = lock(&self.sessions);
+            raesir_backend::game_sessions::year_in_review(
+                &local,
+                year,
+                today,
+                store.goals(),
+                titles,
+            )
+        };
+        if let Some(replay) = self.any_cached_steam_replay(year) {
+            let beaten = self.beaten_set(year);
+            replay.merge_into_year_in_review(&mut review, &local, &beaten);
+        }
+        let (ach_total, ach_rare) = raesir_backend::player_stats::yearly_achievements_summary(
+            &self.cache.join("player-stats"),
+            year,
+        );
+        review.achievements_unlocked = review.achievements_unlocked.max(ach_total);
+        review.rare_achievements = review.rare_achievements.max(ach_rare);
+        if let Some(report) = self.latest_report() {
+            let details_root = self.cache.join("details");
+            let mut per_game_secs: HashMap<String, u64> = HashMap::new();
+            for session in &local {
+                let d = raesir_backend::game_sessions::date_from_unix(session.started_at);
+                if raesir_backend::game_sessions::date_year(d) == year {
+                    *per_game_secs.entry(session.game_key.clone()).or_default() +=
+                        session.duration_seconds;
+                }
+            }
+            for top in &review.top_games {
+                let slot = per_game_secs.entry(top.game_key.clone()).or_default();
+                *slot = (*slot).max(top.total_seconds);
+            }
+            let mut genre_secs: HashMap<String, u64> = HashMap::new();
+            for (game_key, secs) in per_game_secs {
+                if secs == 0 {
+                    continue;
+                }
+                let Some(game) = report.catalog.iter().find(|g| g.key == game_key) else {
+                    continue;
+                };
+                if let Some(details) = raesir_backend::details::cached(game, &details_root) {
+                    for genre in details.genres {
+                        let name = genre.trim();
+                        if !name.is_empty() {
+                            *genre_secs.entry(name.to_owned()).or_default() += secs;
+                        }
+                    }
+                }
+            }
+            let mut genres: Vec<(String, u64)> = genre_secs.into_iter().collect();
+            genres.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            genres.truncate(6);
+            review.top_genres = genres;
+        }
+        review
     }
 
     pub fn available_stat_years(&self) -> Vec<i32> {
         let now = raesir_backend::util::unix_now();
         let today = raesir_backend::game_sessions::date_from_unix(now);
-        let sessions = self.combined_sessions(now);
-        raesir_backend::game_sessions::available_years(&sessions, today)
+        let local = lock(&self.sessions).all_sessions_including_active(now);
+        let mut years: std::collections::BTreeSet<i32> =
+            raesir_backend::game_sessions::available_years(&local, today)
+                .into_iter()
+                .collect();
+        if let Some(steam_id) = self.steam_replay_account() {
+            for y in raesir_backend::steam::replay::cached_years(&self.cache, &steam_id) {
+                years.insert(y);
+            }
+        }
+        years.into_iter().rev().collect()
+    }
+
+    pub fn any_cached_steam_replay(
+        &self,
+        year: i32,
+    ) -> Option<raesir_backend::steam::replay::SteamReplay> {
+        let steam_id = self.steam_replay_account()?;
+        raesir_backend::steam::replay::load_any_cached(&self.cache, &steam_id, year)
     }
 
     pub fn set_yearly_goal_target(&self, year: i32, target: Option<u32>) {
@@ -2995,6 +3155,66 @@ impl Backend {
 
     pub fn is_beaten(&self, year: i32, game_key: &str) -> bool {
         lock(&self.sessions).is_beaten(year, game_key)
+    }
+
+    pub fn steam_replay_account(&self) -> Option<String> {
+        let report = self.report.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+        raesir_backend::steam::replay::detected_steam_id(&report)
+    }
+
+    pub fn cached_steam_replay(&self, year: i32) -> Option<raesir_backend::steam::replay::SteamReplay> {
+        let steam_id = self.steam_replay_account()?;
+        let now = raesir_backend::util::unix_now();
+        let current_year = raesir_backend::game_sessions::date_year(
+            raesir_backend::game_sessions::date_from_unix(now),
+        );
+        raesir_backend::steam::replay::load_cached(&self.cache, &steam_id, year, now, current_year)
+    }
+
+    pub fn fetch_steam_replay(
+        &self,
+        year: i32,
+        known_titles: &HashMap<u32, String>,
+        force_refresh: bool,
+    ) -> Result<raesir_backend::steam::replay::SteamReplay, raesir_backend::steam::replay::SteamReplayError>
+    {
+        let Some(steam_id) = self.steam_replay_account() else {
+            return Err(raesir_backend::steam::replay::SteamReplayError::NoAccount);
+        };
+        if self.fixture.is_some() {
+            return Err(raesir_backend::steam::replay::SteamReplayError::NotAvailable {
+                steam_id,
+                year,
+            });
+        }
+        raesir_backend::steam::replay::fetch(
+            &steam_id,
+            year,
+            &self.cache,
+            known_titles,
+            force_refresh,
+        )
+    }
+
+    pub fn steam_replay_cover(&self, url: &str) -> Result<Arc<gpui::RenderImage>, String> {
+        if url.is_empty() {
+            return Err("No cover URL".into());
+        }
+        let path = self.detail_media(url)?;
+        let mut pixels = image_codec::ImageReader::open(path)
+            .map_err(|e| e.to_string())?
+            .with_guessed_format()
+            .map_err(|e| e.to_string())?
+            .decode()
+            .map_err(|e| e.to_string())?
+            .thumbnail(400, 600)
+            .into_rgba8();
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Ok(Arc::new(gpui::RenderImage::new(vec![
+            image_codec::Frame::new(pixels),
+        ])))
     }
 
     pub fn details(&self, game: &LibraryGame) -> Result<raesir_backend::details::Details, String> {
@@ -3084,6 +3304,30 @@ impl Backend {
             return Vec::new();
         };
         raesir_backend::game_props::scan_captures(game, &report)
+    }
+
+    pub fn cached_live_stats(
+        &self,
+        appid: &str,
+    ) -> Option<raesir_backend::details::live_stats::GameLiveStats> {
+        lock(&self.live_stats_cache).get(appid).cloned()
+    }
+
+    pub fn live_stats(
+        &self,
+        appid: &str,
+        force_refresh: bool,
+    ) -> Result<raesir_backend::details::live_stats::GameLiveStats, String> {
+        self.ready()?;
+        if !force_refresh
+            && let Some(cached) = self.cached_live_stats(appid)
+            && raesir_backend::util::unix_now().saturating_sub(cached.fetched_at) < 300
+        {
+            return Ok(cached);
+        }
+        let fresh = raesir_backend::details::live_stats::fetch(appid, force_refresh)?;
+        lock(&self.live_stats_cache).insert(appid.to_owned(), fresh.clone());
+        Ok(fresh)
     }
 
     pub fn review_page(
@@ -4253,6 +4497,69 @@ impl Backend {
         Ok(())
     }
 
+    pub fn social_snapshot(&self) -> raesir_backend::steam::social::SocialSnapshot {
+        self.social.snapshot()
+    }
+
+    pub fn drain_social_notifications(
+        &self,
+    ) -> Vec<raesir_backend::steam::social::SocialNotification> {
+        self.social.drain_notifications()
+    }
+
+    pub fn social_refresh(&self) {
+        self.social.refresh();
+    }
+
+    pub fn social_mark_read(&self, friend_id: u64) {
+        self.social.mark_chat_read(friend_id);
+    }
+
+    pub fn social_dismiss_invite(&self, invite_id: &str) {
+        self.social.dismiss_invite(invite_id);
+    }
+
+    pub fn social_start_steam(&self) -> Result<(), String> {
+        self.ready()?;
+        self.social.start_steam_background()
+    }
+
+    pub fn social_set_status(
+        &self,
+        state: raesir_backend::steam::social::PersonaState,
+    ) -> Result<(), String> {
+        self.ready()?;
+        self.social.set_persona_state(state)
+    }
+
+    pub fn social_send_message(&self, friend_id: u64, text: &str) -> Result<(), String> {
+        self.ready()?;
+        self.social.send_message(friend_id, text)
+    }
+
+    pub fn social_join_friend(
+        &self,
+        friend_id: u64,
+        running_appids: &[u32],
+    ) -> Result<(), String> {
+        self.ready()?;
+        self.social.join_friend(friend_id, running_appids)
+    }
+
+    pub fn social_accept_invite(
+        &self,
+        invite_id: &str,
+        running_appids: &[u32],
+    ) -> Result<(), String> {
+        self.ready()?;
+        self.social.accept_invite(invite_id, running_appids)
+    }
+
+    pub fn social_invite_friend(&self, friend_id: u64) -> Result<(), String> {
+        self.ready()?;
+        self.social.invite_friend(friend_id)
+    }
+
     pub fn begin_closing(&self) {
         self.closing.store(true, Ordering::SeqCst);
         self.steam.closing.store(true, Ordering::SeqCst);
@@ -4266,6 +4573,7 @@ impl Backend {
         }
         self.begin_closing();
         self.replay.shutdown();
+        self.social.shutdown();
         raesir_backend::overlay::linux_tools::restore_mangohud_config();
         self.save_ui();
         let _ = lock(&self.sessions).checkpoint_all(raesir_backend::util::unix_now());
@@ -4356,6 +4664,7 @@ mod tests {
             &backend.data,
         ));
         backend.replay = raesir_backend::replay::Manager::new(&backend.data);
+        backend.social = raesir_backend::steam::social::SocialManager::new(&backend.data, &backend.cache);
         backend.overlay_config =
             Mutex::new(raesir_backend::overlay::config::OverlayConfig::load(&backend.data));
         let path = dir.join("library.json");
@@ -4873,8 +5182,8 @@ mod tests {
         );
 
         let review = backend.year_in_review(year, &HashMap::new());
-        assert_eq!(review.total_seconds, 18_000);
-        assert_eq!(review.unique_games, 2);
+        assert_eq!(review.total_seconds, 1_800);
+        assert_eq!(review.unique_games, 1);
     }
 
     #[test]

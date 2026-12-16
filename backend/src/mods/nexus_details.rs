@@ -461,7 +461,7 @@ fn mod_requirements(value: &Value, domain: &str, game_id: &str) -> Vec<ModRequir
     requirements
 }
 
-fn description_html(source: &str) -> String {
+pub(super) fn description_html(source: &str) -> String {
     static PARSER: LazyLock<BBCode> = LazyLock::new(|| {
         let mut config = BBCodeTagConfig::extended();
         config.accepted_tags.retain(|tag| tag != "spoiler");

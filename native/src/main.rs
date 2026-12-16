@@ -28,6 +28,7 @@ mod details;
 mod diagnostics_ui;
 mod downloads;
 mod eac_ui;
+mod friends_ui;
 mod game_activity;
 mod game_settings_ui;
 mod gamepad;
@@ -50,6 +51,7 @@ mod stats_card_export;
 mod stats_ui;
 mod storage_ui;
 mod sync_ui;
+mod theme;
 mod tray;
 mod video;
 mod views;
@@ -152,6 +154,9 @@ struct Launcher {
     replay_game_settings: Option<Arc<raesir_backend::model::LibraryGame>>,
     replay_game_settings_scroll: ScrollHandle,
     overlay: overlay_ui::OverlayRuntime,
+    friends_panel: friends_ui::FriendsPanelState,
+    social: raesir_backend::steam::social::SocialSnapshot,
+    _social_task: Task<()>,
     sideload_modal: Option<sideload_ui::SideloadModal>,
     saves_modal: Option<saves_ui::SavesModalState>,
     sync_modal: Option<sync_ui::SyncModalState>,
@@ -305,6 +310,10 @@ impl Launcher {
             show_drives,
             query: String::new(),
             menu: false,
+            stats_open: false,
+            friends_open: false,
+            friends_online: None,
+            friends_attention: 0,
             syncing: false,
             downloads: None,
             downloads_open: false,
@@ -410,6 +419,80 @@ impl Launcher {
             replay_game_settings: None,
             replay_game_settings_scroll: ScrollHandle::new(),
             overlay: overlay_ui::OverlayRuntime::default(),
+            friends_panel: friends_ui::FriendsPanelState::new(cx),
+            social: backend.social_snapshot(),
+            _social_task: {
+                let social_backend = backend.clone();
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(450))
+                            .await;
+                        let sb = social_backend.clone();
+                        let (snap, notifications) = cx
+                            .background_executor()
+                            .spawn(async move {
+                                (sb.social_snapshot(), sb.drain_social_notifications())
+                            })
+                            .await;
+                        let ok = this
+                            .update(cx, |this, cx| {
+                                let mut changed = this.social.version != snap.version;
+                                if changed {
+                                    this.social = snap;
+                                }
+                                if !notifications.is_empty() {
+                                    changed = true;
+                                    for notif in notifications {
+                                        match notif {
+                                            raesir_backend::steam::social::SocialNotification::FriendMessage {
+                                                friend_id,
+                                                friend_name,
+                                                text,
+                                            } => {
+                                                let viewing = this.friends_panel.open
+                                                    && this.friends_panel.selected_friend
+                                                        == Some(friend_id);
+                                                if viewing {
+                                                    this.backend.social_mark_read(friend_id);
+                                                    this.social = this.backend.social_snapshot();
+                                                } else {
+                                                    this.push_overlay_toast(
+                                                        raesir_backend::overlay::state::ToastKind::FriendMessage,
+                                                        friend_name,
+                                                        Some(text),
+                                                        cx,
+                                                    );
+                                                }
+                                            }
+                                            raesir_backend::steam::social::SocialNotification::GameInvite {
+                                                invite,
+                                            } => {
+                                                let game = invite
+                                                    .game_name
+                                                    .clone()
+                                                    .unwrap_or_else(|| format!("Steam App {}", invite.appid));
+                                                this.push_overlay_toast(
+                                                    raesir_backend::overlay::state::ToastKind::GameInvite,
+                                                    format!("{} invited you", invite.friend_name),
+                                                    Some(game),
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if changed {
+                                    cx.notify();
+                                }
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                    }
+                })
+            },
             sideload_modal: None,
             saves_modal: None,
             sync_modal: None,
@@ -523,6 +606,7 @@ impl Launcher {
             || self.diagnostic_log_open
             || self.replay_modal_open
             || self.overlay_modal_open
+            || self.friends_panel.open
             || self.replay_game_settings.is_some()
             || self.sideload_modal.is_some()
             || self.saves_modal.is_some()
@@ -1944,6 +2028,10 @@ impl Render for Launcher {
             show_drives: self.show_drive_filter(),
             query: self.query.clone(),
             menu: self.menu,
+            stats_open: self.stats_modal.is_some(),
+            friends_open: self.friends_panel.open,
+            friends_online: self.social.connected.then(|| self.social.online_count()),
+            friends_attention: self.social.unread_total() + self.social.invites.len() as u32,
             syncing: self.syncing,
             downloads: self.download_summary(),
             downloads_open: self.downloads_open,
@@ -1991,6 +2079,7 @@ impl Render for Launcher {
             || self.diagnostic_log_open
             || self.replay_modal_open
             || self.overlay_modal_open
+            || self.friends_panel.open
             || self.replay_game_settings.is_some()
             || self.sideload_modal.is_some()
             || self.saves_modal.is_some()
@@ -2145,6 +2234,13 @@ impl Render for Launcher {
                 if this.proton_modal.is_some() {
                     this.close_proton_manager(cx);
                     cx.stop_propagation();
+                    return;
+                }
+                if this.friends_panel.open {
+                    this.friends_panel.open = false;
+                    this.friends_panel.status_menu_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
                     return;
                 }
                 if this.overlay_modal_open {
@@ -2322,6 +2418,13 @@ impl Render for Launcher {
                         return;
                     }
                     if this.replay_game_settings.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                    if this.friends_panel.open {
+                        this.friends_panel.open = false;
+                        this.friends_panel.status_menu_open = false;
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -2573,7 +2676,7 @@ impl Render for Launcher {
                 d.child(self.eac_modal_view(cx))
             })
             .when(self.stats_modal.is_some(), |d| {
-                d.child(self.statistics_modal(cx))
+                d.child(self.statistics_modal(window, cx))
             })
             .when(self.replay_modal_open, |d| {
                 d.child(self.replay_settings_modal(cx))
@@ -2600,6 +2703,9 @@ impl Render for Launcher {
                 d.child(self.storage_modal_view(cx))
             })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
+            .when(self.friends_panel.open, |d| {
+                d.child(self.render_friends_panel(window, cx))
+            })
             .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))
             .when(self.confirm.is_some(), |d| {
                 d.child(self.confirm_uninstall(cx))
@@ -2804,6 +2910,13 @@ fn main() {
     }
     if args.len() == 4 && args[1] == "--steam-library-probe" {
         raesir_backend::steam_ipc::helper(
+            std::path::Path::new(&args[2]),
+            std::path::Path::new(&args[3]),
+        );
+        return;
+    }
+    if args.len() == 4 && args[1] == "--steam-social" {
+        raesir_backend::steam::social_ipc::helper(
             std::path::Path::new(&args[2]),
             std::path::Path::new(&args[3]),
         );
