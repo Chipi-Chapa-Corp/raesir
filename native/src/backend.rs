@@ -52,6 +52,7 @@ pub struct Backend {
     downloads: raesir_backend::downloads::Manager,
     client_downloads: raesir_backend::client_downloads::Manager,
     epic_v2_downloads: raesir_backend::epic_v2::downloads::Manager,
+    wargaming_updates: raesir_backend::wargaming::UpdateManager,
     replay: raesir_backend::replay::Manager,
     social: raesir_backend::steam::social::SocialManager,
     overlay_config: Mutex<raesir_backend::overlay::config::OverlayConfig>,
@@ -178,6 +179,7 @@ impl Backend {
             downloads,
             client_downloads,
             epic_v2_downloads,
+            wargaming_updates: raesir_backend::wargaming::UpdateManager::new(),
             replay,
             social,
             overlay_config,
@@ -538,6 +540,12 @@ impl Backend {
                 .iter()
                 .find(|g| g.key == key)
                 .ok_or("Game is no longer in the library")?;
+            if self.fixture.is_none()
+                && game.store == "wargaming"
+                && let Some(notice) = self.wargaming_updates.prelaunch_redirect(&report, game)?
+            {
+                return Ok(notice);
+            }
             let test_args =
                 if self.fixture.is_some() && raesir_backend::mods::diagnostic_launch_enabled() {
                     mod_test_args()?
@@ -735,19 +743,23 @@ impl Backend {
             &self.mangohud,
             &tools,
         )?;
-        let outcome = actions::launch_monitored(
-            &prepared.target,
-            &prepared.log_path,
-            std::time::Duration::from_secs(raesir_backend::diagnostics::FAST_EXIT_SECS),
-            &tuning.companions,
-            tuning.post_launch_script.clone(),
-        )?;
-        if let actions::MonitoredLaunch::FastExit {
-            exit_code,
-            elapsed_ms,
-            log,
-        } = outcome
-        {
+        let mut retried_wineserver = false;
+        loop {
+            let outcome = actions::launch_monitored(
+                &prepared.target,
+                &prepared.log_path,
+                std::time::Duration::from_secs(raesir_backend::diagnostics::FAST_EXIT_SECS),
+                &tuning.companions,
+                tuning.post_launch_script.clone(),
+            )?;
+            let actions::MonitoredLaunch::FastExit {
+                exit_code,
+                elapsed_ms,
+                log,
+            } = outcome
+            else {
+                break;
+            };
             let report = raesir_backend::launch_tuning::build_diagnostic_report(
                 game,
                 &tuning,
@@ -757,14 +769,32 @@ impl Backend {
                 exit_code,
                 elapsed_ms,
                 log,
-                Some(prepared.log_path),
+                Some(prepared.log_path.clone()),
                 &self.cache,
             );
+            if cfg!(target_os = "linux")
+                && !retried_wineserver
+                && report.findings.iter().any(|f| {
+                    matches!(
+                        f.problem,
+                        raesir_backend::diagnostics::DiagnosticProblem::WineserverMismatch
+                    )
+                })
+                && let Some(prefix) = prepared.prefix.as_deref()
+                && matches!(
+                    raesir_backend::runtime::stop_prefix_wineserver(prefix),
+                    Ok(cleanup) if cleanup.cleaned && cleanup.remaining == 0
+                )
+            {
+                retried_wineserver = true;
+                continue;
+            }
             let failed = exit_code.is_some_and(|code| code != 0) || !report.findings.is_empty();
             if failed {
                 *lock(&self.last_diagnostic) = Some(report);
                 return Err("LAUNCH_DIAGNOSTIC".into());
             }
+            break;
         }
         Ok(action
             .note
@@ -866,23 +896,16 @@ impl Backend {
                     .ok_or("Game is no longer in the library")?;
                 let tuning = self.tuning.get(&game.key);
                 let prefix = self.game_prefix(game, &tuning);
-                let build = self.proton.resolve_build(tuning.runner.as_deref());
-                let server = build
-                    .as_ref()
-                    .and_then(raesir_backend::proton::prefixes::wineserver_for_build)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .or_else(|| raesir_backend::discovery::program("wineserver"))
-                    .ok_or("Could not find wineserver")?;
-                let target = ActionTarget::Command {
-                    program: server,
-                    args: vec!["-k".into()],
-                    env: std::collections::BTreeMap::from([(
-                        "WINEPREFIX".into(),
-                        prefix.to_string_lossy().into_owned(),
-                    )]),
-                    cwd: None,
-                };
-                let _ = actions::run_to_completion(&target);
+                let cleanup = raesir_backend::runtime::stop_prefix_wineserver(&prefix)?;
+                if cleanup.remaining > 0 {
+                    return Err(
+                        "Could not stop the running wineserver for this prefix. Close the game or launcher in Steam and try again."
+                            .into(),
+                    );
+                }
+                if !cleanup.cleaned {
+                    return Err("No running wineserver was found for this prefix.".into());
+                }
                 Ok("Stopped stale wineserver".into())
             }
             DiagnosticFix::DisableSandbox => {
@@ -1083,12 +1106,9 @@ impl Backend {
             return PathBuf::from(custom);
         }
         if let Some(action) = &game.launch
-            && let ActionTarget::Command { env, .. } = &action.target
-            && let Some(existing) = env
-                .get("WINEPREFIX")
-                .or_else(|| env.get("STEAM_COMPAT_DATA_PATH"))
+            && let Some(existing) = raesir_backend::launch_tuning::command_prefix(&action.target)
         {
-            return PathBuf::from(existing);
+            return existing;
         }
         raesir_backend::proton::prefixes::default_prefix_for_game(&self.data, &game.key)
     }
@@ -1100,6 +1120,10 @@ impl Backend {
             .resolve_build(tuning.runner.as_deref())
             .ok_or("No Proton or Wine build available")?;
         let prefix = self.game_prefix(game, &tuning);
+        let _ = raesir_backend::runtime::ensure_compatible_wineserver(
+            &prefix,
+            raesir_backend::proton::prefixes::wineserver_for_build(&build).as_deref(),
+        );
         let umu_id = self
             .resolved_umu_id(game, tuning.umu_game_id.as_deref())
             .map(|r| r.id);
@@ -1118,6 +1142,10 @@ impl Backend {
             .resolve_build(tuning.runner.as_deref())
             .ok_or("No Proton or Wine build available")?;
         let prefix = self.game_prefix(game, &tuning);
+        let _ = raesir_backend::runtime::ensure_compatible_wineserver(
+            &prefix,
+            raesir_backend::proton::prefixes::wineserver_for_build(&build).as_deref(),
+        );
         let cmd = raesir_backend::proton::prefixes::build_winetricks_command(
             &build, &prefix, verbs, false,
         )?;
@@ -1131,6 +1159,10 @@ impl Backend {
             .resolve_build(tuning.runner.as_deref())
             .ok_or("No Proton or Wine build available")?;
         let prefix = self.game_prefix(game, &tuning);
+        let _ = raesir_backend::runtime::ensure_compatible_wineserver(
+            &prefix,
+            raesir_backend::proton::prefixes::wineserver_for_build(&build).as_deref(),
+        );
         let umu_id = self
             .resolved_umu_id(game, tuning.umu_game_id.as_deref())
             .map(|r| r.id);
@@ -1335,12 +1367,14 @@ impl Backend {
         self.fixture.is_none()
             && (self.client_downloads.observing()
                 || self.epic_v2_downloads.observing()
+                || self.wargaming_updates.observing()
                 || self.maintenance.has_active())
     }
 
     pub fn download_progress(&self) -> HashMap<String, Progress> {
         if self.fixture.is_none() {
             self.downloads.advance_queue();
+            self.wargaming_updates.refresh();
             if let Some(report) = self
                 .report
                 .read()
@@ -1473,6 +1507,18 @@ impl Backend {
             {
                 return Ok(());
             }
+            if key.starts_with("wargaming:") {
+                if !resume {
+                    return Err("Pause updates directly in Wargaming Game Center.".into());
+                }
+                if !allow_start {
+                    return Ok(());
+                }
+                if self.wargaming_updates.start_update(&report, key)? {
+                    return Ok(());
+                }
+                return Err("This game has no available update".into());
+            }
         }
         if self.downloads.request(key).is_some() {
             return self.downloads.control(key, resume);
@@ -1536,6 +1582,7 @@ impl Backend {
         );
         progress.extend(self.client_downloads.snapshot());
         progress.extend(self.epic_v2_downloads.snapshot());
+        progress.extend(self.wargaming_updates.snapshot());
         progress.extend(self.maintenance.snapshot());
         if self.fixture.is_some()
             && let Ok(bytes) = std::fs::read(self.data.join("download-progress.json"))
@@ -1550,6 +1597,7 @@ impl Backend {
         self.downloads.finish();
         self.client_downloads.finish();
         self.epic_v2_downloads.finish();
+        self.wargaming_updates.finish();
         self.maintenance.finish();
         self.handoffs
             .lock()
@@ -1935,12 +1983,14 @@ impl Backend {
         self.steam_actions(&mut (*report).clone());
         let mut errors = self.downloads.check_updates(&report, force);
         errors.extend(self.client_downloads.refresh(&report, true));
+        errors.extend(self.wargaming_updates.check_updates(&report, force));
         if self.automatic_game_updates() {
             let steam_running = self.steam.running();
             for (key, progress) in self.current_download_progress() {
                 if progress.operation == Operation::Update
                     && progress.phase == Phase::Available
                     && progress.controllable
+                    && !key.starts_with("wargaming:")
                     && (!key.starts_with("steam:")
                         || (steam_running && progress.scheduled_at.is_none()))
                     && let Err(error) = self.control_download_with_steam_start(&key, true, false)

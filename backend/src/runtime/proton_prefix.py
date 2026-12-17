@@ -137,7 +137,7 @@ def wine_exe_name(directory):
     return os.path.basename(command).lower()
 
 
-def scan_processes(compat, prefix):
+def scan_processes(target_paths):
     uid = os.getuid()
     self_pid = os.getpid()
     parent_pid = os.getppid()
@@ -175,7 +175,7 @@ def scan_processes(compat, prefix):
         if instance_id and env_compat:
             instance_compats.setdefault(instance_id, set()).add(env_compat)
 
-        if env_compat != compat and env_prefix != prefix:
+        if env_compat not in target_paths and env_prefix not in target_paths:
             continue
 
         is_wine = exe_name in WINE_LOADERS
@@ -247,33 +247,38 @@ def cleanup_prefix(matched, steam_client_instances, instance_compats, compat, fl
         return
 
     # Stop dedicated Flatpak containers that belong exclusively to this prefix.
-    if flatpak_app:
-        kill_instances = set()
-        for proc in matched:
-            fp_info = proc["flatpak"]
-            if not fp_info or fp_info.get("app") != flatpak_app:
+    kill_instances = set()
+    for proc in matched:
+        fp_info = proc["flatpak"]
+        if not fp_info:
+            continue
+        fp_app = fp_info.get("app")
+        if flatpak_app:
+            if fp_app != flatpak_app:
                 continue
-            instance = fp_info["instance-id"]
-            if instance in steam_client_instances:
-                continue
-            compats = instance_compats.get(instance, set())
-            if compats and compats != {compat}:
-                continue
-            kill_instances.add(instance)
-        for instance in sorted(kill_instances):
-            try:
-                subprocess.run(
-                    ["flatpak", "kill", instance],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=5,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-        if kill_instances and wait_gone(matched, 2.0):
-            return
+        elif not is_steam_runtime_container(fp_info, fp_app):
+            continue
+        instance = fp_info["instance-id"]
+        if instance in steam_client_instances:
+            continue
+        compats = instance_compats.get(instance, set())
+        if compats and compats != {compat}:
+            continue
+        kill_instances.add(instance)
+    for instance in sorted(kill_instances):
+        try:
+            subprocess.run(
+                ["flatpak", "kill", instance],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if kill_instances and wait_gone(matched, 2.0):
+        return
 
     # Signal any remaining prefix processes (e.g. non-Flatpak wedged Wine procs).
     survivors = [
@@ -305,17 +310,53 @@ def filter_container_env(env):
     }
 
 
+def wineserver_matches(server, expected_wineserver):
+    if not expected_wineserver:
+        return True
+    exe = server["exe"]
+    if exe.endswith(" (deleted)"):
+        return False
+    return norm_path(exe) == expected_wineserver
+
+
+def remaining_count(matched):
+    return sum(
+        1
+        for p in matched
+        if (p["is_wineserver"] or p["is_wine"] or p["is_pv_adverb"])
+        and pid_alive(p["pid"], p["started"])
+    )
+
+
 def run(request):
-    compat = norm_path(request.get("compat"))
-    if not compat or compat == "/" or not os.path.isdir(compat):
-        return {"action": "launch_fresh"}
-    prefix = norm_path(os.path.join(compat, "pfx"))
+    raw_compat = norm_path(request.get("compat"))
+    if not raw_compat or raw_compat == "/" or not os.path.isdir(raw_compat):
+        return {"action": "launch_fresh", "cleaned": False, "remaining": 0}
+    if os.path.basename(raw_compat) == "pfx":
+        compat = norm_path(os.path.dirname(raw_compat))
+        prefix = raw_compat
+    else:
+        compat = raw_compat
+        prefix = norm_path(os.path.join(raw_compat, "pfx"))
+    target_paths = {p for p in (compat, prefix) if p and p != "/"}
     flatpak_app = request.get("flatpak_app")
     inspect_only = bool(request.get("inspect_only"))
+    force_cleanup = bool(request.get("force_cleanup"))
+    expected_wineserver = norm_path(request.get("expected_wineserver"))
 
-    matched, steam_client_instances, instance_compats = scan_processes(compat, prefix)
+    matched, steam_client_instances, instance_compats = scan_processes(target_paths)
     if not matched:
-        return {"action": "launch_fresh"}
+        return {"action": "launch_fresh", "cleaned": False, "remaining": 0}
+
+    if force_cleanup:
+        if not inspect_only:
+            cleanup_prefix(matched, steam_client_instances, instance_compats, compat, flatpak_app)
+        return {
+            "action": "launch_fresh",
+            "cleaned": not inspect_only,
+            "stale": True,
+            "remaining": remaining_count(matched),
+        }
 
     servers = [p for p in matched if p["is_wineserver"]]
     has_active_app = any(
@@ -325,11 +366,14 @@ def run(request):
         and p["wine_exe"] not in AUXILIARY_EXECUTABLES
         for p in matched
     )
+    server_compatible = bool(servers) and all(
+        wineserver_matches(server, expected_wineserver) for server in servers
+    )
 
-    if servers and has_active_app:
+    if server_compatible and has_active_app:
         server = servers[0]
         if not flatpak_app:
-            return {"action": "launch_fresh"}
+            return {"action": "launch_fresh", "cleaned": False, "remaining": 0}
         fp_info = server["flatpak"]
         if not is_steam_runtime_container(fp_info, flatpak_app):
             return {
@@ -357,11 +401,17 @@ def run(request):
             "env": filter_container_env(adverb["env"]),
         }
 
-    # Either wineserver died leaving wedged processes behind, or only Wine
+    # Either wineserver died leaving wedged processes behind, a different
+    # Wine/Proton version's wineserver is holding this prefix, or only Wine
     # daemons and orphaned helpers remain with no active game or launcher.
     if not inspect_only:
         cleanup_prefix(matched, steam_client_instances, instance_compats, compat, flatpak_app)
-    return {"action": "launch_fresh", "cleaned": not inspect_only, "stale": True}
+    return {
+        "action": "launch_fresh",
+        "cleaned": not inspect_only,
+        "stale": True,
+        "remaining": remaining_count(matched),
+    }
 
 
 try:

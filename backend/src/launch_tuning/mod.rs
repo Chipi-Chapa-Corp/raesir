@@ -368,11 +368,7 @@ pub fn apply_tuning(
     let mut run_kind = detect_run_kind(&program, &args, &env);
 
     // 1. Runner & prefix overrides (Linux)
-    let mut active_prefix: Option<PathBuf> = env
-        .get("WINEPREFIX")
-        .or_else(|| env.get("STEAM_COMPAT_DATA_PATH"))
-        .map(PathBuf::from)
-        .or_else(|| flatpak_steam_env_value(&program, &args, "STEAM_COMPAT_DATA_PATH").map(PathBuf::from));
+    let mut active_prefix: Option<PathBuf> = command_prefix(base);
 
     if cfg!(target_os = "linux") {
         let selected_build = tuning
@@ -727,6 +723,23 @@ fn flatpak_steam_app_index(program: &str, args: &[String]) -> Option<usize> {
         .rposition(|a| !a.starts_with('-'))
         .map(|i| i + 1)
         .filter(|&i| args[i] == "com.valvesoftware.Steam")
+}
+
+pub fn command_prefix(target: &ActionTarget) -> Option<PathBuf> {
+    let ActionTarget::Command {
+        program, args, env, ..
+    } = target
+    else {
+        return None;
+    };
+    env.get("WINEPREFIX")
+        .or_else(|| env.get("STEAM_COMPAT_DATA_PATH"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            flatpak_steam_env_value(program, args, "STEAM_COMPAT_DATA_PATH")
+                .or_else(|| flatpak_steam_env_value(program, args, "WINEPREFIX"))
+                .map(PathBuf::from)
+        })
 }
 
 fn flatpak_steam_env_value<'a>(program: &str, args: &'a [String], key: &str) -> Option<&'a str> {

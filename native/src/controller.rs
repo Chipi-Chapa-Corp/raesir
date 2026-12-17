@@ -701,9 +701,22 @@ impl Launcher {
             this.update(cx, |this, cx| {
                 this.pending_action = None;
                 if launching {
-                    if result.is_err() {
+                    let redirected_to_update = result.is_ok()
+                        && this
+                            .backend
+                            .current_download_progress()
+                            .get(&key)
+                            .is_some_and(|p| p.blocks_play());
+                    if result.is_err() || redirected_to_update {
                         this.game_activity.remove(&key);
                         this.refresh_game_activity(cx);
+                        if redirected_to_update {
+                            this.set_download_progress(
+                                this.backend.current_download_progress(),
+                                cx,
+                            );
+                            this.watch_downloads(cx);
+                        }
                     } else if let Some(session) = this.game_activity.get_mut(&key) {
                         this.backend.record_launched_game(&key);
                         let save_backend = this.backend.clone();

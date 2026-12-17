@@ -57,6 +57,7 @@ pub mod sync;
 pub mod updater;
 pub mod util;
 mod vdf;
+pub mod wargaming;
 mod xbox_store;
 
 #[cfg(all(test, unix))]
