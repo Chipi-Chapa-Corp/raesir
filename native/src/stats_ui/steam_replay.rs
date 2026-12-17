@@ -625,7 +625,7 @@ fn steam_error_stage(year: i32, error: &SteamReplayError, cx: &mut Context<Launc
         )
         .child(
             div()
-                .text_size(rems(1.05))
+                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                 .text_color(rgb(theme::TEXT_MID))
                 .text_center()
                 .whitespace_normal()

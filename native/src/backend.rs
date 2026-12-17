@@ -4515,6 +4515,14 @@ impl Backend {
         self.social.mark_chat_read(friend_id);
     }
 
+    pub fn social_ack_read(&self, friend_id: u64) {
+        self.social.ack_chat_read(friend_id);
+    }
+
+    pub fn social_set_active_chat(&self, friend_id: Option<u64>) {
+        self.social.set_active_chat(friend_id);
+    }
+
     pub fn social_dismiss_invite(&self, invite_id: &str) {
         self.social.dismiss_invite(invite_id);
     }

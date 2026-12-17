@@ -401,7 +401,7 @@ impl OverlayCapsule {
                 )
                 .child(
                     div()
-                        .text_size(rems(0.84))
+                        .text_size(rems(1.05))
                         .text_color(rgb(theme::TEXT_DIM))
                         .text_center()
                         .child(
@@ -474,7 +474,7 @@ impl OverlayCapsule {
                                 .child(
                                     div()
                                         .truncate()
-                                        .text_size(rems(0.76))
+                                        .text_size(rems(1.0))
                                         .text_color(rgb(theme::TEXT_DIM))
                                         .child(friend_subtitle(friend)),
                                 ),
@@ -489,7 +489,7 @@ impl OverlayCapsule {
                                     .rounded_full()
                                     .bg(rgb(theme::ACCENT))
                                     .text_color(rgb(0x16181a))
-                                    .text_size(rems(0.76))
+                                    .text_size(rems(1.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .cursor_pointer()
                                     .child("Join")
@@ -533,7 +533,7 @@ impl OverlayCapsule {
                                     .py(rems(0.25))
                                     .rounded_full()
                                     .bg(rgba(theme::INK_ELEVATED))
-                                    .text_size(rems(0.76))
+                                    .text_size(rems(1.0))
                                     .cursor_pointer()
                                     .child("Invite")
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -596,13 +596,13 @@ impl OverlayCapsule {
                                         .gap(rems(0.1))
                                         .child(
                                             div()
-                                                .text_size(rems(0.84))
+                                                .text_size(rems(1.05))
                                                 .child(msg.text.clone()),
                                         )
                                         .when(!time.is_empty(), |d| {
                                             d.child(
                                                 div()
-                                                    .text_size(rems(0.66))
+                                                    .text_size(rems(1.0))
                                                     .text_color(rgb(theme::TEXT_DIM))
                                                     .child(time),
                                             )
@@ -644,7 +644,7 @@ impl OverlayCapsule {
                                         .caret_color(rgb_to_hsla(rgb(theme::ACCENT)))
                                         .flex_1()
                                         .whitespace_nowrap()
-                                        .text_size(rems(0.86))
+                                        .text_size(rems(1.05))
                                         .text_color(rgb(theme::TEXT_HI)),
                                 ),
                         )
@@ -717,7 +717,7 @@ impl OverlayCapsule {
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(rems(0.78))
+                                                .text_size(rems(1.0))
                                                 .text_color(rgb(theme::TEXT_MID))
                                                 .child(game),
                                         ),
@@ -736,7 +736,7 @@ impl OverlayCapsule {
                                                 .bg(rgb(theme::ACCENT))
                                                 .text_color(rgb(0x16181a))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(rems(0.76))
+                                                .text_size(rems(1.0))
                                                 .cursor_pointer()
                                                 .child("Join")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -861,7 +861,7 @@ impl OverlayCapsule {
                                                         .rounded_full()
                                                         .bg(rgb(theme::ACCENT))
                                                         .text_color(rgb(0x16181a))
-                                                        .text_size(rems(0.68))
+                                                        .text_size(rems(1.0))
                                                         .font_weight(FontWeight::BOLD)
                                                         .child(friend.unread_count.to_string()),
                                                 )
@@ -870,7 +870,7 @@ impl OverlayCapsule {
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(rems(0.75))
+                                            .text_size(rems(1.0))
                                             .text_color(rgb(theme::TEXT_DIM))
                                             .child(friend_subtitle(friend)),
                                     ),
@@ -884,7 +884,7 @@ impl OverlayCapsule {
                                         .rounded_full()
                                         .bg(rgba(theme::ACCENT_SOFT))
                                         .text_color(rgb(theme::ACCENT_HI))
-                                        .text_size(rems(0.74))
+                                        .text_size(rems(1.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .cursor_pointer()
                                         .child("Join")
@@ -926,7 +926,7 @@ impl OverlayCapsule {
                                         .rounded_full()
                                         .bg(rgba(theme::INK_ELEVATED))
                                         .text_color(rgb(theme::TEXT_HI))
-                                        .text_size(rems(0.74))
+                                        .text_size(rems(1.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .cursor_pointer()
                                         .child("Invite")

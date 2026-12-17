@@ -1,7 +1,8 @@
 use crate::steam::social::{
-    ChatMessage, FriendGame, FriendInfo, GameInvite, PersonaState, SelfProfile,
-    SocialCapabilities, SocialCommand, SocialEvent, parse_invite_from_text,
+    ActiveChatSession, ChatMessage, FriendGame, FriendInfo, GameInvite, PersonaState, SelfProfile,
+    SocialCapabilities, SocialCommand, SocialEvent, clean_steam_bbcode, parse_invite_from_text,
 };
+use prost::Message;
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -76,29 +77,44 @@ fn run_loop(root: &Path, avatar_dir: &Path) {
             .to_string_lossy()
             .contains("com.valvesoftware.Steam");
     let mut last_rotate = Instant::now();
+    let mut last_session_poll = Instant::now();
     let mut last_poll = Instant::now();
     loop {
         if closed_rx.try_recv().is_ok() {
             break;
         }
-        if rotate_cross_ns && last_rotate.elapsed() >= Duration::from_millis(1200) {
+        let rotate_threshold = if bridge.has_pending_unified() {
+            Duration::from_millis(1650)
+        } else {
+            Duration::from_millis(1200)
+        };
+        if rotate_cross_ns && last_rotate.elapsed() >= rotate_threshold {
             last_rotate = Instant::now();
             if let Err(reason) = bridge.rotate_pipe() {
                 emit(&SocialEvent::Disconnected { reason });
                 break;
             }
         }
+        let mut shutdown = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             if matches!(cmd, SocialCommand::Shutdown) {
-                return;
+                shutdown = true;
+                break;
             }
             bridge.handle_command(cmd);
+        }
+        if shutdown {
+            break;
         }
         if !bridge.pump_callbacks() {
             emit(&SocialEvent::Disconnected {
                 reason: "Steam client session ended".into(),
             });
             break;
+        }
+        if last_session_poll.elapsed() >= Duration::from_millis(1500) {
+            last_session_poll = Instant::now();
+            bridge.poll_active_sessions();
         }
         if last_poll.elapsed() >= Duration::from_secs(6) {
             last_poll = Instant::now();
@@ -113,6 +129,7 @@ fn run_loop(root: &Path, avatar_dir: &Path) {
         }
         thread::sleep(Duration::from_millis(50));
     }
+    bridge.restore_muted_friend_sync();
 }
 
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
@@ -130,6 +147,136 @@ mod native {
     const CB_FRIEND_RICH_PRESENCE_UPDATE: i32 = 336;
     const CB_GAME_CONNECTED_FRIEND_CHAT_MSG: i32 = 343;
     const CB_LOBBY_INVITE: i32 = 503;
+    const CB_UNIFIED_MESSAGES_SEND_METHOD_RESULT: i32 = 2501;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct GetRecentMessagesRequest {
+        #[prost(fixed64, optional, tag = "1")]
+        steamid1: Option<u64>,
+        #[prost(fixed64, optional, tag = "2")]
+        steamid2: Option<u64>,
+        #[prost(uint32, optional, tag = "3")]
+        count: Option<u32>,
+        #[prost(bool, optional, tag = "4")]
+        most_recent_conversation: Option<bool>,
+        #[prost(bool, optional, tag = "6")]
+        bbcode_format: Option<bool>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct UnifiedFriendMessage {
+        #[prost(uint32, optional, tag = "1")]
+        accountid: Option<u32>,
+        #[prost(uint32, optional, tag = "2")]
+        timestamp: Option<u32>,
+        #[prost(string, optional, tag = "3")]
+        message: Option<String>,
+        #[prost(uint32, optional, tag = "4")]
+        ordinal: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct GetRecentMessagesResponse {
+        #[prost(message, repeated, tag = "1")]
+        messages: Vec<UnifiedFriendMessage>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct GetActiveMessageSessionsRequest {
+        #[prost(bool, optional, tag = "2")]
+        only_sessions_with_messages: Option<bool>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct UnifiedMessageSession {
+        #[prost(uint32, optional, tag = "1")]
+        accountid_friend: Option<u32>,
+        #[prost(uint32, optional, tag = "2")]
+        last_message: Option<u32>,
+        #[prost(uint32, optional, tag = "3")]
+        last_view: Option<u32>,
+        #[prost(uint32, optional, tag = "4")]
+        unread_message_count: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct GetActiveMessageSessionsResponse {
+        #[prost(message, repeated, tag = "1")]
+        message_sessions: Vec<UnifiedMessageSession>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct AckMessageNotification {
+        #[prost(fixed64, optional, tag = "1")]
+        steamid_partner: Option<u64>,
+        #[prost(uint32, optional, tag = "2")]
+        timestamp: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct SendFriendMessageRequest {
+        #[prost(fixed64, optional, tag = "1")]
+        steamid: Option<u64>,
+        #[prost(int32, optional, tag = "2")]
+        chat_entry_type: Option<i32>,
+        #[prost(string, optional, tag = "3")]
+        message: Option<String>,
+        #[prost(bool, optional, tag = "4")]
+        contains_bbcode: Option<bool>,
+        #[prost(bool, optional, tag = "5")]
+        echo_to_sender: Option<bool>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct SendFriendMessageResponse {
+        #[prost(uint32, optional, tag = "2")]
+        server_timestamp: Option<u32>,
+    }
+
+    #[derive(Clone, PartialEq, Message, serde::Serialize, serde::Deserialize)]
+    struct PerFriendPreferencesProto {
+        #[prost(fixed32, optional, tag = "1")]
+        accountid: Option<u32>,
+        #[prost(string, optional, tag = "2")]
+        nickname: Option<String>,
+        #[prost(int32, optional, tag = "3")]
+        notifications_showingame: Option<i32>,
+        #[prost(int32, optional, tag = "4")]
+        notifications_showonline: Option<i32>,
+        #[prost(int32, optional, tag = "5")]
+        notifications_showmessages: Option<i32>,
+        #[prost(int32, optional, tag = "6")]
+        sounds_showingame: Option<i32>,
+        #[prost(int32, optional, tag = "7")]
+        sounds_showonline: Option<i32>,
+        #[prost(int32, optional, tag = "8")]
+        sounds_showmessages: Option<i32>,
+        #[prost(int32, optional, tag = "9")]
+        notifications_sendmobile: Option<i32>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct GetPerFriendPreferencesResponse {
+        #[prost(message, repeated, tag = "1")]
+        preferences: Vec<PerFriendPreferencesProto>,
+    }
+
+    #[derive(Clone, PartialEq, Message)]
+    struct SetPerFriendPreferencesRequest {
+        #[prost(message, optional, tag = "1")]
+        preferences: Option<PerFriendPreferencesProto>,
+    }
+
+    const NOTIF_SETTING_NEVER: i32 = 2;
+
+    #[derive(Clone, Copy)]
+    enum PendingUnified {
+        RecentMessages { friend_id: u64 },
+        ActiveSessions,
+        SendMessage { request_id: u64, friend_id: u64 },
+        GetPerFriendPreferences,
+        SetPerFriendPreferences,
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -402,16 +549,26 @@ mod native {
         steam_user: Object,
         steam_friends: Object,
         steam_utils: Object,
+        steam_unified_messages: Option<Object>,
         client_friends: Option<Object>,
         cf_slots: ClientFriendsSlots,
         client_matchmaking: Option<Object>,
         cmm_slots: ClientMatchmakingSlots,
         b_get_callback: unsafe extern "C" fn(i32, *mut CallbackMsg) -> bool,
         free_last_callback: unsafe extern "C" fn(i32),
+        root: PathBuf,
         avatar_dir: PathBuf,
         avatar_cache: HashMap<u64, (i32, PathBuf)>,
         self_id: u64,
         next_msg_id: u64,
+        next_unified_ctx: u64,
+        pending_unified: HashMap<u64, PendingUnified>,
+        sessions_initialized: bool,
+        session_state: HashMap<u64, (u64, u32)>,
+        prefs_loaded: bool,
+        per_friend_prefs: HashMap<u32, PerFriendPreferencesProto>,
+        muted_friend: Option<(u64, PerFriendPreferencesProto)>,
+        desired_active_chat: Option<u64>,
         last_game_fingerprint: HashMap<u64, (u32, u64, String)>,
     }
 
@@ -502,6 +659,13 @@ mod native {
                 if steam_user.is_null() || steam_friends.is_null() || steam_utils.is_null() {
                     return Err(release_on_err("Steam friends interfaces unavailable"));
                 }
+                let um_ptr = method::<GetIfFn>(client, 12)(
+                    client,
+                    user_handle,
+                    pipe,
+                    c"STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001".as_ptr(),
+                );
+                let steam_unified_messages = (!um_ptr.is_null()).then_some(um_ptr);
 
                 if !method::<unsafe extern "C" fn(Object) -> bool>(steam_user, 1)(steam_user) {
                     return Err(release_on_err("Steam is currently offline or signing in"));
@@ -630,19 +794,33 @@ mod native {
                     steam_user,
                     steam_friends,
                     steam_utils,
+                    steam_unified_messages,
                     client_friends,
                     cf_slots,
                     client_matchmaking,
                     cmm_slots,
                     b_get_callback,
                     free_last_callback,
+                    root: root.to_path_buf(),
                     avatar_dir: avatar_dir.to_path_buf(),
                     avatar_cache: HashMap::new(),
                     self_id,
                     next_msg_id: 1,
+                    next_unified_ctx: 1,
+                    pending_unified: HashMap::new(),
+                    sessions_initialized: false,
+                    session_state: HashMap::new(),
+                    prefs_loaded: false,
+                    per_friend_prefs: HashMap::new(),
+                    muted_friend: None,
+                    desired_active_chat: None,
                     last_game_fingerprint: HashMap::new(),
                 })
             }
+        }
+
+        pub fn has_pending_unified(&self) -> bool {
+            !self.pending_unified.is_empty()
         }
 
         pub fn rotate_pipe(&mut self) -> Result<(), String> {
@@ -650,6 +828,7 @@ mod native {
             type GetUtilsFn = unsafe extern "C" fn(Object, i32, *const c_char) -> Object;
 
             let _ = self.pump_callbacks();
+            let replay: Vec<PendingUnified> = self.pending_unified.drain().map(|(_, p)| p).collect();
             unsafe {
                 let _ = method::<unsafe extern "C" fn(Object, bool) -> bool>(
                     self.steam_friends,
@@ -715,11 +894,18 @@ mod native {
                     );
                     return Err("Steam friends interfaces unavailable".into());
                 }
+                let um_ptr = method::<GetIfFn>(self.client, 12)(
+                    self.client,
+                    user_handle,
+                    pipe,
+                    c"STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001".as_ptr(),
+                );
                 self.pipe = pipe;
                 self.user_handle = user_handle;
                 self.steam_user = steam_user;
                 self.steam_friends = steam_friends;
                 self.steam_utils = steam_utils;
+                self.steam_unified_messages = (!um_ptr.is_null()).then_some(um_ptr);
                 if !self.engine.is_null() {
                     if self.client_friends.is_some() {
                         let cf = method::<GetIfFn>(self.engine, 13)(
@@ -744,14 +930,32 @@ mod native {
                     self.steam_friends,
                     64,
                 )(self.steam_friends, true);
-                Ok(())
             }
+            for item in replay {
+                match item {
+                    PendingUnified::RecentMessages { friend_id } => {
+                        self.request_recent_messages(friend_id);
+                    }
+                    PendingUnified::ActiveSessions => {
+                        self.request_active_sessions();
+                    }
+                    PendingUnified::SendMessage { request_id, .. } => {
+                        emit_result(request_id, Err("Steam session rotated while sending".into()));
+                    }
+                    PendingUnified::GetPerFriendPreferences => {
+                        self.request_per_friend_preferences();
+                    }
+                    PendingUnified::SetPerFriendPreferences => {}
+                }
+            }
+            Ok(())
         }
 
         pub fn capabilities(&self) -> SocialCapabilities {
+            let can_set_status = steam_status_dispatch_available(&self.root)
+                || (self.client_friends.is_some() && self.cf_slots.set_persona_state.is_some());
             SocialCapabilities {
-                can_set_status: self.client_friends.is_some()
-                    && self.cf_slots.set_persona_state.is_some(),
+                can_set_status,
                 can_hot_join: self.client_friends.is_some()
                     && (self.cf_slots.notify_lobby_join.is_some()
                         || self.cf_slots.notify_rich_presence_join.is_some()),
@@ -794,6 +998,22 @@ mod native {
                 friends,
                 capabilities: self.capabilities(),
             });
+            self.request_active_sessions();
+            if !self.prefs_loaded {
+                self.request_per_friend_preferences();
+            }
+        }
+
+        pub fn poll_active_sessions(&mut self) {
+            if self.steam_unified_messages.is_none()
+                || self
+                    .pending_unified
+                    .values()
+                    .any(|p| matches!(p, PendingUnified::ActiveSessions))
+            {
+                return;
+            }
+            self.request_active_sessions();
         }
 
         pub fn refresh_self(&mut self) {
@@ -879,11 +1099,7 @@ mod native {
                     self.steam_friends,
                     0,
                 )(self.steam_friends));
-                let state = PersonaState::from_steam_enum(
-                    method::<unsafe extern "C" fn(Object) -> i32>(self.steam_friends, 2)(
-                        self.steam_friends,
-                    ),
-                );
+                let state = self.friend_persona_state(self.self_id);
                 let avatar_path = self.ensure_avatar(self.self_id);
                 let in_game = self.read_friend_game(self.self_id);
                 SelfProfile {
@@ -1192,7 +1408,370 @@ mod native {
                         });
                     }
                 }
+                CB_UNIFIED_MESSAGES_SEND_METHOD_RESULT => {
+                    if payload.len() >= 24 {
+                        let handle = u64::from_le_bytes(payload[0..8].try_into().unwrap());
+                        let eresult = u32::from_le_bytes(payload[16..20].try_into().unwrap());
+                        let response_size = u32::from_le_bytes(payload[20..24].try_into().unwrap());
+                        self.handle_unified_response(handle, eresult, response_size);
+                    }
+                }
                 _ => {}
+            }
+        }
+
+        fn send_unified_method(
+            &mut self,
+            method_name: &CStr,
+            body: &[u8],
+            pending: PendingUnified,
+        ) {
+            let Some(um) = self.steam_unified_messages else {
+                return;
+            };
+            let ctx = self.next_unified_ctx;
+            self.next_unified_ctx += 1;
+            let handle = unsafe {
+                method::<unsafe extern "C" fn(Object, *const c_char, *const u8, u32, u64) -> u64>(
+                    um, 0,
+                )(um, method_name.as_ptr(), body.as_ptr(), body.len() as u32, ctx)
+            };
+            if handle != 0 {
+                self.pending_unified.insert(handle, pending);
+            }
+        }
+
+        fn request_recent_messages(&mut self, friend_id: u64) {
+            let req = GetRecentMessagesRequest {
+                steamid1: Some(self.self_id),
+                steamid2: Some(friend_id),
+                count: Some(100),
+                most_recent_conversation: Some(false),
+                bbcode_format: Some(true),
+            };
+            self.send_unified_method(
+                c"FriendMessages.GetRecentMessages#1",
+                &req.encode_to_vec(),
+                PendingUnified::RecentMessages { friend_id },
+            );
+        }
+
+        fn request_active_sessions(&mut self) {
+            let req = GetActiveMessageSessionsRequest {
+                only_sessions_with_messages: Some(true),
+            };
+            self.send_unified_method(
+                c"FriendMessages.GetActiveMessageSessions#1",
+                &req.encode_to_vec(),
+                PendingUnified::ActiveSessions,
+            );
+        }
+
+        fn request_per_friend_preferences(&mut self) {
+            self.send_unified_method(
+                c"Player.GetPerFriendPreferences#1",
+                &[],
+                PendingUnified::GetPerFriendPreferences,
+            );
+        }
+
+        fn muted_restore_path(&self) -> PathBuf {
+            self.avatar_dir.join("muted_friend_restore.json")
+        }
+
+        fn send_per_friend_preferences(&mut self, prefs: &PerFriendPreferencesProto) {
+            let req = SetPerFriendPreferencesRequest {
+                preferences: Some(prefs.clone()),
+            };
+            self.send_unified_method(
+                c"Player.SetPerFriendPreferences#1",
+                &req.encode_to_vec(),
+                PendingUnified::SetPerFriendPreferences,
+            );
+        }
+
+        fn apply_active_chat_mute(&mut self, friend_id: Option<u64>) {
+            self.desired_active_chat = friend_id;
+            if self.steam_unified_messages.is_none() || !self.prefs_loaded {
+                return;
+            }
+            if self.muted_friend.as_ref().map(|(id, _)| *id) == friend_id {
+                return;
+            }
+            if let Some((_old_id, orig)) = self.muted_friend.take() {
+                self.send_per_friend_preferences(&orig);
+                let _ = fs::remove_file(self.muted_restore_path());
+            }
+            let Some(fid) = friend_id else {
+                return;
+            };
+            let accountid = fid.saturating_sub(STEAM_ID_BASE) as u32;
+            if accountid == 0 {
+                return;
+            }
+            let orig = self
+                .per_friend_prefs
+                .get(&accountid)
+                .cloned()
+                .unwrap_or_else(|| PerFriendPreferencesProto {
+                    accountid: Some(accountid),
+                    nickname: None,
+                    notifications_showingame: Some(0),
+                    notifications_showonline: Some(0),
+                    notifications_showmessages: Some(0),
+                    sounds_showingame: Some(0),
+                    sounds_showonline: Some(0),
+                    sounds_showmessages: Some(0),
+                    notifications_sendmobile: Some(0),
+                });
+            if orig.notifications_showmessages == Some(NOTIF_SETTING_NEVER)
+                && orig.sounds_showmessages == Some(NOTIF_SETTING_NEVER)
+            {
+                return;
+            }
+            if let Ok(bytes) = serde_json::to_vec(&orig) {
+                let _ = fs::write(self.muted_restore_path(), bytes);
+            }
+            let mut muted = orig.clone();
+            muted.accountid = Some(accountid);
+            muted.notifications_showmessages = Some(NOTIF_SETTING_NEVER);
+            muted.sounds_showmessages = Some(NOTIF_SETTING_NEVER);
+            self.send_per_friend_preferences(&muted);
+            self.muted_friend = Some((fid, orig));
+        }
+
+        pub fn restore_muted_friend_sync(&mut self) {
+            self.desired_active_chat = None;
+            let Some((_old_id, orig)) = self.muted_friend.take() else {
+                return;
+            };
+            self.send_per_friend_preferences(&orig);
+            let _ = fs::remove_file(self.muted_restore_path());
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(500)
+                && self
+                    .pending_unified
+                    .values()
+                    .any(|p| matches!(p, PendingUnified::SetPerFriendPreferences))
+            {
+                let _ = self.pump_callbacks();
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        fn ack_friend_messages(&self, friend_id: u64, timestamp: u64) {
+            let Some(um) = self.steam_unified_messages else {
+                return;
+            };
+            let notif = AckMessageNotification {
+                steamid_partner: Some(friend_id),
+                timestamp: Some(timestamp.min(u64::from(u32::MAX)) as u32),
+            };
+            let body = notif.encode_to_vec();
+            unsafe {
+                let _ = method::<unsafe extern "C" fn(Object, *const c_char, *const u8, u32) -> bool>(
+                    um, 4,
+                )(
+                    um,
+                    c"FriendMessages.AckMessage#1".as_ptr(),
+                    body.as_ptr(),
+                    body.len() as u32,
+                );
+            }
+        }
+
+        fn handle_unified_response(&mut self, handle: u64, eresult: u32, response_size: u32) {
+            let Some(um) = self.steam_unified_messages else {
+                if let Some(PendingUnified::SendMessage { request_id, .. }) =
+                    self.pending_unified.remove(&handle)
+                {
+                    emit_result(request_id, Err("Steam messaging interface unavailable".into()));
+                }
+                return;
+            };
+            let pending = self.pending_unified.remove(&handle);
+            let mut raw = Vec::new();
+            let mut ok_data = eresult == 1;
+            if ok_data && response_size > 0 && response_size <= 4 * 1024 * 1024 {
+                raw.resize(response_size as usize, 0);
+                ok_data = unsafe {
+                    method::<unsafe extern "C" fn(Object, u64, *mut u8, u32, bool) -> bool>(um, 2)(
+                        um,
+                        handle,
+                        raw.as_mut_ptr(),
+                        response_size,
+                        true,
+                    )
+                };
+            } else {
+                unsafe {
+                    let _ = method::<unsafe extern "C" fn(Object, u64) -> bool>(um, 3)(um, handle);
+                }
+            }
+            let Some(pending) = pending else {
+                return;
+            };
+            if !ok_data {
+                if let PendingUnified::SendMessage { request_id, .. } = pending {
+                    emit_result(
+                        request_id,
+                        Err(format!("Steam could not deliver this message (code {eresult})")),
+                    );
+                }
+                return;
+            }
+            match pending {
+                PendingUnified::SendMessage {
+                    request_id,
+                    friend_id,
+                } => {
+                    let ts = SendFriendMessageResponse::decode(raw.as_slice())
+                        .ok()
+                        .and_then(|r| r.server_timestamp)
+                        .filter(|&t| t > 0)
+                        .map(u64::from);
+                    if let Some(server_ts) = ts {
+                        let entry = self.session_state.entry(friend_id).or_insert((0, 0));
+                        if server_ts > entry.0 {
+                            entry.0 = server_ts;
+                        }
+                    }
+                    emit_result_with_ts(request_id, Ok(ts));
+                }
+                PendingUnified::RecentMessages { friend_id } => {
+                    let Ok(resp) = GetRecentMessagesResponse::decode(raw.as_slice()) else {
+                        return;
+                    };
+                    if resp.messages.is_empty() {
+                        return;
+                    }
+                    let friend_name = unsafe {
+                        read_cstr(
+                            method::<unsafe extern "C" fn(Object, u64) -> *const c_char>(
+                                self.steam_friends,
+                                7,
+                            )(self.steam_friends, friend_id),
+                        )
+                    };
+                    let mut items = resp.messages;
+                    items.sort_by_key(|m| (m.timestamp.unwrap_or(0), m.ordinal.unwrap_or(0)));
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        let raw_text = item.message.unwrap_or_default();
+                        if raw_text.trim().is_empty() {
+                            continue;
+                        }
+                        let account_id = item.accountid.unwrap_or(0);
+                        let sender_id = if account_id != 0 {
+                            STEAM_ID_BASE + u64::from(account_id)
+                        } else {
+                            friend_id
+                        };
+                        let outgoing = sender_id == self.self_id;
+                        let ts = u64::from(item.timestamp.unwrap_or(0));
+                        let invite =
+                            parse_invite_from_text(&raw_text, friend_id, &friend_name, None, false, ts);
+                        let cleaned = clean_steam_bbcode(&raw_text);
+                        let text = if cleaned.is_empty() {
+                            if invite.is_some() {
+                                if outgoing {
+                                    "Invited to play".into()
+                                } else {
+                                    "Invited you to play".into()
+                                }
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            cleaned
+                        };
+                        let id = self.next_msg_id;
+                        self.next_msg_id += 1;
+                        out.push(ChatMessage {
+                            id,
+                            friend_id,
+                            sender_id,
+                            outgoing,
+                            text,
+                            timestamp: ts,
+                            invite,
+                        });
+                    }
+                    if !out.is_empty() {
+                        emit(&SocialEvent::ChatHistory {
+                            friend_id,
+                            messages: out,
+                        });
+                    }
+                }
+                PendingUnified::ActiveSessions => {
+                    let Ok(resp) = GetActiveMessageSessionsResponse::decode(raw.as_slice()) else {
+                        return;
+                    };
+                    let sessions: Vec<ActiveChatSession> = resp
+                        .message_sessions
+                        .into_iter()
+                        .filter_map(|s| {
+                            let acc = s.accountid_friend?;
+                            if acc == 0 {
+                                return None;
+                            }
+                            Some(ActiveChatSession {
+                                friend_id: STEAM_ID_BASE + u64::from(acc),
+                                last_message: u64::from(s.last_message.unwrap_or(0)),
+                                last_view: u64::from(s.last_view.unwrap_or(0)),
+                                unread_count: s.unread_message_count.unwrap_or(0),
+                            })
+                        })
+                        .collect();
+                    let was_init = self.sessions_initialized;
+                    self.sessions_initialized = true;
+                    let mut updated_friends = Vec::new();
+                    for session in &sessions {
+                        let prev = self
+                            .session_state
+                            .insert(session.friend_id, (session.last_message, session.unread_count));
+                        let (prev_ts, prev_unread) = prev.unwrap_or((0, 0));
+                        if was_init
+                            && (session.last_message > prev_ts || session.unread_count > prev_unread)
+                        {
+                            updated_friends.push(session.friend_id);
+                        }
+                    }
+                    if !sessions.is_empty() {
+                        emit(&SocialEvent::ActiveSessions { sessions });
+                    }
+                    for fid in updated_friends {
+                        self.request_recent_messages(fid);
+                    }
+                }
+                PendingUnified::GetPerFriendPreferences => {
+                    if let Ok(resp) = GetPerFriendPreferencesResponse::decode(raw.as_slice()) {
+                        self.per_friend_prefs.clear();
+                        for pref in resp.preferences {
+                            if let Some(acc) = pref.accountid
+                                && acc != 0
+                            {
+                                self.per_friend_prefs.insert(acc, pref);
+                            }
+                        }
+                    }
+                    self.prefs_loaded = true;
+                    let restore_path = self.muted_restore_path();
+                    if let Ok(bytes) = fs::read(&restore_path)
+                        && let Ok(saved) = serde_json::from_slice::<PerFriendPreferencesProto>(&bytes)
+                    {
+                        if let Some(acc) = saved.accountid {
+                            self.per_friend_prefs.insert(acc, saved.clone());
+                        }
+                        self.send_per_friend_preferences(&saved);
+                        let _ = fs::remove_file(&restore_path);
+                    }
+                    if let Some(fid) = self.desired_active_chat {
+                        self.apply_active_chat_mute(Some(fid));
+                    }
+                }
+                PendingUnified::SetPerFriendPreferences => {}
             }
         }
 
@@ -1246,6 +1825,14 @@ mod native {
                 });
             }
             if entry_type == 1 || entry_type == 3 || is_invite_type {
+                let cleaned = clean_steam_bbcode(&text);
+                let display_text = if cleaned.is_empty() && parsed_invite.is_some() {
+                    "Invited you to play".into()
+                } else if cleaned.is_empty() {
+                    text
+                } else {
+                    cleaned
+                };
                 let id = self.next_msg_id;
                 self.next_msg_id += 1;
                 emit(&SocialEvent::MessageReceived {
@@ -1254,7 +1841,7 @@ mod native {
                         friend_id,
                         sender_id: friend_id,
                         outgoing: false,
-                        text,
+                        text: display_text,
                         timestamp: now,
                         invite: parsed_invite,
                     },
@@ -1275,19 +1862,44 @@ mod native {
                     friend_id,
                     text,
                 } => {
-                    let res = self.send_message(friend_id, &text);
-                    emit_result(request_id, res);
-                }
-                SocialCommand::LoadHistory { friend_id } => {
-                    let messages = self.read_cached_chat_history(friend_id);
-                    if !messages.is_empty() {
-                        emit(&SocialEvent::ChatHistory {
-                            friend_id,
-                            messages,
-                        });
+                    if self.steam_unified_messages.is_some() {
+                        let req = SendFriendMessageRequest {
+                            steamid: Some(friend_id),
+                            chat_entry_type: Some(1),
+                            message: Some(text),
+                            contains_bbcode: Some(false),
+                            echo_to_sender: Some(false),
+                        };
+                        self.send_unified_method(
+                            c"FriendMessages.SendMessage#1",
+                            &req.encode_to_vec(),
+                            PendingUnified::SendMessage {
+                                request_id,
+                                friend_id,
+                            },
+                        );
+                    } else {
+                        let res = self.send_message(friend_id, &text);
+                        emit_result(request_id, res);
                     }
                 }
-                SocialCommand::ClearUnread { friend_id } => {
+                SocialCommand::LoadHistory { friend_id } => {
+                    if self.steam_unified_messages.is_some() {
+                        self.request_recent_messages(friend_id);
+                    } else {
+                        let messages = self.read_cached_chat_history(friend_id);
+                        if !messages.is_empty() {
+                            emit(&SocialEvent::ChatHistory {
+                                friend_id,
+                                messages,
+                            });
+                        }
+                    }
+                }
+                SocialCommand::ClearUnread {
+                    friend_id,
+                    ack_timestamp,
+                } => {
                     if let (Some(cf), Some(slot)) = (
                         self.client_friends,
                         self.cf_slots.clear_friend_has_offline_message,
@@ -1299,6 +1911,12 @@ mod native {
                             );
                         }
                     }
+                    if let Some(ts) = ack_timestamp {
+                        self.ack_friend_messages(friend_id, ts);
+                    }
+                }
+                SocialCommand::SetActiveChat { friend_id } => {
+                    self.apply_active_chat_mute(friend_id);
                 }
                 SocialCommand::NotifyLobbyJoin {
                     request_id,
@@ -1340,7 +1958,24 @@ mod native {
             }
         }
 
-        fn set_persona_state(&self, state: PersonaState) -> Result<(), String> {
+        fn set_persona_state(&mut self, state: PersonaState) -> Result<(), String> {
+            let Some(slug) = state.steam_status_slug() else {
+                return Err("Unsupported Steam status".into());
+            };
+            let dispatched = dispatch_steam_status(&self.root, slug)?;
+            if dispatched {
+                for _ in 0..8 {
+                    thread::sleep(Duration::from_millis(100));
+                    let _ = self.pump_callbacks();
+                    let cur = self.friend_persona_state(self.self_id);
+                    if cur == state
+                        || (state == PersonaState::Invisible && cur == PersonaState::Offline)
+                    {
+                        break;
+                    }
+                }
+                return Ok(());
+            }
             let (Some(cf), Some(slot)) = (self.client_friends, self.cf_slots.set_persona_state)
             else {
                 return Err("Changing Steam status is unavailable on this client build".into());
@@ -1434,16 +2069,27 @@ mod native {
                 }
                 let slice = &buf[..(len as usize).min(buf.len())];
                 let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-                let text = String::from_utf8_lossy(&slice[..end]).into_owned();
-                if text.is_empty() {
+                let raw_text = String::from_utf8_lossy(&slice[..end]).into_owned();
+                if raw_text.trim().is_empty() {
                     continue;
                 }
                 let outgoing = chatter == self.self_id;
                 let ts = u64::from(rtime);
-                let invite = if !outgoing {
-                    parse_invite_from_text(&text, friend_id, &friend_name, None, entry_type == 4, ts)
+                let invite =
+                    parse_invite_from_text(&raw_text, friend_id, &friend_name, None, entry_type == 4, ts);
+                let cleaned = clean_steam_bbcode(&raw_text);
+                let text = if cleaned.is_empty() {
+                    if invite.is_some() {
+                        if outgoing {
+                            "Invited to play".into()
+                        } else {
+                            "Invited you to play".into()
+                        }
+                    } else {
+                        continue;
+                    }
                 } else {
-                    None
+                    cleaned
                 };
                 let id = self.next_msg_id;
                 self.next_msg_id += 1;
@@ -1577,18 +2223,88 @@ mod native {
 use native::NativeBridge;
 
 fn emit_result(request_id: u64, res: Result<(), String>) {
+    emit_result_with_ts(request_id, res.map(|()| None));
+}
+
+fn emit_result_with_ts(request_id: u64, res: Result<Option<u64>, String>) {
     match res {
-        Ok(()) => emit(&SocialEvent::ActionResult {
+        Ok(timestamp) => emit(&SocialEvent::ActionResult {
             request_id,
             ok: true,
             error: None,
+            timestamp,
         }),
         Err(error) => emit(&SocialEvent::ActionResult {
             request_id,
             ok: false,
             error: Some(error),
+            timestamp: None,
         }),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn steam_pipe_path(root: &Path) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = root.parent().and_then(Path::parent).and_then(Path::parent) {
+        candidates.push(p.join(".steam/steam.pipe"));
+    }
+    if let Some(p) = root.parent() {
+        candidates.push(p.join("steam.pipe"));
+    }
+    candidates.into_iter().find(|p| p.exists())
+}
+
+#[cfg(target_os = "linux")]
+fn steam_status_dispatch_available(root: &Path) -> bool {
+    steam_pipe_path(root).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_steam_status(root: &Path, slug: &str) -> Result<bool, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let Some(pipe_path) = steam_pipe_path(root) else {
+        return Ok(false);
+    };
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(&pipe_path)
+        .map_err(|_| "Steam status pipe is unavailable".to_owned())?;
+    let cmd = format!("'steam' 'steam://friends/status/{slug}'\n");
+    file.write_all(cmd.as_bytes())
+        .map_err(|_| "Failed to send status update to Steam".to_owned())?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn steam_status_dispatch_available(root: &Path) -> bool {
+    root.join("steam.exe").is_file()
+}
+
+#[cfg(windows)]
+fn dispatch_steam_status(root: &Path, slug: &str) -> Result<bool, String> {
+    use std::os::windows::process::CommandExt;
+    let exe = root.join("steam.exe");
+    if !exe.is_file() {
+        return Ok(false);
+    }
+    std::process::Command::new(exe)
+        .args(["-ifrunning", "-silent", &format!("steam://friends/status/{slug}")])
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(|_| "Failed to send status update to Steam".to_owned())?;
+    Ok(true)
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn steam_status_dispatch_available(_root: &Path) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn dispatch_steam_status(_root: &Path, _slug: &str) -> Result<bool, String> {
+    Ok(false)
 }
 
 pub(crate) fn humanize_rich_presence(raw: &str) -> Option<String> {
@@ -1770,7 +2486,22 @@ mod tests {
             lobby_id: Some(109775241000123456),
             connect: None,
         });
+        bridge.handle_command(SocialCommand::LoadHistory {
+            friend_id: 76561198000000001,
+        });
+        bridge.handle_command(SocialCommand::ClearUnread {
+            friend_id: 76561198000000001,
+            ack_timestamp: Some(1700000100),
+        });
+        assert!(bridge.has_pending_unified());
         assert!(bridge.pump_callbacks());
+        assert!(!bridge.has_pending_unified());
+        bridge.handle_command(SocialCommand::SetActiveChat {
+            friend_id: Some(76561198000000001),
+        });
+        assert!(avatar_dir.join("muted_friend_restore.json").is_file());
+        bridge.restore_muted_friend_sync();
+        assert!(!avatar_dir.join("muted_friend_restore.json").exists());
         assert!(avatar_dir.join("76561198000000000.png").is_file());
         assert!(avatar_dir.join("76561198000000001.png").is_file());
     }

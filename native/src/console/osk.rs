@@ -348,7 +348,7 @@ pub fn render_osk(
                                                 .child(glyph_badge(family, Pad::X))
                                                 .child(
                                                     div()
-                                                        .text_size(rems(0.85))
+                                                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                                         .text_color(rgb(0xb8c9c0))
                                                         .child("Delete"),
                                                 ),
@@ -361,7 +361,7 @@ pub fn render_osk(
                                                 .child(glyph_badge(family, Pad::Start))
                                                 .child(
                                                     div()
-                                                        .text_size(rems(0.85))
+                                                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                                         .text_color(rgb(0xb8c9c0))
                                                         .child("Done"),
                                                 ),

@@ -1714,7 +1714,7 @@ impl ModBrowser {
                                 .py(rems(0.2))
                                 .rounded_full()
                                 .bg(rgba(0x101010cc))
-                                .text_size(rems(0.8))
+                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                 .text_color(rgb(0xb0b0b0))
                                 .child("Disabled"),
                         )
@@ -2452,7 +2452,9 @@ impl Render for ModBrowser {
                     d.child(
                         div()
                             .px(rems(1.5))
-                            .when(!workshop_warning, |d| d.text_size(rems(0.9)))
+                            .when(!workshop_warning, |d| {
+                                d.text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                            })
                             .whitespace_normal()
                             .text_color(rgb(0xffc4ab))
                             .child(warning),

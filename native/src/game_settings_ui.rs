@@ -56,7 +56,7 @@ pub(crate) fn game_settings_header(
                 )
                 .child(
                     div()
-                        .text_size(rems(0.9))
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                         .text_color(rgb(theme::TEXT_DIM))
                         .child(store_name),
                 ),
@@ -81,7 +81,7 @@ pub(crate) fn game_settings_tab_bar(
             .flex_col()
             .items_center()
             .gap(rems(0.45))
-            .text_size(rems(0.98))
+            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(if selected {
                 rgb(theme::TEXT_HI)
@@ -180,7 +180,7 @@ fn section_card(title: &'static str, body: Div) -> Div {
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_size(rems(1.02))
+                .text_size(rems(1.2))
                 .text_color(rgb(theme::TEXT_HI))
                 .child(title),
         )
@@ -189,7 +189,7 @@ fn section_card(title: &'static str, body: Div) -> Div {
 
 fn field_label(label: &'static str) -> Div {
     div()
-        .text_size(rems(0.88))
+        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
         .text_color(rgb(theme::TEXT_DIM))
         .child(label)
 }

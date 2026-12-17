@@ -25,8 +25,8 @@ typedef struct {
     int32_t cub_param;
 } CallbackMsg;
 
-static Object s_friends, s_utils, s_engine, s_cfriends, s_cmatch;
-static void *friends_table[80], *utils_table[16], *engine_table[48], *cfriends_table[260], *cmatch_table[32];
+static Object s_friends, s_utils, s_unified, s_engine, s_cfriends, s_cmatch;
+static void *friends_table[80], *utils_table[16], *unified_table[8], *engine_table[48], *cfriends_table[260], *cmatch_table[32];
 
 #ifdef _WIN32
 struct SocialRtti {
@@ -77,6 +77,7 @@ static uint64_t f_friend_by_index(void *self, int32_t idx, int32_t flags) {
 
 static int32_t f_friend_state(void *self, uint64_t id) {
     (void)self;
+    if (id == 76561198000000000ULL) return self_state;
     return id == 76561198000000001ULL ? 1 : 0;
 }
 static const char *f_friend_name(void *self, uint64_t id) {
@@ -188,6 +189,88 @@ static bool cm_invite_lobby(void *self, uint64_t lobby, uint64_t fid) {
     return true;
 }
 
+static uint64_t next_um_handle = 1;
+static struct {
+    uint64_t handle;
+    uint64_t context;
+    uint8_t payload[256];
+    uint32_t size;
+    bool ready;
+} um_queue[8];
+static int um_queue_len = 0;
+
+static uint64_t um_send_method(void *self, const char *method, const void *req, uint32_t req_len, uint64_t ctx) {
+    (void)self; (void)req; (void)req_len;
+    if (!method || um_queue_len >= 8) return 0;
+    uint64_t h = next_um_handle++;
+    int idx = um_queue_len++;
+    um_queue[idx].handle = h;
+    um_queue[idx].context = ctx;
+    um_queue[idx].ready = true;
+    if (strcmp(method, "FriendMessages.GetRecentMessages#1") == 0) {
+        /* FriendMessage { accountid=39734273 (76561198000000001), timestamp=1700000100, message="hello from steam" } */
+        static const uint8_t resp[] = {
+            0x0a, 0x1d,
+            0x08, 0x81, 0x80, 0xf9, 0x12,
+            0x10, 0x94, 0xc3, 0xd8, 0xaa, 0x06,
+            0x1a, 0x10, 'h','e','l','l','o',' ','f','r','o','m',' ','s','t','e','a','m'
+        };
+        memcpy(um_queue[idx].payload, resp, sizeof(resp));
+        um_queue[idx].size = (uint32_t)sizeof(resp);
+    } else if (strcmp(method, "FriendMessages.GetActiveMessageSessions#1") == 0) {
+        /* FriendMessageSession { accountid_friend=39734273, last_message=1700000100, unread=2 } */
+        static const uint8_t resp[] = {
+            0x0a, 0x0d,
+            0x08, 0x81, 0x80, 0xf9, 0x12,
+            0x10, 0x94, 0xc3, 0xd8, 0xaa, 0x06,
+            0x20, 0x02
+        };
+        memcpy(um_queue[idx].payload, resp, sizeof(resp));
+        um_queue[idx].size = (uint32_t)sizeof(resp);
+    } else if (strcmp(method, "FriendMessages.SendMessage#1") == 0) {
+        /* SendFriendMessageResponse { server_timestamp=1700000200 } */
+        static const uint8_t resp[] = { 0x10, 0xc8, 0xc4, 0xd8, 0xaa, 0x06 };
+        memcpy(um_queue[idx].payload, resp, sizeof(resp));
+        um_queue[idx].size = (uint32_t)sizeof(resp);
+    } else if (strcmp(method, "Player.GetPerFriendPreferences#1") == 0
+               || strcmp(method, "Player.SetPerFriendPreferences#1") == 0) {
+        um_queue[idx].size = 0;
+    } else {
+        um_queue[idx].size = 0;
+    }
+    return h;
+}
+
+static bool um_get_info(void *self, uint64_t h, uint32_t *size, uint32_t *eresult) {
+    (void)self;
+    for (int i = 0; i < um_queue_len; ++i) {
+        if (um_queue[i].handle == h) {
+            if (size) *size = um_queue[i].size;
+            if (eresult) *eresult = 1;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool um_get_data(void *self, uint64_t h, void *buf, uint32_t size, bool auto_release) {
+    (void)self; (void)auto_release;
+    for (int i = 0; i < um_queue_len; ++i) {
+        if (um_queue[i].handle == h) {
+            uint32_t n = size < um_queue[i].size ? size : um_queue[i].size;
+            memcpy(buf, um_queue[i].payload, n);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool um_release(void *self, uint64_t h) { (void)self; (void)h; return true; }
+static bool um_send_notification(void *self, const char *method, const void *buf, uint32_t size) {
+    (void)self; (void)method; (void)buf; (void)size;
+    return true;
+}
+
 static void *get_friends_iface(void *self, int32_t u, int32_t p, const char *v) {
     (void)self; (void)u; (void)p;
     return strcmp(v, "SteamFriends017") == 0 ? &s_friends : 0;
@@ -195,6 +278,10 @@ static void *get_friends_iface(void *self, int32_t u, int32_t p, const char *v) 
 static void *get_utils_iface(void *self, int32_t p, const char *v) {
     (void)self; (void)p;
     return strcmp(v, "SteamUtils010") == 0 ? &s_utils : 0;
+}
+static void *get_generic_iface(void *self, int32_t u, int32_t p, const char *v) {
+    (void)self; (void)u; (void)p;
+    return strcmp(v, "STEAMUNIFIEDMESSAGES_INTERFACE_VERSION001") == 0 ? &s_unified : 0;
 }
 static void *get_cfriends(void *self, int32_t u, int32_t p, const char *v) {
     (void)self; (void)u; (void)p;
@@ -206,9 +293,25 @@ static void *get_cmatch(void *self, int32_t u, int32_t p, const char *v) {
 }
 
 static uint8_t chat_cb_payload[12];
+static uint8_t um_cb_payload[24];
 
 SOCIAL_EXPORT bool Steam_BGetCallback(int32_t pipe, CallbackMsg *out) {
     (void)pipe;
+    for (int i = 0; i < um_queue_len; ++i) {
+        if (um_queue[i].ready) {
+            um_queue[i].ready = false;
+            uint32_t eresult = 1;
+            memcpy(um_cb_payload, &um_queue[i].handle, 8);
+            memcpy(um_cb_payload + 8, &um_queue[i].context, 8);
+            memcpy(um_cb_payload + 16, &eresult, 4);
+            memcpy(um_cb_payload + 20, &um_queue[i].size, 4);
+            out->h_steam_user = 1;
+            out->i_callback = 2501;
+            out->pub_param = um_cb_payload;
+            out->cub_param = 24;
+            return true;
+        }
+    }
     if (cb_sent == 0 && listen_enabled) {
         cb_sent = 1;
         uint64_t fid = 76561198000000001ULL;
@@ -229,6 +332,14 @@ SOCIAL_EXPORT void Steam_FreeLastCallback(int32_t pipe) { (void)pipe; }
 SOCIAL_EXPORT void *CreateInterface(const char *version, int *result) {
     client_table[8] = (void *)get_friends_iface;
     client_table[9] = (void *)get_utils_iface;
+    client_table[12] = (void *)get_generic_iface;
+
+    unified_table[0] = (void *)um_send_method;
+    unified_table[1] = (void *)um_get_info;
+    unified_table[2] = (void *)um_get_data;
+    unified_table[3] = (void *)um_release;
+    unified_table[4] = (void *)um_send_notification;
+    s_unified.vtable = unified_table;
 
     friends_table[0] = (void *)f_persona_name;
     friends_table[2] = (void *)f_persona_state;

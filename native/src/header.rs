@@ -740,7 +740,7 @@ pub(crate) fn search_field(
                 .min_w_0()
                 .whitespace_nowrap()
                 .overflow_x_scroll()
-                .text_size(rems(1.05))
+                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                 .line_height(rems(1.6))
                 .text_color(rgb(theme::TEXT_HI))
                 .px(rems(0.3))
@@ -781,7 +781,14 @@ impl Render for Header {
         let top_button_width = layout.top_button_width;
         let show_stores = self.state.show_stores();
         let has_active_filters = !self.state.active_extra_filters().is_empty();
-        let lower_row = || div().flex().w_full().gap(rems(PILL_GAP)).items_center();
+        let lower_row = || {
+            div()
+                .flex()
+                .w_full()
+                .justify_end()
+                .gap(rems(PILL_GAP))
+                .items_center()
+        };
         bar()
             .h_auto()
             .flex_col()
@@ -974,13 +981,13 @@ impl Render for Header {
             .when(layout.rows == 2, |d| {
                 d.child(
                     lower_row()
+                        .when(has_active_filters, |d| d.child(self.reset_filters_pill()))
                         .when(show_stores, |d| d.child(self.stores(BUTTON_WIDTH)))
                         .when(self.state.show_verification, |d| {
                             d.child(self.verification())
                         })
                         .child(self.installation())
-                        .when(self.state.show_drives, |d| d.child(self.os()))
-                        .when(has_active_filters, |d| d.child(self.reset_filters_pill())),
+                        .when(self.state.show_drives, |d| d.child(self.os())),
                 )
             })
             .when(layout.rows == 3, |d| {
@@ -993,9 +1000,9 @@ impl Render for Header {
                 )
                 .child(
                     lower_row()
+                        .when(has_active_filters, |d| d.child(self.reset_filters_pill()))
                         .child(self.installation())
-                        .when(self.state.show_drives, |d| d.child(self.os()))
-                        .when(has_active_filters, |d| d.child(self.reset_filters_pill())),
+                        .when(self.state.show_drives, |d| d.child(self.os())),
                 )
             })
     }

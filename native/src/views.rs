@@ -44,7 +44,7 @@ pub(crate) fn empty_state(
             .when_some(hint, |d, hint| {
                 d.child(
                     div()
-                        .text_size(rems(0.95))
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                         .text_color(rgb(theme::TEXT_DIM))
                         .child(hint),
                 )
@@ -753,7 +753,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(rems(0.65))
-                            .text_size(rems(1.05))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .when(destructive, |d| {
                                 d.text_color(rgb(theme::DANGER))
                                     .hover(|s| {
@@ -871,7 +871,7 @@ impl Launcher {
                 )
                 .child(
                     div()
-                        .text_size(rems(1.0))
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                         .text_color(rgb(theme::TEXT_MID))
                         .whitespace_normal()
                         .child(note),

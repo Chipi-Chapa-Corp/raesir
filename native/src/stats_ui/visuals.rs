@@ -40,7 +40,7 @@ impl Render for StatsTooltip {
                     .gap(rems(1.))
                     .child(
                         div()
-                            .text_size(rems(1.1))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(theme::TEXT_HI))
                             .child(self.title.clone()),
@@ -48,7 +48,7 @@ impl Render for StatsTooltip {
                     .when_some(self.accent_value.as_ref(), |d, (val, color)| {
                         d.child(
                             div()
-                                .text_size(rems(1.1))
+                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(*color))
                                 .child(val.clone()),
@@ -57,7 +57,7 @@ impl Render for StatsTooltip {
             )
             .children(self.details.iter().map(|line| {
                 div()
-                    .text_size(rems(0.98))
+                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme::TEXT_MID))
                     .whitespace_normal()
@@ -591,7 +591,7 @@ pub(super) fn animated_skyline(
                                         .when_some(note_to_show, |d, note| {
                                             d.child(
                                                 div()
-                                                    .text_size(rems(1.08))
+                                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(if is_hovered {
                                                         rgb(theme::TEXT_HI)
@@ -637,7 +637,7 @@ pub(super) fn animated_skyline(
                     div()
                         .flex_1()
                         .text_center()
-                        .text_size(rems(1.1))
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                         .font_weight(if active {
                             FontWeight::BOLD
                         } else {
@@ -830,7 +830,11 @@ pub(super) fn animated_meter_bar(
     let target = ratio.clamp(0.05, 1.);
     let total_ms = delay_ms + 720;
     let label_size = if compact { 1.2 } else { 1.3 };
-    let val_size = if compact { 1.12 } else { 1.2 };
+    let val_size = if compact {
+        crate::CARD_TITLE_FONT_SIZE
+    } else {
+        1.2
+    };
     let bar_h = if compact { 0.58 } else { 0.7 };
     let inner_gap = if compact { 0.3 } else { 0.42 };
     let anim_id: ElementId = id.into();

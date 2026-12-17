@@ -397,7 +397,12 @@ impl Launcher {
             .cursor_pointer()
             .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
             .child(icon("back").size(rems(1.15)))
-            .child(div().text_size(rems(1.12)).font_weight(FontWeight::MEDIUM).child("Back"))
+            .child(
+                div()
+                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Back"),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(state) = this.stats_modal.as_mut() {
                     state.view = StatsView::Dashboard;
@@ -438,7 +443,12 @@ impl Launcher {
             .cursor_pointer()
             .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
             .child(icon("back").size(rems(1.15)))
-            .child(div().text_size(rems(1.12)).font_weight(FontWeight::MEDIUM).child("Library"))
+            .child(
+                div()
+                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Library"),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_statistics(cx);
             }));
@@ -599,7 +609,7 @@ impl Launcher {
                             .py(rems(0.35))
                             .rounded_full()
                             .cursor_pointer()
-                            .text_size(rems(1.08))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .font_weight(if active {
                                 FontWeight::SEMIBOLD
                             } else {
@@ -636,7 +646,7 @@ impl Launcher {
                         .child(
                             div()
                                 .px(rems(0.55))
-                                .text_size(rems(1.08))
+                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(theme::TEXT_HI))
                                 .child(stats.label.clone()),
@@ -991,7 +1001,7 @@ impl Launcher {
                                                         )
                                                         .children(stats.milestones.iter().take(5).map(|m| {
                                                             div()
-                                                                .text_size(rems(1.12))
+                                                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                                                 .text_color(rgb(theme::TEXT_MID))
                                                                 .child(m.label.clone())
                                                         })),
@@ -1152,7 +1162,7 @@ impl Launcher {
                                     .py(rems(0.42))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .text_size(rems(1.12))
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                     .font_weight(if is_latest {
                                         FontWeight::BOLD
                                     } else {
@@ -1253,7 +1263,7 @@ impl Launcher {
                                     .py(rems(0.42))
                                     .rounded_full()
                                     .cursor_pointer()
-                                    .text_size(rems(1.12))
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                     .font_weight(if is_latest {
                                         FontWeight::BOLD
                                     } else {
@@ -1325,7 +1335,7 @@ impl Launcher {
                         div()
                             .id("toggle-goal-picker")
                             .cursor_pointer()
-                            .text_size(rems(1.12))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme::ACCENT))
                             .hover(|s| s.text_color(rgb(theme::ACCENT_HI)))
@@ -1357,7 +1367,7 @@ impl Launcher {
                     .when(target > 0, |d| {
                         d.child(
                             div()
-                                .text_size(rems(1.12))
+                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                 .text_color(rgb(theme::TEXT_MID))
                                 .child(format!("{:.0}%", pct * 100.)),
                         )
@@ -1447,7 +1457,7 @@ impl Launcher {
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(rems(0.95))
+                                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                                 .text_color(if checked {
                                                     rgb(theme::TEXT_HI)
                                                 } else {

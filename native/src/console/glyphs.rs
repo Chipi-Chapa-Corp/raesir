@@ -21,12 +21,12 @@ pub fn glyph_badge(family: GlyphFamily, pad: Pad) -> Div {
         .items_center()
         .justify_center()
         .flex_none()
-        .h(rems(1.35))
-        .when(wide, |d| d.px(rems(0.4)).rounded(rems(0.4)))
-        .when(!wide, |d| d.w(rems(1.35)).rounded_full())
+        .h(rems(1.65))
+        .when(wide, |d| d.px(rems(0.45)).rounded(rems(0.45)))
+        .when(!wide, |d| d.w(rems(1.65)).rounded_full())
         .bg(bg)
         .text_color(fg)
-        .text_size(rems(0.75))
+        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
         .font_weight(FontWeight::BOLD)
         .child(label)
 }
@@ -58,7 +58,7 @@ pub fn controls_pill(
                 .child(glyph_badge(family, pad))
                 .child(
                     div()
-                        .text_size(rems(0.92))
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                         .text_color(rgb(0xe3eee8))
                         .whitespace_nowrap()
                         .child(action),

@@ -722,7 +722,7 @@ impl Launcher {
                                                                         .child(
                                                                             div()
                                                                                 .text_size(rems(
-                                                                                    0.95,
+                                                                                    crate::CARD_TITLE_FONT_SIZE,
                                                                                 ))
                                                                                 .font_weight(
                                                                                     FontWeight::SEMIBOLD,

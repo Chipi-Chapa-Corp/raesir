@@ -344,6 +344,7 @@ impl Launcher {
         });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
+            this.sync_active_social_chat(active);
             if let Some(reader) = &this.gamepad_reader {
                 reader.set_paused(!active);
             }
@@ -442,7 +443,22 @@ impl Launcher {
                             .update(cx, |this, cx| {
                                 let mut changed = this.social.version != snap.version;
                                 if changed {
+                                    let prev_count = this
+                                        .friends_panel
+                                        .selected_friend
+                                        .and_then(|fid| this.social.chats.get(&fid))
+                                        .map(Vec::len)
+                                        .unwrap_or(0);
                                     this.social = snap;
+                                    let next_count = this
+                                        .friends_panel
+                                        .selected_friend
+                                        .and_then(|fid| this.social.chats.get(&fid))
+                                        .map(Vec::len)
+                                        .unwrap_or(0);
+                                    if next_count > prev_count {
+                                        this.friends_panel.chat_scroll.scroll_to_bottom();
+                                    }
                                 }
                                 if !notifications.is_empty() {
                                     changed = true;
@@ -457,7 +473,7 @@ impl Launcher {
                                                     && this.friends_panel.selected_friend
                                                         == Some(friend_id);
                                                 if viewing {
-                                                    this.backend.social_mark_read(friend_id);
+                                                    this.backend.social_ack_read(friend_id);
                                                     this.social = this.backend.social_snapshot();
                                                 } else {
                                                     this.push_overlay_toast(
@@ -1576,15 +1592,15 @@ impl Launcher {
                                         d.child(
                                             div()
                                                 .id(("store-row-price", i * 16 + row_idx))
-                                                .h(rems(1.9))
-                                                .px(rems(0.55))
+                                                .h(rems(2.15))
+                                                .px(rems(0.65))
                                                 .gap(rems(0.35))
                                                 .rounded_full()
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .bg(rgba(0x101010cc))
-                                                .text_size(rems(0.85))
+                                                .text_size(rems(CARD_TITLE_FONT_SIZE))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .when_some(discount, |d, pct| {
                                                     d.child(div().text_color(rgb(0x9ff4bc)).child(pct))
@@ -2022,6 +2038,7 @@ fn resize_border(window: &Window) -> Div {
 
 impl Render for Launcher {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_active_social_chat(window.is_window_active());
         compatibility::request_details(self, cx);
         if !self.downloads_open {
             self.downloads_visible.clear();

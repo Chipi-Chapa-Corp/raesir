@@ -77,14 +77,14 @@ fn row_copy(label: &'static str, desc: &'static str) -> Div {
             div()
                 .whitespace_normal()
                 .font_weight(FontWeight::MEDIUM)
-                .text_size(rems(1.08))
+                .text_size(rems(1.15))
                 .text_color(rgb(theme::TEXT_PRIMARY))
                 .child(label),
         )
         .child(
             div()
                 .whitespace_normal()
-                .text_size(rems(0.95))
+                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                 .text_color(rgb(theme::TEXT_DIM))
                 .child(desc),
         )
@@ -113,7 +113,7 @@ fn action_link(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
         .flex()
         .items_center()
         .gap(rems(0.35))
-        .text_size(rems(1.0))
+        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::ACCENT))
         .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)).text_color(rgb(theme::ACCENT_HI)))
@@ -304,7 +304,7 @@ impl Launcher {
                     .flex()
                     .items_center()
                     .gap(rems(0.6))
-                    .text_size(rems(1.0))
+                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .bg(if console_active {
                         rgba(theme::ACCENT_SOFT)
@@ -364,7 +364,7 @@ impl Launcher {
                     .px(rems(0.65))
                     .child(
                         div()
-                            .text_size(rems(0.9))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .text_color(rgb(theme::TEXT_DIM))
                             .child(format!("Raesir {} · {}", env!("CARGO_PKG_VERSION"), active.label())),
                     )
@@ -375,7 +375,7 @@ impl Launcher {
                             .py(rems(0.25))
                             .rounded(rems(0.5))
                             .cursor_pointer()
-                            .text_size(rems(0.9))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .text_color(rgb(theme::TEXT_DIM))
                             .hover(|s| s.text_color(rgb(theme::TEXT_HI)))
                             .child("Esc")

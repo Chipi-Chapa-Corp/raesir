@@ -69,6 +69,16 @@ impl PersonaState {
     pub fn is_online(self) -> bool {
         !matches!(self, Self::Offline | Self::Invisible)
     }
+
+    pub fn steam_status_slug(self) -> Option<&'static str> {
+        match self {
+            Self::Online => Some("online"),
+            Self::Away => Some("away"),
+            Self::Invisible => Some("invisible"),
+            Self::Offline => Some("offline"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +124,7 @@ impl FriendInfo {
             .unwrap_or(&self.name)
     }
 
-    pub fn sort_rank(&self) -> (u8, String) {
+    pub fn sort_rank(&self) -> (u8, bool, String) {
         let bucket = if self.in_game.is_some() {
             0
         } else if self.state.is_online() {
@@ -122,7 +132,8 @@ impl FriendInfo {
         } else {
             2
         };
-        (bucket, self.display_name().to_lowercase())
+        let has_unread = self.unread_count > 0 || self.has_offline_messages;
+        (bucket, !has_unread, self.display_name().to_lowercase())
     }
 }
 
@@ -226,6 +237,11 @@ pub enum SocialCommand {
     },
     ClearUnread {
         friend_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ack_timestamp: Option<u64>,
+    },
+    SetActiveChat {
+        friend_id: Option<u64>,
     },
     NotifyLobbyJoin {
         request_id: u64,
@@ -254,6 +270,14 @@ pub enum SocialCommand {
     Shutdown,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveChatSession {
+    pub friend_id: u64,
+    pub last_message: u64,
+    pub last_view: u64,
+    pub unread_count: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum SocialEvent {
@@ -275,6 +299,9 @@ pub enum SocialEvent {
         friend_id: u64,
         messages: Vec<ChatMessage>,
     },
+    ActiveSessions {
+        sessions: Vec<ActiveChatSession>,
+    },
     InviteReceived {
         invite: GameInvite,
     },
@@ -282,6 +309,8 @@ pub enum SocialEvent {
         request_id: u64,
         ok: bool,
         error: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<u64>,
     },
     Disconnected {
         reason: String,
@@ -396,16 +425,90 @@ fn extract_bb_attr(text: &str, attr: &str) -> Option<String> {
     }
 }
 
+pub fn clean_steam_bbcode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'[' | b']' | b'\\') {
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'['
+            && let Some(close_rel) = raw[i..].find(']')
+        {
+            let tag_inner = &raw[i + 1..i + close_rel];
+            let trimmed = tag_inner.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let tag_name = lower
+                .strip_prefix('/')
+                .unwrap_or(&lower)
+                .split(|c: char| c.is_whitespace() || c == '=')
+                .next()
+                .unwrap_or("");
+            let is_known = matches!(
+                tag_name,
+                "url"
+                    | "spoiler"
+                    | "code"
+                    | "pre"
+                    | "quote"
+                    | "b"
+                    | "i"
+                    | "u"
+                    | "strike"
+                    | "img"
+                    | "emoticon"
+                    | "sticker"
+                    | "lobbyinvite"
+                    | "gameinvite"
+                    | "mention"
+                    | "og"
+                    | "random"
+                    | "flip"
+                    | "me"
+            );
+            if is_known {
+                if !lower.starts_with('/') {
+                    if tag_name == "sticker"
+                        && let Some(kind) = extract_bb_attr(trimmed, "type")
+                    {
+                        out.push_str(&format!("[Sticker: {kind}]"));
+                    } else if tag_name == "img"
+                        && let Some(src) = extract_bb_attr(trimmed, "src")
+                    {
+                        out.push_str(&src);
+                    }
+                }
+                i += close_rel + 1;
+                continue;
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out.trim().to_owned()
+}
+
 pub fn format_local_hhmm(timestamp: u64) -> String {
     if timestamp == 0 {
         return String::new();
     }
     use chrono::{Local, TimeZone};
-    Local
-        .timestamp_opt(timestamp as i64, 0)
-        .single()
-        .map(|dt| dt.format("%H:%M").to_string())
-        .unwrap_or_default()
+    let Some(dt) = Local.timestamp_opt(timestamp as i64, 0).single() else {
+        return String::new();
+    };
+    let today = Local::now().date_naive();
+    let msg_date = dt.date_naive();
+    if msg_date == today {
+        dt.format("%H:%M").to_string()
+    } else if today.signed_duration_since(msg_date).num_days() == 1 {
+        dt.format("Yesterday, %H:%M").to_string()
+    } else {
+        dt.format("%b %-d, %H:%M").to_string()
+    }
 }
 
 pub fn build_join_launch_args(
@@ -436,15 +539,38 @@ pub fn build_join_launch_args(
     Vec::new()
 }
 
+fn is_duplicate_chat_msg(existing: &ChatMessage, msg: &ChatMessage) -> bool {
+    existing.outgoing == msg.outgoing
+        && existing.timestamp.abs_diff(msg.timestamp) <= 30
+        && (existing.text == msg.text
+            || match (&existing.invite, &msg.invite) {
+                (Some(a), Some(b)) => a.appid == b.appid && a.lobby_id == b.lobby_id,
+                _ => false,
+            })
+}
+
+fn dedupe_chat_messages(messages: &mut Vec<ChatMessage>) {
+    messages.sort_by_key(|m| (m.timestamp, m.id));
+    let mut cleaned: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for msg in messages.drain(..) {
+        if !cleaned.iter().any(|e| is_duplicate_chat_msg(e, &msg)) {
+            cleaned.push(msg);
+        }
+    }
+    *messages = cleaned;
+}
+
 struct SharedState {
     snapshot: SocialSnapshot,
     app_names: HashMap<u32, String>,
     notifications: Vec<SocialNotification>,
-    pending_results: HashMap<u64, std::sync::mpsc::Sender<Result<(), String>>>,
+    pending_results: HashMap<u64, std::sync::mpsc::Sender<Result<Option<u64>, String>>>,
     stdin: Option<ChildStdin>,
     child_pid: Option<u32>,
     history_path: PathBuf,
     next_local_msg_id: u64,
+    started_at: u64,
+    active_chat: Option<u64>,
 }
 
 impl SharedState {
@@ -529,6 +655,9 @@ impl SocialManager {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
         }
+        for msgs in snapshot.chats.values_mut() {
+            dedupe_chat_messages(msgs);
+        }
         Self {
             state: Arc::new(Mutex::new(SharedState {
                 snapshot,
@@ -539,6 +668,8 @@ impl SocialManager {
                 child_pid: None,
                 history_path,
                 next_local_msg_id: 1_000_000,
+                started_at: crate::util::unix_now(),
+                active_chat: None,
             })),
             avatar_dir,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -592,6 +723,15 @@ impl SocialManager {
                 invite.game_name = Some(name.clone());
             }
         }
+        for messages in guard.snapshot.chats.values_mut() {
+            for msg in messages {
+                if let Some(invite) = &mut msg.invite
+                    && let Some(name) = app_names.get(&invite.appid)
+                {
+                    invite.game_name = Some(name.clone());
+                }
+            }
+        }
         guard.bump();
     }
 
@@ -614,8 +754,26 @@ impl SocialManager {
     }
 
     pub fn mark_chat_read(&self, friend_id: u64) {
+        self.clear_unread_inner(friend_id, true);
+    }
+
+    pub fn ack_chat_read(&self, friend_id: u64) {
+        self.clear_unread_inner(friend_id, false);
+    }
+
+    pub fn set_active_chat(&self, friend_id: Option<u64>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.active_chat == friend_id {
+            return;
+        }
+        guard.active_chat = friend_id;
+        let _ = guard.send_cmd(&SocialCommand::SetActiveChat { friend_id });
+    }
+
+    fn clear_unread_inner(&self, friend_id: u64, load_history: bool) {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut changed = false;
+        let mut had_unread = false;
         if let Some(friend) = guard
             .snapshot
             .friends
@@ -623,14 +781,30 @@ impl SocialManager {
             .find(|f| f.steam_id == friend_id)
         {
             if friend.unread_count > 0 || friend.has_offline_messages {
+                had_unread = true;
                 friend.unread_count = 0;
                 friend.has_offline_messages = false;
                 changed = true;
             }
         }
-        let _ = guard.send_cmd(&SocialCommand::ClearUnread { friend_id });
-        let _ = guard.send_cmd(&SocialCommand::LoadHistory { friend_id });
+        let ack_timestamp = had_unread.then(|| {
+            guard
+                .snapshot
+                .chats
+                .get(&friend_id)
+                .and_then(|msgs| msgs.iter().map(|m| m.timestamp).max())
+                .filter(|&ts| ts > 0)
+                .unwrap_or_else(crate::util::unix_now)
+        });
+        let _ = guard.send_cmd(&SocialCommand::ClearUnread {
+            friend_id,
+            ack_timestamp,
+        });
+        if load_history {
+            let _ = guard.send_cmd(&SocialCommand::LoadHistory { friend_id });
+        }
         if changed {
+            guard.sort_friends();
             guard.bump();
         }
     }
@@ -666,7 +840,7 @@ impl SocialManager {
             return Ok(());
         }
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
-        self.call_helper(
+        let server_ts = self.call_helper_ts(
             request_id,
             SocialCommand::SendMessage {
                 request_id,
@@ -678,20 +852,19 @@ impl SocialManager {
         let me_id = guard.snapshot.me.as_ref().map(|m| m.steam_id).unwrap_or(0);
         let id = guard.next_local_msg_id;
         guard.next_local_msg_id += 1;
-        guard
-            .snapshot
-            .chats
-            .entry(friend_id)
-            .or_default()
-            .push(ChatMessage {
-                id,
-                friend_id,
-                sender_id: me_id,
-                outgoing: true,
-                text: trimmed.to_owned(),
-                timestamp: crate::util::unix_now(),
-                invite: None,
-            });
+        let msg = ChatMessage {
+            id,
+            friend_id,
+            sender_id: me_id,
+            outgoing: true,
+            text: trimmed.to_owned(),
+            timestamp: server_ts.unwrap_or_else(crate::util::unix_now),
+            invite: None,
+        };
+        let entry = guard.snapshot.chats.entry(friend_id).or_default();
+        if !entry.iter().any(|e| is_duplicate_chat_msg(e, &msg)) {
+            entry.push(msg);
+        }
         guard.save_chats();
         guard.bump();
         Ok(())
@@ -839,6 +1012,10 @@ impl SocialManager {
     }
 
     fn call_helper(&self, request_id: u64, cmd: SocialCommand) -> Result<(), String> {
+        self.call_helper_ts(request_id, cmd).map(|_| ())
+    }
+
+    fn call_helper_ts(&self, request_id: u64, cmd: SocialCommand) -> Result<Option<u64>, String> {
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -995,6 +1172,11 @@ fn apply_event(state: &Arc<Mutex<SharedState>>, event: SocialEvent) {
             guard.snapshot.me = Some(me);
             guard.snapshot.friends = friends;
             guard.sort_friends();
+            if let Some(fid) = guard.active_chat {
+                let _ = guard.send_cmd(&SocialCommand::SetActiveChat {
+                    friend_id: Some(fid),
+                });
+            }
             guard.bump();
         }
         SocialEvent::SelfUpdated { mut me } => {
@@ -1023,6 +1205,14 @@ fn apply_event(state: &Arc<Mutex<SharedState>>, event: SocialEvent) {
                 guard.hydrate_invite(invite);
             }
             let friend_id = message.friend_id;
+            let duplicate = guard
+                .snapshot
+                .chats
+                .get(&friend_id)
+                .is_some_and(|entry| entry.iter().any(|e| is_duplicate_chat_msg(e, &message)));
+            if duplicate {
+                return;
+            }
             let friend_name = guard
                 .snapshot
                 .friends
@@ -1060,30 +1250,105 @@ fn apply_event(state: &Arc<Mutex<SharedState>>, event: SocialEvent) {
             friend_id,
             messages,
         } => {
-            let SharedState {
-                snapshot,
-                app_names,
-                ..
-            } = &mut *guard;
-            let entry = snapshot.chats.entry(friend_id).or_default();
-            for mut msg in messages {
-                if let Some(invite) = &mut msg.invite
-                    && invite.game_name.is_none()
-                {
-                    invite.game_name = app_names.get(&invite.appid).cloned();
+            let friend_name = guard
+                .snapshot
+                .friends
+                .iter()
+                .find(|f| f.steam_id == friend_id)
+                .map(|f| f.display_name().to_owned())
+                .unwrap_or_else(|| "Steam Friend".to_owned());
+            let started_at = guard.started_at;
+            let mut new_incoming: Vec<(String, Option<GameInvite>)> = Vec::new();
+            let mut added_any = false;
+            {
+                let SharedState {
+                    snapshot,
+                    app_names,
+                    ..
+                } = &mut *guard;
+                let entry = snapshot.chats.entry(friend_id).or_default();
+                for mut msg in messages {
+                    if let Some(invite) = &mut msg.invite
+                        && invite.game_name.is_none()
+                    {
+                        invite.game_name = app_names.get(&invite.appid).cloned();
+                    }
+                    if !entry.iter().any(|e| is_duplicate_chat_msg(e, &msg)) {
+                        if !msg.outgoing && msg.timestamp.saturating_add(15) >= started_at {
+                            new_incoming.push((msg.text.clone(), msg.invite.clone()));
+                        }
+                        entry.push(msg);
+                        added_any = true;
+                    }
                 }
-                let duplicate = entry.iter().any(|existing| {
-                    existing.outgoing == msg.outgoing
-                        && existing.text == msg.text
-                        && existing.timestamp.abs_diff(msg.timestamp) <= 2
-                });
-                if !duplicate {
-                    entry.push(msg);
+                if added_any {
+                    entry.sort_by_key(|m| (m.timestamp, m.id));
                 }
             }
-            entry.sort_by_key(|m| (m.timestamp, m.id));
-            guard.save_chats();
-            guard.bump();
+            if !new_incoming.is_empty() {
+                if let Some(friend) = guard
+                    .snapshot
+                    .friends
+                    .iter_mut()
+                    .find(|f| f.steam_id == friend_id)
+                {
+                    friend.unread_count = friend
+                        .unread_count
+                        .saturating_add(new_incoming.len() as u32);
+                }
+                for (text, invite) in new_incoming {
+                    if let Some(inv) = invite {
+                        let exists = guard.snapshot.invites.iter().any(|existing| {
+                            existing.friend_id == inv.friend_id
+                                && existing.appid == inv.appid
+                                && existing.lobby_id == inv.lobby_id
+                                && existing.connect_string == inv.connect_string
+                        });
+                        if !exists {
+                            guard.snapshot.invites.insert(0, inv.clone());
+                            guard.snapshot.invites.truncate(16);
+                            guard
+                                .notifications
+                                .push(SocialNotification::GameInvite { invite: inv });
+                        }
+                    } else {
+                        guard.notifications.push(SocialNotification::FriendMessage {
+                            friend_id,
+                            friend_name: friend_name.clone(),
+                            text,
+                        });
+                    }
+                }
+                guard.sort_friends();
+            }
+            if added_any {
+                guard.save_chats();
+                guard.bump();
+            }
+        }
+        SocialEvent::ActiveSessions { sessions } => {
+            let mut changed = false;
+            for session in sessions {
+                if let Some(friend) = guard
+                    .snapshot
+                    .friends
+                    .iter_mut()
+                    .find(|f| f.steam_id == session.friend_id)
+                {
+                    if session.unread_count > friend.unread_count {
+                        friend.unread_count = session.unread_count;
+                        changed = true;
+                    }
+                    if session.unread_count > 0 && !friend.has_offline_messages {
+                        friend.has_offline_messages = true;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                guard.sort_friends();
+                guard.bump();
+            }
         }
         SocialEvent::InviteReceived { mut invite } => {
             guard.hydrate_invite(&mut invite);
@@ -1106,10 +1371,11 @@ fn apply_event(state: &Arc<Mutex<SharedState>>, event: SocialEvent) {
             request_id,
             ok,
             error,
+            timestamp,
         } => {
             if let Some(tx) = guard.pending_results.remove(&request_id) {
                 let res = if ok {
-                    Ok(())
+                    Ok(timestamp)
                 } else {
                     Err(error.unwrap_or_else(|| "Steam action failed".into()))
                 };
@@ -1153,16 +1419,16 @@ mod tests {
         assert_eq!(invite.friend_name, "Alex");
 
         let bb = parse_invite_from_text(
-            r#"[lobbyinvite appid="570" lobby="109775241000999999"][/lobbyinvite]"#,
+            r#"[lobbyinvite  appid="3241660" lobbyid="109775243416769167"][/lobbyinvite]"#,
             76561198000000002,
-            "Sam",
+            "Estriper",
             None,
-            true,
+            false,
             1700000001,
         )
         .unwrap();
-        assert_eq!(bb.appid, 570);
-        assert_eq!(bb.lobby_id, Some(109775241000999999));
+        assert_eq!(bb.appid, 3241660);
+        assert_eq!(bb.lobby_id, Some(109775243416769167));
 
         let rp = parse_invite_from_text(
             r#"[gameinvite appid="1422450" connect="+connect 10.0.0.5:27015"][/gameinvite]"#,
@@ -1175,6 +1441,28 @@ mod tests {
         .unwrap();
         assert_eq!(rp.appid, 1422450);
         assert_eq!(rp.connect_string.as_deref(), Some("+connect 10.0.0.5:27015"));
+    }
+
+    #[test]
+    fn cleans_steam_bbcode_for_chat_display() {
+        assert_eq!(
+            clean_steam_bbcode(r#"[url=https://example.com]example[/url]"#),
+            "example"
+        );
+        assert_eq!(
+            clean_steam_bbcode(r#"hello \[world\] \\ test"#),
+            "hello [world] \\ test"
+        );
+        assert_eq!(
+            clean_steam_bbcode(r#"[sticker type="wave"][/sticker]"#),
+            "[Sticker: wave]"
+        );
+        assert_eq!(
+            clean_steam_bbcode(
+                r#"[lobbyinvite  appid="3241660" lobbyid="109775243416769167"][/lobbyinvite]"#
+            ),
+            ""
+        );
     }
 
     #[test]
@@ -1228,5 +1516,42 @@ mod tests {
         list.sort_by_key(FriendInfo::sort_rank);
         let names: Vec<&str> = list.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(names, vec!["Charlie", "Alice", "Bob", "Zed"]);
+    }
+
+    #[test]
+    fn dedupes_sent_messages_across_server_clock_skew() {
+        let mut msgs = vec![
+            ChatMessage {
+                id: 1_000_000,
+                friend_id: 76561198381225749,
+                sender_id: 76561198874538346,
+                outgoing: true,
+                text: "test".into(),
+                timestamp: 1797503667,
+                invite: None,
+            },
+            ChatMessage {
+                id: 2,
+                friend_id: 76561198381225749,
+                sender_id: 76561198874538346,
+                outgoing: true,
+                text: "test".into(),
+                timestamp: 1797503680,
+                invite: None,
+            },
+            ChatMessage {
+                id: 3,
+                friend_id: 76561198381225749,
+                sender_id: 76561198381225749,
+                outgoing: false,
+                text: "AMOGUS".into(),
+                timestamp: 1797503698,
+                invite: None,
+            },
+        ];
+        dedupe_chat_messages(&mut msgs);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].text, "test");
+        assert_eq!(msgs[1].text, "AMOGUS");
     }
 }

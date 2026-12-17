@@ -132,9 +132,9 @@ pub fn filament_switch(enabled: bool, show_label: bool) -> Div {
             .gap(rems(0.65))
             .child(
                 div()
-                    .w(rems(1.75))
+                    .w(rems(2.2))
                     .text_right()
-                    .text_size(rems(0.9))
+                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(if enabled {
                         rgb(ACCENT)

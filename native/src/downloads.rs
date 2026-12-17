@@ -166,7 +166,7 @@ pub fn queue_pill(
         .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
         .when(selected, |d| d.bg(rgba(0x303030e6)))
         .child(icon("install"))
-        .text_size(rems(1.0))
+        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme::TEXT_HI))
         .child(label)
@@ -488,7 +488,7 @@ impl Launcher {
                     .top(px(top))
                     .left(px(left))
                     .w(px(width))
-                    .text_size(rems(1.0))
+                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                     .max_h(px((self.viewport_height - self.zoom * 5.).max(120.)))
                     .rounded(rems(1.3))
                     .p(rems(1.25))
@@ -512,7 +512,7 @@ impl Launcher {
                                 d.child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(rems(1.05))
+                                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                         .text_color(rgb(theme::ACCENT))
                                         .child(speed),
                                 )
@@ -566,7 +566,7 @@ impl Launcher {
                                     )
                                     .child(
                                         div()
-                                            .text_size(rems(0.9))
+                                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                             .text_color(rgb(theme::TEXT_MID))
                                             .whitespace_normal()
                                             .child(state.label()),
@@ -742,15 +742,15 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .gap(rems(0.4))
-                                    .text_size(rems(0.86))
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                     .text_color(rgb(theme::TEXT_DIM))
-                                    .child(icon(crate::STORES[game.store]).size(rems(0.95)))
+                                    .child(icon(crate::STORES[game.store]).size(rems(1.05)))
                                     .child(crate::STORE_NAMES[game.store]),
                             )
                             .child(
                                 div()
                                     .whitespace_normal()
-                                    .text_size(rems(0.9))
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                     .text_color(if liquid_ratio.is_some() {
                                         rgb(theme::TEXT_PRIMARY)
                                     } else {
@@ -822,7 +822,7 @@ impl Launcher {
                                         .w_auto()
                                         .px(rems(0.65))
                                         .gap(rems(0.35))
-                                        .text_size(rems(0.9))
+                                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                         .child(if sign_in { SIGN_IN } else { "Update now" })
                                 })
                                 .on_click(cx.listener(
@@ -886,7 +886,7 @@ impl Launcher {
                                         .w_auto()
                                         .px(rems(0.65))
                                         .gap(rems(0.35))
-                                        .text_size(rems(0.9))
+                                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                                         .child("Steam Downloads")
                                 })
                                 .on_click(cx.listener(
