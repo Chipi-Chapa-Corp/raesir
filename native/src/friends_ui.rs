@@ -2,17 +2,22 @@ use crate::{
     Launcher,
     icons::icon,
     theme,
+    views::input_container,
 };
-use chrono::{Local, TimeZone};
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
 use raesir_backend::steam::social::{
-    ChatMessage, FriendInfo, GameInvite, PersonaState, SocialSnapshot,
+    ChatMessage, FriendInfo, GameInvite, PersonaState, SocialSnapshot, format_local_hhmm,
 };
+use std::sync::Arc;
 
 const COLOR_IN_GAME: u32 = 0x7bd88f;
 const COLOR_ONLINE: u32 = 0x66c0f4;
 const COLOR_OFFLINE: u32 = 0x6f7d76;
+
+const TEXT_TITLE: f32 = 1.0;
+const TEXT_BODY: f32 = 0.88;
+const TEXT_META: f32 = 0.80;
 
 pub(crate) struct FriendsPanelState {
     pub open: bool,
@@ -81,14 +86,7 @@ pub(crate) fn friend_subtitle(friend: &FriendInfo) -> String {
 }
 
 pub(crate) fn format_time(timestamp: u64) -> String {
-    if timestamp == 0 {
-        return String::new();
-    }
-    Local
-        .timestamp_opt(timestamp as i64, 0)
-        .single()
-        .map(|dt| dt.format("%H:%M").to_string())
-        .unwrap_or_default()
+    format_local_hhmm(timestamp)
 }
 
 pub(crate) fn avatar_badge(
@@ -111,21 +109,17 @@ pub(crate) fn avatar_badge(
                 .size_full()
                 .rounded_full()
                 .object_fit(ObjectFit::Cover)
-                .border_1()
-                .border_color(rgba(0xffffff22))
                 .into_any_element()
         } else {
             div()
                 .size_full()
                 .rounded_full()
                 .bg(rgba(theme::INK_ELEVATED))
-                .border_1()
-                .border_color(rgba(0xffffff22))
                 .flex()
                 .items_center()
                 .justify_center()
                 .text_size(rems(size_rems * 0.42))
-                .font_weight(FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme::TEXT_HI))
                 .child(initial)
                 .into_any_element()
@@ -133,9 +127,9 @@ pub(crate) fn avatar_badge(
         .child(
             div()
                 .absolute()
-                .right(px(-1.))
-                .bottom(px(-1.))
-                .size(rems(0.62))
+                .right(px(0.))
+                .bottom(px(0.))
+                .size(rems(0.55))
                 .rounded_full()
                 .bg(rgb(dot_color))
                 .border_2()
@@ -143,7 +137,93 @@ pub(crate) fn avatar_badge(
         )
 }
 
+fn primary_join_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(rems(2.05))
+        .px(rems(0.85))
+        .rounded_full()
+        .bg(rgb(0xf0f8f3))
+        .text_color(rgb(0x1a1c1e))
+        .text_size(rems(TEXT_BODY))
+        .font_weight(FontWeight::SEMIBOLD)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(rems(0.35))
+        .hover(|s| s.bg(rgb(0xffffff)))
+        .child(icon("play").size(rems(0.82)).text_color(rgb(0x1a1c1e)))
+        .child(label)
+}
+
+fn secondary_pill_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .h(rems(1.9))
+        .px(rems(0.75))
+        .rounded_full()
+        .bg(rgba(theme::INK_ELEVATED))
+        .text_color(rgb(theme::TEXT_HI))
+        .text_size(rems(TEXT_META))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(rems(0.3))
+        .hover(|s| s.bg(rgba(0xffffff26)))
+        .child(label)
+}
+
+fn icon_btn(id: impl Into<ElementId>, name: &'static str, size_rems: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(rems(2.05))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
+        .child(icon(name).size(rems(size_rems)).text_color(rgb(theme::TEXT_MID)))
+}
+
+fn game_art_thumb(cover: Option<Arc<RenderImage>>, width: f32, height: f32) -> Div {
+    div()
+        .w(rems(width))
+        .h(rems(height))
+        .flex_none()
+        .rounded(rems(0.55))
+        .overflow_hidden()
+        .bg(rgba(0x00000044))
+        .when_some(cover.clone(), |d, poster| {
+            d.child(img(poster).size_full().object_fit(ObjectFit::Cover))
+        })
+        .when(cover.is_none(), |d| {
+            d.flex()
+                .items_center()
+                .justify_center()
+                .child(icon("steam").size(rems(1.3)))
+        })
+}
+
 impl Launcher {
+    fn steam_game_cover(&self, appid: u32) -> Option<Arc<RenderImage>> {
+        if appid == 0 {
+            return None;
+        }
+        let target = appid.to_string();
+        self.games
+            .iter()
+            .chain(self.store_games.iter())
+            .find(|g| g.source.store == "steam" && g.source.id == target)
+            .and_then(|g| g.poster.clone().or_else(|| g.card_poster.clone()))
+    }
+
     pub(crate) fn toggle_friends(&mut self, cx: &mut Context<Self>) {
         self.friends_panel.open = !self.friends_panel.open;
         if self.friends_panel.open {
@@ -263,7 +343,7 @@ impl Launcher {
             this.update(cx, |this, cx| {
                 this.friends_panel.busy = false;
                 match res {
-                    Ok(()) => this.notify("Joining friend's game…", cx),
+                    Ok(()) => this.notice("Joining friend's game…".into(), cx),
                     Err(err) => this.friends_panel.error = Some(err),
                 }
                 cx.notify();
@@ -288,7 +368,7 @@ impl Launcher {
                 this.friends_panel.busy = false;
                 this.social = this.backend.social_snapshot();
                 match res {
-                    Ok(()) => this.notify("Joining invited game…", cx),
+                    Ok(()) => this.notice("Joining invited game…".into(), cx),
                     Err(err) => this.friends_panel.error = Some(err),
                 }
                 cx.notify();
@@ -308,7 +388,7 @@ impl Launcher {
                 .await;
             this.update(cx, |this, cx| {
                 match res {
-                    Ok(()) => this.notify("Game invite sent", cx),
+                    Ok(()) => this.notice("Game invite sent".into(), cx),
                     Err(err) => this.friends_panel.error = Some(err),
                 }
                 cx.notify();
@@ -331,7 +411,7 @@ impl Launcher {
             this.update(cx, |this, cx| {
                 this.friends_panel.busy = false;
                 match res {
-                    Ok(()) => this.notify("Starting Steam in background…", cx),
+                    Ok(()) => this.notice("Starting Steam in background…".into(), cx),
                     Err(err) => this.friends_panel.error = Some(err),
                 }
                 cx.notify();
@@ -345,68 +425,33 @@ impl Launcher {
         &self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Stateful<Div> {
         let snap: &SocialSnapshot = &self.social;
         let selected_friend = self
             .friends_panel
             .selected_friend
             .and_then(|id| snap.friends.iter().find(|f| f.steam_id == id));
-        let has_chat = selected_friend.is_some();
-        let panel_width = if has_chat { 46. } else { 23.5 };
+        let panel_width = if selected_friend.is_some() { 49. } else { 24. };
         let top_offset = self.header_state.bottom() + 0.55;
         let max_h = (self.viewport_height / self.zoom - top_offset - 1.2).clamp(22., 46.);
 
-        let panel = theme::ink_panel()
+        let panel = theme::ink_popover()
             .id("friends-panel")
             .absolute()
             .top(rems(top_offset))
             .right(rems(1.1))
             .w(rems(panel_width))
             .h(rems(max_h))
-            .rounded(rems(1.35))
+            .rounded(rems(1.3))
             .flex()
-            .flex_col()
+            .flex_row()
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(self.render_friends_header(snap, cx))
-            .child(theme::hairline())
-            .when_some(self.friends_panel.error.clone(), |d, err| {
-                d.child(
-                    div()
-                        .px(rems(0.95))
-                        .py(rems(0.5))
-                        .bg(rgba(theme::DANGER_SOFT))
-                        .text_size(rems(0.84))
-                        .text_color(rgb(theme::DANGER))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(rems(0.5))
-                        .child(div().flex_1().child(err))
-                        .child(
-                            div()
-                                .id("friends-err-close")
-                                .cursor_pointer()
-                                .px(rems(0.3))
-                                .child("✕")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.friends_panel.error = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
+            .when_some(selected_friend, |d, friend| {
+                d.child(self.render_chat_column(snap, friend, window, cx))
+                    .child(div().w(px(1.)).h_full().bg(rgba(theme::HAIRLINE)))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.render_friends_list_column(snap, has_chat, window, cx))
-                    .when_some(selected_friend, |d, friend| {
-                        d.child(div().w(px(1.)).h_full().bg(rgba(theme::HAIRLINE)))
-                            .child(self.render_chat_column(snap, friend, window, cx))
-                    }),
-            );
+            .child(self.render_friends_list_column(snap, window, cx));
 
         div()
             .id("friends-backdrop")
@@ -429,7 +474,7 @@ impl Launcher {
             .me
             .as_ref()
             .map(|m| m.name.clone())
-            .unwrap_or_else(|| "Steam Friends".into());
+            .unwrap_or_else(|| "Friends".into());
         let me_state = snap
             .me
             .as_ref()
@@ -441,27 +486,28 @@ impl Launcher {
         div()
             .flex()
             .flex_col()
-            .px(rems(0.95))
-            .py(rems(0.75))
-            .gap(rems(0.5))
+            .px(rems(1.15))
+            .pt(rems(1.0))
+            .pb(rems(0.8))
+            .gap(rems(0.65))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(rems(0.6))
+                    .gap(rems(0.65))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.65))
+                            .gap(rems(0.7))
                             .min_w_0()
                             .flex_1()
                             .child(if let Some(me) = &snap.me {
-                                avatar_badge(me.avatar_path.as_ref(), &me.name, dot, 2.2)
+                                avatar_badge(me.avatar_path.as_ref(), &me.name, dot, 2.3)
                             } else {
                                 div()
-                                    .size(rems(2.2))
+                                    .size(rems(2.3))
                                     .rounded_full()
                                     .bg(rgba(theme::INK_ELEVATED))
                                     .flex()
@@ -478,7 +524,7 @@ impl Launcher {
                                         div()
                                             .truncate()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(rems(0.98))
+                                            .text_size(rems(TEXT_TITLE))
                                             .text_color(rgb(theme::TEXT_HI))
                                             .child(me_name),
                                     )
@@ -487,9 +533,13 @@ impl Launcher {
                                             .id("friends-status-toggle")
                                             .flex()
                                             .items_center()
-                                            .gap(rems(0.3))
-                                            .text_size(rems(0.78))
-                                            .text_color(rgb(theme::TEXT_MID))
+                                            .gap(rems(0.25))
+                                            .text_size(rems(TEXT_META))
+                                            .text_color(if me_in_game {
+                                                rgb(COLOR_IN_GAME)
+                                            } else {
+                                                rgb(theme::TEXT_DIM)
+                                            })
                                             .when(can_set_status, |d| {
                                                 d.cursor_pointer()
                                                     .hover(|s| s.text_color(rgb(theme::TEXT_HI)))
@@ -512,14 +562,30 @@ impl Launcher {
                                                                 game.appid
                                                             ))
                                                     )
-                                                } else if can_set_status {
-                                                    format!("{} ▾", me_state.label())
                                                 } else {
                                                     me_state.label().to_owned()
                                                 }
                                             } else {
-                                                "Disconnected".into()
-                                            }),
+                                                "Offline".into()
+                                            })
+                                            .when(
+                                                can_set_status
+                                                    && snap
+                                                        .me
+                                                        .as_ref()
+                                                        .is_none_or(|m| m.in_game.is_none()),
+                                                |d| {
+                                                    d.child(
+                                                        icon(if self.friends_panel.status_menu_open {
+                                                            "collapse"
+                                                        } else {
+                                                            "expand"
+                                                        })
+                                                        .size(rems(0.72))
+                                                        .text_color(rgb(theme::TEXT_DIM)),
+                                                    )
+                                                },
+                                            ),
                                     ),
                             ),
                     )
@@ -527,49 +593,33 @@ impl Launcher {
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.25))
-                            .child(
-                                div()
-                                    .id("friends-refresh-btn")
-                                    .size(rems(1.9))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
-                                    .child(icon("sync").size(rems(0.95)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.backend.social_refresh();
-                                        this.social = this.backend.social_snapshot();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("friends-close-btn")
-                                    .size(rems(1.9))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
-                                    .child(icon("close").size(rems(0.95)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.friends_panel.open = false;
-                                        this.friends_panel.status_menu_open = false;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .gap(rems(0.15))
+                            .child(icon_btn("friends-refresh-btn", "sync", 0.92).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.backend.social_refresh();
+                                    this.social = this.backend.social_snapshot();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(icon_btn("friends-close-btn", "close", 0.92).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.friends_panel.open = false;
+                                    this.friends_panel.status_menu_open = false;
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .when(self.friends_panel.status_menu_open && can_set_status, |d| {
                 d.child(
                     div()
+                        .w_full()
+                        .p(rems(0.2))
+                        .rounded_full()
+                        .bg(rgba(0x00000044))
                         .flex()
                         .items_center()
-                        .gap(rems(0.35))
+                        .gap(rems(0.15))
                         .children(
                             [
                                 PersonaState::Online,
@@ -583,28 +633,41 @@ impl Launcher {
                                 div()
                                     .id(("status-opt", st.to_steam_enum() as usize))
                                     .flex_1()
-                                    .py(rems(0.3))
-                                    .rounded(rems(0.6))
+                                    .py(rems(0.32))
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .gap(rems(0.3))
-                                    .text_size(rems(0.76))
-                                    .bg(if active {
-                                        rgba(theme::ACCENT_SOFT)
+                                    .gap(rems(0.28))
+                                    .text_size(rems(TEXT_META))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
                                     } else {
-                                        rgba(theme::INK_ELEVATED)
+                                        FontWeight::NORMAL
+                                    })
+                                    .bg(if active {
+                                        rgba(0xffffff20)
+                                    } else {
+                                        rgba(0x00000000)
                                     })
                                     .text_color(if active {
                                         rgb(theme::TEXT_HI)
                                     } else {
-                                        rgb(theme::TEXT_MID)
+                                        rgb(theme::TEXT_DIM)
                                     })
-                                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
+                                    .hover(move |s| {
+                                        s.bg(if active {
+                                            rgba(0xffffff28)
+                                        } else {
+                                            rgba(theme::HOVER_WASH)
+                                        })
+                                        .text_color(rgb(theme::TEXT_HI))
+                                    })
                                     .child(
                                         div()
-                                            .size(rems(0.45))
+                                            .size(rems(0.36))
+                                            .flex_none()
                                             .rounded_full()
                                             .bg(rgb(status_color(st, false))),
                                     )
@@ -621,67 +684,86 @@ impl Launcher {
     fn render_friends_list_column(
         &self,
         snap: &SocialSnapshot,
-        split: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let mut col = div()
             .flex()
             .flex_col()
+            .w(rems(24.))
+            .flex_none()
             .h_full()
             .min_h_0()
-            .when(split, |d| d.w(rems(22.5)).flex_none())
-            .when(!split, |d| d.flex_1().min_w_0());
+            .child(self.render_friends_header(snap, cx))
+            .child(theme::hairline())
+            .when_some(self.friends_panel.error.clone(), |d, err| {
+                d.child(
+                    div()
+                        .px(rems(1.15))
+                        .py(rems(0.55))
+                        .bg(rgba(theme::DANGER_SOFT))
+                        .text_size(rems(TEXT_META))
+                        .text_color(rgb(theme::DANGER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.45))
+                        .child(div().flex_1().child(err))
+                        .child(
+                            icon_btn("friends-err-close", "close", 0.78)
+                                .size(rems(1.6))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.friends_panel.error = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            });
 
         if !snap.connected {
             return col.child(
                 div()
                     .flex_1()
-                    .p(rems(1.25))
+                    .p(rems(1.5))
                     .flex()
                     .flex_col()
                     .items_center()
                     .justify_center()
                     .gap(rems(0.75))
-                    .child(icon("steam").size(rems(2.2)))
+                    .child(icon("steam").size(rems(2.1)))
                     .child(
                         div()
-                            .text_size(rems(0.95))
+                            .text_size(rems(TEXT_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_HI))
                             .child("Steam Friends offline"),
                     )
                     .child(
                         div()
-                            .text_size(rems(0.82))
+                            .text_size(rems(TEXT_BODY))
                             .text_color(rgb(theme::TEXT_DIM))
                             .text_center()
                             .child(snap.error.clone().unwrap_or_else(|| {
-                                "Start Steam silently in the background to see online friends, chat, and join games.".into()
+                                "Start Steam silently in the background to chat and join games."
+                                    .into()
                             })),
                     )
                     .when(snap.steam_available, |d| {
                         d.child(
-                            div()
-                                .id("friends-start-steam-btn")
-                                .mt(rems(0.25))
-                                .px(rems(1.0))
-                                .py(rems(0.5))
-                                .rounded_full()
-                                .bg(rgb(theme::ACCENT))
-                                .text_color(rgb(0x16181a))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(rems(0.84))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(rgb(theme::ACCENT_HI)))
-                                .child(if self.friends_panel.busy {
+                            primary_join_button(
+                                "friends-start-steam-btn",
+                                if self.friends_panel.busy {
                                     "Starting Steam…"
                                 } else {
-                                    "Start Steam in background"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.start_steam_silent(cx);
-                                })),
+                                    "Start Steam"
+                                },
+                            )
+                            .mt(rems(0.35))
+                            .h(rems(2.35))
+                            .px(rems(1.1))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_steam_silent(cx);
+                            })),
                         )
                     }),
             );
@@ -703,25 +785,20 @@ impl Launcher {
 
         col = col.child(
             div()
-                .px(rems(0.75))
-                .py(rems(0.55))
+                .px(rems(1.0))
+                .pt(rems(0.7))
+                .pb(rems(0.35))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.45))
-                        .px(rems(0.65))
+                    input_container()
+                        .min_h(rems(2.25))
+                        .px(rems(0.75))
                         .py(rems(0.32))
-                        .rounded(rems(0.75))
-                        .bg(if search_active {
-                            rgba(0xffffff1f)
-                        } else {
-                            rgba(theme::INK_ELEVATED)
-                        })
+                        .gap(rems(0.5))
+                        .when(search_active, |d| d.border_color(rgb(theme::ACCENT)))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             window.focus(&search_focus, cx);
                         })
-                        .child(icon("search").size(rems(0.95)).text_color(rgb(theme::TEXT_DIM)))
+                        .child(icon("search").size(rems(0.9)).text_color(rgb(theme::TEXT_DIM)))
                         .child(
                             text_input("friends-filter-input")
                                 .state(self.friends_panel.search.downgrade())
@@ -733,7 +810,7 @@ impl Launcher {
                                 .flex_1()
                                 .min_w_0()
                                 .whitespace_nowrap()
-                                .text_size(rems(0.86))
+                                .text_size(rems(TEXT_BODY))
                                 .line_height(rems(1.3))
                                 .text_color(rgb(theme::TEXT_HI)),
                         ),
@@ -788,13 +865,13 @@ impl Launcher {
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.friends_panel.friends_scroll)
-                .px(rems(0.5))
-                .pb(rems(0.65))
+                .px(rems(0.6))
+                .pb(rems(0.85))
                 .flex()
                 .flex_col()
-                .gap(rems(0.2))
+                .gap(rems(0.12))
                 .when(!in_game.is_empty(), |d| {
-                    d.child(section_heading("In Game", in_game.len()))
+                    d.child(section_heading("In game", in_game.len()))
                         .children(in_game.into_iter().map(|f| {
                             self.render_friend_row(f, can_invite, cx)
                         }))
@@ -810,22 +887,26 @@ impl Launcher {
                         div()
                             .id("friends-offline-toggle")
                             .px(rems(0.55))
-                            .pt(rems(0.55))
-                            .pb(rems(0.2))
+                            .pt(rems(0.75))
+                            .pb(rems(0.25))
                             .flex()
                             .items_center()
                             .justify_between()
                             .cursor_pointer()
-                            .text_size(rems(0.74))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(rems(TEXT_META))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme::TEXT_DIM))
                             .hover(|s| s.text_color(rgb(theme::TEXT_MID)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.friends_panel.show_offline = !this.friends_panel.show_offline;
                                 cx.notify();
                             }))
-                            .child(format!("OFFLINE · {}", offline.len()))
-                            .child(if show_offline { "▾" } else { "▸" }),
+                            .child(format!("Offline · {}", offline.len()))
+                            .child(
+                                icon(if show_offline { "expand" } else { "next" })
+                                    .size(rems(0.78))
+                                    .text_color(rgb(theme::TEXT_DIM)),
+                            ),
                     )
                     .when(show_offline, |d| {
                         d.children(offline.into_iter().map(|f| {
@@ -836,9 +917,9 @@ impl Launcher {
                 .when(snap.friends.is_empty(), |d| {
                     d.child(
                         div()
-                            .p(rems(1.2))
+                            .p(rems(1.4))
                             .text_center()
-                            .text_size(rems(0.85))
+                            .text_size(rems(TEXT_BODY))
                             .text_color(rgb(theme::TEXT_DIM))
                             .child("No Steam friends found"),
                     )
@@ -848,85 +929,65 @@ impl Launcher {
 
     fn render_invites_strip(&self, invites: &[GameInvite], cx: &mut Context<Self>) -> Div {
         div()
-            .px(rems(0.75))
-            .pt(rems(0.6))
+            .px(rems(1.0))
+            .pt(rems(0.75))
             .flex()
             .flex_col()
-            .gap(rems(0.4))
-            .children(invites.iter().map(|inv| {
+            .gap(rems(0.5))
+            .children(invites.iter().enumerate().map(|(idx, inv)| {
                 let accept_id = inv.id.clone();
                 let dismiss_id = inv.id.clone();
+                let cover = self.steam_game_cover(inv.appid);
                 let game_label = inv
                     .game_name
                     .clone()
                     .unwrap_or_else(|| format!("Steam App {}", inv.appid));
                 div()
-                    .rounded(rems(0.85))
-                    .bg(rgba(theme::ACCENT_SOFT))
-                    .border_1()
-                    .border_color(rgba(theme::ACCENT_GLOW))
-                    .px(rems(0.7))
-                    .py(rems(0.55))
+                    .rounded(rems(0.9))
+                    .bg(rgba(theme::INK_ELEVATED))
+                    .p(rems(0.6))
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(rems(0.5))
+                    .gap(rems(0.65))
+                    .child(game_art_thumb(cover, 2.35, 3.15))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .gap(rems(0.1))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(rems(0.84))
+                                    .text_size(rems(TEXT_TITLE))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme::TEXT_HI))
-                                    .child(format!("{} invited you", inv.friend_name)),
+                                    .child(game_label),
                             )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(rems(0.76))
-                                    .text_color(rgb(theme::TEXT_MID))
-                                    .child(game_label),
+                                    .text_size(rems(TEXT_META))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child(format!("Invite from {}", inv.friend_name)),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.3))
+                            .gap(rems(0.25))
                             .child(
-                                div()
-                                    .id(("accept-invite", inv.received_at as usize ^ inv.appid as usize))
-                                    .px(rems(0.65))
-                                    .py(rems(0.28))
-                                    .rounded_full()
-                                    .bg(rgb(theme::ACCENT))
-                                    .text_color(rgb(0x16181a))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(rems(0.76))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(theme::ACCENT_HI)))
-                                    .child("Join")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                primary_join_button(("accept-invite", idx), "Join").on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         this.accept_steam_invite(accept_id.clone(), cx);
-                                    })),
+                                    }),
+                                ),
                             )
                             .child(
-                                div()
-                                    .id(("dismiss-invite", inv.received_at as usize ^ inv.friend_id as usize))
-                                    .size(rems(1.55))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .text_color(rgb(theme::TEXT_MID))
-                                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
-                                    .child("✕")
+                                icon_btn(("dismiss-invite", idx), "close", 0.8)
+                                    .size(rems(1.75))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.backend.social_dismiss_invite(&dismiss_id);
                                         this.social = this.backend.social_snapshot();
@@ -953,14 +1014,14 @@ impl Launcher {
         div()
             .id(("friend-row", fid as usize))
             .px(rems(0.55))
-            .py(rems(0.45))
-            .rounded(rems(0.8))
+            .py(rems(0.5))
+            .rounded(rems(0.75))
             .flex()
             .items_center()
-            .gap(rems(0.6))
+            .gap(rems(0.65))
             .cursor_pointer()
             .bg(if selected {
-                rgba(theme::INK_SUBTLE)
+                rgba(theme::INK_ELEVATED)
             } else {
                 rgba(0x00000000)
             })
@@ -980,45 +1041,40 @@ impl Launcher {
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .gap(rems(0.05))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.35))
+                            .gap(rems(0.4))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(rems(0.88))
+                                    .text_size(rems(TEXT_BODY))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if friend.state == PersonaState::Offline && !in_game {
                                         rgb(theme::TEXT_DIM)
                                     } else {
-                                        rgb(theme::TEXT_HI)
+                                        rgb(theme::TEXT_PRIMARY)
                                     })
                                     .child(friend.display_name().to_owned()),
                             )
                             .when(unread > 0 || friend.has_offline_messages, |d| {
-                                d.child(
-                                    div()
-                                        .px(rems(0.35))
-                                        .py(rems(0.05))
-                                        .rounded_full()
-                                        .bg(rgb(theme::ACCENT))
-                                        .text_color(rgb(0x16181a))
-                                        .text_size(rems(0.68))
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(if unread > 0 {
-                                            unread.to_string()
-                                        } else {
-                                            "•".into()
-                                        }),
-                                )
+                                d.child(theme::accent_dot(0.36)).when(unread > 1, |d| {
+                                    d.child(
+                                        div()
+                                            .text_size(rems(TEXT_META))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme::ACCENT))
+                                            .child(unread.to_string()),
+                                    )
+                                })
                             }),
                     )
                     .child(
                         div()
                             .truncate()
-                            .text_size(rems(0.75))
+                            .text_size(rems(TEXT_META))
                             .text_color(if in_game {
                                 rgb(COLOR_IN_GAME)
                             } else {
@@ -1029,43 +1085,31 @@ impl Launcher {
             )
             .when(joinable, |d| {
                 d.child(
-                    div()
-                        .id(("join-friend", fid as usize))
-                        .px(rems(0.55))
-                        .py(rems(0.24))
-                        .rounded_full()
-                        .bg(rgba(theme::ACCENT_SOFT))
-                        .border_1()
-                        .border_color(rgba(theme::ACCENT_GLOW))
-                        .text_size(rems(0.74))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::ACCENT_HI))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(theme::ACCENT_HOVER)))
-                        .child("Join")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    secondary_pill_button(("join-friend", fid as usize), "Join").on_click(
+                        cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.join_steam_friend(fid, cx);
-                        })),
+                        }),
+                    ),
                 )
             })
-            .when(can_invite && friend.state.is_online(), |d| {
+            .when(!joinable && can_invite && friend.state.is_online(), |d| {
+                let my_game = self
+                    .social
+                    .me
+                    .as_ref()
+                    .and_then(|m| m.in_game.as_ref())
+                    .and_then(|g| g.game_name.clone())
+                    .unwrap_or_else(|| "your game".into());
                 d.child(
-                    div()
-                        .id(("invite-friend", fid as usize))
-                        .size(rems(1.7))
-                        .rounded_full()
-                        .bg(rgba(theme::INK_ELEVATED))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
-                        .child(icon("user-plus").size(rems(0.88)).text_color(rgb(theme::TEXT_HI)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.invite_steam_friend(fid, cx);
-                        })),
+                    crate::header::button_tooltip(
+                        secondary_pill_button(("invite-friend", fid as usize), "Invite"),
+                        format!("Invite to {my_game}"),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.invite_steam_friend(fid, cx);
+                    })),
                 )
             })
     }
@@ -1105,24 +1149,25 @@ impl Launcher {
             .flex_col()
             .child(
                 div()
-                    .px(rems(0.85))
-                    .py(rems(0.6))
+                    .px(rems(1.15))
+                    .pt(rems(1.0))
+                    .pb(rems(0.8))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(rems(0.5))
+                    .gap(rems(0.6))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(rems(0.55))
+                            .gap(rems(0.65))
                             .min_w_0()
                             .flex_1()
                             .child(avatar_badge(
                                 friend.avatar_path.as_ref(),
                                 friend.display_name(),
                                 status_color(friend.state, in_game),
-                                1.95,
+                                2.3,
                             ))
                             .child(
                                 div()
@@ -1133,14 +1178,14 @@ impl Launcher {
                                         div()
                                             .truncate()
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_size(rems(0.9))
+                                            .text_size(rems(TEXT_TITLE))
                                             .text_color(rgb(theme::TEXT_HI))
                                             .child(friend.display_name().to_owned()),
                                     )
                                     .child(
                                         div()
                                             .truncate()
-                                            .text_size(rems(0.74))
+                                            .text_size(rems(TEXT_META))
                                             .text_color(if in_game {
                                                 rgb(COLOR_IN_GAME)
                                             } else {
@@ -1157,57 +1202,37 @@ impl Launcher {
                             .gap(rems(0.3))
                             .when(joinable, |d| {
                                 d.child(
-                                    div()
-                                        .id("chat-join-btn")
-                                        .px(rems(0.65))
-                                        .py(rems(0.28))
-                                        .rounded_full()
-                                        .bg(rgb(theme::ACCENT))
-                                        .text_color(rgb(0x16181a))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(rems(0.76))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgb(theme::ACCENT_HI)))
-                                        .child("Join Game")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    primary_join_button("chat-join-btn", "Join").on_click(
+                                        cx.listener(move |this, _, _, cx| {
                                             this.join_steam_friend(fid, cx);
-                                        })),
+                                        }),
+                                    ),
                                 )
                             })
                             .when(can_invite, |d| {
+                                let my_game = snap
+                                    .me
+                                    .as_ref()
+                                    .and_then(|m| m.in_game.as_ref())
+                                    .and_then(|g| g.game_name.clone())
+                                    .unwrap_or_else(|| "your game".into());
                                 d.child(
-                                    div()
-                                        .id("chat-invite-btn")
-                                        .px(rems(0.6))
-                                        .py(rems(0.28))
-                                        .rounded_full()
-                                        .bg(rgba(theme::INK_ELEVATED))
-                                        .text_color(rgb(theme::TEXT_HI))
-                                        .text_size(rems(0.76))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
-                                        .child("Invite")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.invite_steam_friend(fid, cx);
-                                        })),
+                                    crate::header::button_tooltip(
+                                        secondary_pill_button("chat-invite-btn", "Invite")
+                                            .h(rems(2.05)),
+                                        format!("Invite to {my_game}"),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.invite_steam_friend(fid, cx);
+                                    })),
                                 )
                             })
-                            .child(
-                                div()
-                                    .id("chat-close-btn")
-                                    .size(rems(1.7))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
-                                    .child(icon("close").size(rems(0.88)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.friends_panel.selected_friend = None;
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(icon_btn("chat-close-btn", "close", 0.92).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.friends_panel.selected_friend = None;
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(theme::hairline())
@@ -1218,22 +1243,20 @@ impl Launcher {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.friends_panel.chat_scroll)
-                    .p(rems(0.75))
+                    .px(rems(1.15))
+                    .py(rems(1.0))
                     .flex()
                     .flex_col()
-                    .gap(rems(0.45))
+                    .gap(rems(0.65))
                     .when(messages.is_empty(), |d| {
                         d.child(
                             div()
                                 .flex_1()
                                 .pt(rems(2.5))
                                 .text_center()
-                                .text_size(rems(0.84))
+                                .text_size(rems(TEXT_BODY))
                                 .text_color(rgb(theme::TEXT_DIM))
-                                .child(format!(
-                                    "Send a message to {} without opening Steam",
-                                    friend.display_name()
-                                )),
+                                .child(format!("Start chatting with {}", friend.display_name())),
                         )
                     })
                     .children(messages.iter().map(|msg| self.render_chat_bubble(msg, cx))),
@@ -1241,10 +1264,11 @@ impl Launcher {
             .child(theme::hairline())
             .child(
                 div()
-                    .p(rems(0.65))
+                    .px(rems(1.0))
+                    .py(rems(0.75))
                     .flex()
                     .items_center()
-                    .gap(rems(0.45))
+                    .gap(rems(0.55))
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                         if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
                             this.send_active_friend_message(cx);
@@ -1252,17 +1276,13 @@ impl Launcher {
                         }
                     }))
                     .child(
-                        div()
+                        input_container()
                             .flex_1()
                             .min_w_0()
-                            .px(rems(0.75))
-                            .py(rems(0.42))
-                            .rounded(rems(0.85))
-                            .bg(if input_active {
-                                rgba(0xffffff1f)
-                            } else {
-                                rgba(theme::INK_ELEVATED)
-                            })
+                            .min_h(rems(2.35))
+                            .px(rems(0.85))
+                            .py(rems(0.38))
+                            .when(input_active, |d| d.border_color(rgb(theme::ACCENT)))
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 window.focus(&input_focus, cx);
                             })
@@ -1276,7 +1296,7 @@ impl Launcher {
                                     .caret_blink_interval_500ms()
                                     .w_full()
                                     .whitespace_nowrap()
-                                    .text_size(rems(0.88))
+                                    .text_size(rems(TEXT_BODY))
                                     .line_height(rems(1.35))
                                     .text_color(rgb(theme::TEXT_HI)),
                             ),
@@ -1284,15 +1304,16 @@ impl Launcher {
                     .child(
                         div()
                             .id("friend-chat-send")
-                            .size(rems(2.15))
+                            .size(rems(2.3))
+                            .flex_none()
                             .rounded_full()
-                            .bg(rgb(theme::ACCENT))
+                            .bg(rgb(0xf0f8f3))
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme::ACCENT_HI)))
-                            .child(icon("send").size(rems(0.95)).text_color(rgb(0x16181a)))
+                            .hover(|s| s.bg(rgb(0xffffff)))
+                            .child(icon("send").size(rems(0.95)).text_color(rgb(0x1a1c1e)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.send_active_friend_message(cx);
                             })),
@@ -1302,99 +1323,117 @@ impl Launcher {
 
     fn render_chat_bubble(&self, msg: &ChatMessage, cx: &mut Context<Self>) -> Div {
         let time = format_time(msg.timestamp);
+        if let Some(inv) = &msg.invite {
+            let inv_id = inv.id.clone();
+            let fid = inv.friend_id;
+            let cover = self.steam_game_cover(inv.appid);
+            let game_label = inv
+                .game_name
+                .clone()
+                .unwrap_or_else(|| format!("Steam App {}", inv.appid));
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap(rems(0.2))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(rems(20.5))
+                        .p(rems(0.65))
+                        .rounded(rems(0.95))
+                        .bg(rgba(theme::INK_ELEVATED))
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.75))
+                        .child(game_art_thumb(cover, 2.75, 3.7))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.15))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(TEXT_TITLE))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme::TEXT_HI))
+                                        .child(game_label),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(TEXT_META))
+                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .child("Invited you to play"),
+                                ),
+                        )
+                        .child(
+                            primary_join_button(("msg-join-inv", msg.id as usize), "Join")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.social.invites.iter().any(|i| i.id == inv_id) {
+                                        this.accept_steam_invite(inv_id.clone(), cx);
+                                    } else {
+                                        this.join_steam_friend(fid, cx);
+                                    }
+                                })),
+                        ),
+                )
+                .when(!time.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .px(rems(0.2))
+                            .text_size(rems(TEXT_META))
+                            .text_color(rgb(theme::TEXT_DIM))
+                            .child(time),
+                    )
+                });
+        }
+
         div()
             .w_full()
             .flex()
-            .when(msg.outgoing, |d| d.justify_end())
-            .when(!msg.outgoing, |d| d.justify_start())
+            .flex_col()
+            .gap(rems(0.18))
+            .when(msg.outgoing, |d| d.items_end())
+            .when(!msg.outgoing, |d| d.items_start())
             .child(
                 div()
-                    .max_w(rems(18.))
-                    .px(rems(0.75))
-                    .py(rems(0.48))
+                    .max_w(rems(19.))
+                    .px(rems(0.85))
+                    .py(rems(0.55))
                     .rounded(rems(0.9))
                     .bg(if msg.outgoing {
                         rgba(theme::ACCENT_SOFT)
                     } else {
                         rgba(theme::INK_ELEVATED)
                     })
-                    .border_1()
-                    .border_color(if msg.outgoing {
-                        rgba(theme::ACCENT_GLOW)
-                    } else {
-                        rgba(theme::HAIRLINE)
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(rems(0.25))
-                    .child(if let Some(inv) = &msg.invite {
-                        let inv_id = inv.id.clone();
-                        let fid = inv.friend_id;
-                        let game_label = inv
-                            .game_name
-                            .clone()
-                            .unwrap_or_else(|| format!("Steam App {}", inv.appid));
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(rems(0.35))
-                            .child(
-                                div()
-                                    .text_size(rems(0.84))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::TEXT_HI))
-                                    .child(format!("Game Invite · {game_label}")),
-                            )
-                            .child(
-                                div()
-                                    .id(("msg-join-inv", msg.id as usize))
-                                    .self_start()
-                                    .px(rems(0.7))
-                                    .py(rems(0.26))
-                                    .rounded_full()
-                                    .bg(rgb(theme::ACCENT))
-                                    .text_color(rgb(0x16181a))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(rems(0.76))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(rgb(theme::ACCENT_HI)))
-                                    .child("Join Game")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.social.invites.iter().any(|i| i.id == inv_id) {
-                                            this.accept_steam_invite(inv_id.clone(), cx);
-                                        } else {
-                                            this.join_steam_friend(fid, cx);
-                                        }
-                                    })),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .text_size(rems(0.86))
-                            .text_color(rgb(theme::TEXT_PRIMARY))
-                            .child(msg.text.clone())
-                            .into_any_element()
-                    })
-                    .when(!time.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .text_size(rems(0.68))
-                                .text_color(rgb(theme::TEXT_DIM))
-                                .when(msg.outgoing, |d| d.self_end())
-                                .child(time),
-                        )
-                    }),
+                    .text_size(rems(TEXT_BODY))
+                    .text_color(rgb(theme::TEXT_PRIMARY))
+                    .child(msg.text.clone()),
             )
+            .when(!time.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px(rems(0.2))
+                        .text_size(rems(TEXT_META))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child(time),
+                )
+            })
     }
 }
 
 fn section_heading(title: &str, count: usize) -> Div {
     div()
         .px(rems(0.55))
-        .pt(rems(0.45))
-        .pb(rems(0.18))
-        .text_size(rems(0.72))
-        .font_weight(FontWeight::SEMIBOLD)
+        .pt(rems(0.7))
+        .pb(rems(0.2))
+        .text_size(rems(TEXT_META))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::TEXT_DIM))
-        .child(format!("{} · {}", title.to_uppercase(), count))
+        .child(format!("{title} · {count}"))
 }

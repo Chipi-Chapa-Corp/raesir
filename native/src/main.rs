@@ -224,6 +224,7 @@ struct Launcher {
     notice: Option<String>,
     notice_task: Option<Task<()>>,
     menu: bool,
+    filters_open: bool,
     settings_section: settings_ui::SettingsSection,
     settings_scroll: ScrollHandle,
     gamemode_busy: bool,
@@ -310,6 +311,7 @@ impl Launcher {
             show_drives,
             query: String::new(),
             menu: false,
+            filters_open: false,
             stats_open: false,
             friends_open: false,
             friends_online: None,
@@ -369,6 +371,8 @@ impl Launcher {
             None => (None, None),
         };
         let uri_handlers_registered = backend.mod_uri_handlers_enabled();
+        let initial_social = backend.social_snapshot();
+        let social_backend = backend.clone();
         let mut launcher = Self {
             backend,
             shell,
@@ -420,9 +424,8 @@ impl Launcher {
             replay_game_settings_scroll: ScrollHandle::new(),
             overlay: overlay_ui::OverlayRuntime::default(),
             friends_panel: friends_ui::FriendsPanelState::new(cx),
-            social: backend.social_snapshot(),
+            social: initial_social,
             _social_task: {
-                let social_backend = backend.clone();
                 cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
@@ -560,6 +563,7 @@ impl Launcher {
             notice: None,
             notice_task: None,
             menu: false,
+            filters_open: false,
             settings_section: settings_ui::SettingsSection::default(),
             settings_scroll: ScrollHandle::new(),
             gamemode_busy: false,
@@ -592,6 +596,20 @@ impl Launcher {
         }
         launcher.maybe_auto_install_gamemode(cx);
         launcher
+    }
+
+    pub(crate) fn toggle_filters(&mut self, cx: &mut Context<Self>) {
+        self.filters_open = !self.filters_open;
+        cx.notify();
+    }
+
+    pub(crate) fn reset_extra_filters(&mut self, cx: &mut Context<Self>) {
+        self.store = None;
+        self.verification = None;
+        self.status = 0;
+        self.os = 0;
+        self.previous_status = None;
+        self.filter(cx);
     }
 
     pub(crate) fn has_modal_open(&self) -> bool {
@@ -2028,6 +2046,7 @@ impl Render for Launcher {
             show_drives: self.show_drive_filter(),
             query: self.query.clone(),
             menu: self.menu,
+            filters_open: self.filters_open,
             stats_open: self.stats_modal.is_some(),
             friends_open: self.friends_panel.open,
             friends_online: self.social.connected.then(|| self.social.online_count()),

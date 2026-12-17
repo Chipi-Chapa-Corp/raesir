@@ -71,10 +71,22 @@ fn run_loop(root: &Path, avatar_dir: &Path) {
 
     bridge.emit_ready();
 
+    let rotate_cross_ns = cfg!(target_os = "linux")
+        && root
+            .to_string_lossy()
+            .contains("com.valvesoftware.Steam");
+    let mut last_rotate = Instant::now();
     let mut last_poll = Instant::now();
     loop {
         if closed_rx.try_recv().is_ok() {
             break;
+        }
+        if rotate_cross_ns && last_rotate.elapsed() >= Duration::from_millis(1200) {
+            last_rotate = Instant::now();
+            if let Err(reason) = bridge.rotate_pipe() {
+                emit(&SocialEvent::Disconnected { reason });
+                break;
+            }
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
             if matches!(cmd, SocialCommand::Shutdown) {
@@ -384,6 +396,7 @@ mod native {
     pub struct NativeBridge {
         _library: libloading::Library,
         client: Object,
+        engine: Object,
         pipe: i32,
         user_handle: i32,
         steam_user: Object,
@@ -611,6 +624,7 @@ mod native {
                 Ok(Self {
                     _library: library,
                     client,
+                    engine,
                     pipe,
                     user_handle,
                     steam_user,
@@ -628,6 +642,109 @@ mod native {
                     next_msg_id: 1,
                     last_game_fingerprint: HashMap::new(),
                 })
+            }
+        }
+
+        pub fn rotate_pipe(&mut self) -> Result<(), String> {
+            type GetIfFn = unsafe extern "C" fn(Object, i32, i32, *const c_char) -> Object;
+            type GetUtilsFn = unsafe extern "C" fn(Object, i32, *const c_char) -> Object;
+
+            let _ = self.pump_callbacks();
+            unsafe {
+                let _ = method::<unsafe extern "C" fn(Object, bool) -> bool>(
+                    self.steam_friends,
+                    64,
+                )(self.steam_friends, false);
+                if self.user_handle != 0 {
+                    method::<unsafe extern "C" fn(Object, i32, i32)>(self.client, 4)(
+                        self.client,
+                        self.pipe,
+                        self.user_handle,
+                    );
+                    self.user_handle = 0;
+                }
+                if self.pipe != 0 {
+                    method::<unsafe extern "C" fn(Object, i32) -> bool>(self.client, 1)(
+                        self.client,
+                        self.pipe,
+                    );
+                    self.pipe = 0;
+                }
+
+                let pipe = method::<unsafe extern "C" fn(Object) -> i32>(self.client, 0)(self.client);
+                if pipe == 0 {
+                    return Err("Steam is not running".into());
+                }
+                let user_handle = method::<unsafe extern "C" fn(Object, i32) -> i32>(self.client, 2)(
+                    self.client,
+                    pipe,
+                );
+                if user_handle == 0 {
+                    method::<unsafe extern "C" fn(Object, i32) -> bool>(self.client, 1)(
+                        self.client,
+                        pipe,
+                    );
+                    return Err("Steam is not signed in".into());
+                }
+                let steam_user = method::<GetIfFn>(self.client, 5)(
+                    self.client,
+                    user_handle,
+                    pipe,
+                    c"SteamUser019".as_ptr(),
+                );
+                let steam_friends = method::<GetIfFn>(self.client, 8)(
+                    self.client,
+                    user_handle,
+                    pipe,
+                    c"SteamFriends017".as_ptr(),
+                );
+                let steam_utils = method::<GetUtilsFn>(self.client, 9)(
+                    self.client,
+                    pipe,
+                    c"SteamUtils010".as_ptr(),
+                );
+                if steam_user.is_null() || steam_friends.is_null() || steam_utils.is_null() {
+                    method::<unsafe extern "C" fn(Object, i32, i32)>(self.client, 4)(
+                        self.client,
+                        pipe,
+                        user_handle,
+                    );
+                    method::<unsafe extern "C" fn(Object, i32) -> bool>(self.client, 1)(
+                        self.client,
+                        pipe,
+                    );
+                    return Err("Steam friends interfaces unavailable".into());
+                }
+                self.pipe = pipe;
+                self.user_handle = user_handle;
+                self.steam_user = steam_user;
+                self.steam_friends = steam_friends;
+                self.steam_utils = steam_utils;
+                if !self.engine.is_null() {
+                    if self.client_friends.is_some() {
+                        let cf = method::<GetIfFn>(self.engine, 13)(
+                            self.engine,
+                            user_handle,
+                            pipe,
+                            c"CLIENTFRIENDS_INTERFACE_VERSION001".as_ptr(),
+                        );
+                        self.client_friends = (!cf.is_null()).then_some(cf);
+                    }
+                    if self.client_matchmaking.is_some() {
+                        let cmm = method::<GetIfFn>(self.engine, 16)(
+                            self.engine,
+                            user_handle,
+                            pipe,
+                            c"CLIENTMATCHMAKING_INTERFACE_VERSION001".as_ptr(),
+                        );
+                        self.client_matchmaking = (!cmm.is_null()).then_some(cmm);
+                    }
+                }
+                let _ = method::<unsafe extern "C" fn(Object, bool) -> bool>(
+                    self.steam_friends,
+                    64,
+                )(self.steam_friends, true);
+                Ok(())
             }
         }
 
@@ -1629,6 +1746,8 @@ mod tests {
         assert!(caps.can_invite);
         assert!(caps.can_read_rich_presence);
         bridge.emit_ready();
+        bridge.rotate_pipe().unwrap();
+        assert!(bridge.is_logged_on());
         bridge.handle_command(SocialCommand::SetPersonaState {
             request_id: 1,
             state: PersonaState::Away,

@@ -396,6 +396,18 @@ fn extract_bb_attr(text: &str, attr: &str) -> Option<String> {
     }
 }
 
+pub fn format_local_hhmm(timestamp: u64) -> String {
+    if timestamp == 0 {
+        return String::new();
+    }
+    use chrono::{Local, TimeZone};
+    Local
+        .timestamp_opt(timestamp as i64, 0)
+        .single()
+        .map(|dt| dt.format("%H:%M").to_string())
+        .unwrap_or_default()
+}
+
 pub fn build_join_launch_args(
     lobby_id: Option<u64>,
     connect_string: Option<&str>,
@@ -506,13 +518,17 @@ pub struct SocialManager {
 impl SocialManager {
     pub fn new(data_dir: &Path, cache_dir: &Path) -> Self {
         let history_path = data_dir.join("steam_chat_history.json");
-        let saved_chats: HashMap<u64, Vec<ChatMessage>> = std::fs::read(&history_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
         let avatar_dir = cache_dir.join("avatars").join("steam");
-        let mut snapshot = SocialSnapshot::default();
-        snapshot.chats = saved_chats;
+        let mut snapshot = std::env::var_os("RAESIR_SOCIAL_FIXTURE")
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice::<SocialSnapshot>(&bytes).ok())
+            .unwrap_or_default();
+        if snapshot.chats.is_empty() {
+            snapshot.chats = std::fs::read(&history_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+        }
         Self {
             state: Arc::new(Mutex::new(SharedState {
                 snapshot,
@@ -535,7 +551,8 @@ impl SocialManager {
         if self.started.swap(true, Ordering::SeqCst) {
             return;
         }
-        if std::env::var_os("RAESIR_DISABLE_STEAM_IPC").is_some()
+        if std::env::var_os("RAESIR_SOCIAL_FIXTURE").is_some()
+            || std::env::var_os("RAESIR_DISABLE_STEAM_IPC").is_some()
             || !crate::steam_ipc::supported()
         {
             return;

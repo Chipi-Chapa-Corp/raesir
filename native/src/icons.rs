@@ -31,7 +31,7 @@ pub fn assets() -> AssetRegistry {
         asset!("users", "lucide/users.svg"),
         asset!("message-circle", "lucide/message-circle.svg"),
         asset!("send", "lucide/send.svg"),
-        asset!("user-plus", "lucide/user-plus.svg"),
+        asset!("filters", "lucide/funnel.svg"),
         asset!("check", "adwaita/object-select-symbolic.svg"),
         asset!("verified-symbolic", "verified-symbolic.svg"),
         asset!("face-sad-symbolic", "adwaita/face-sad-symbolic.svg"),

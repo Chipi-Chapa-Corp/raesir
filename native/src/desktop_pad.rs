@@ -17,6 +17,7 @@ pub enum HeaderTarget {
     AllVerification,
     Verification(CompatibilityBadge),
     Os(u8),
+    Filters,
     Friends,
     Statistics,
     Refresh,
@@ -298,44 +299,41 @@ pub fn header_targets(
     visible_stores: &[usize],
     show_verification: bool,
     has_downloads: bool,
+    filters_open: bool,
 ) -> Vec<HeaderTarget> {
     let mut out = Vec::new();
-    let show_stores = visible_stores.len() > 1;
-    let verification_in_store_slot = !show_stores && show_verification;
-    if show_stores {
-        out.push(HeaderTarget::AllStores);
-        for &store in visible_stores {
-            out.push(HeaderTarget::Store(store));
-        }
-    } else if verification_in_store_slot {
-        out.push(HeaderTarget::AllVerification);
-        for badge in CompatibilityBadge::ALL {
-            out.push(HeaderTarget::Verification(badge));
-        }
-    }
-    for i in 0..4u8 {
+    for i in 0..5u8 {
         out.push(HeaderTarget::Access(i));
     }
     out.push(HeaderTarget::Search);
     if has_downloads {
         out.push(HeaderTarget::Downloads);
     }
-    for i in 0..3u8 {
-        out.push(HeaderTarget::Status(i));
-    }
-    if show_verification && !verification_in_store_slot {
-        out.push(HeaderTarget::AllVerification);
-        for badge in CompatibilityBadge::ALL {
-            out.push(HeaderTarget::Verification(badge));
-        }
-    }
-    for i in 0..3u8 {
-        out.push(HeaderTarget::Os(i));
-    }
     out.push(HeaderTarget::Friends);
     out.push(HeaderTarget::Statistics);
+    out.push(HeaderTarget::Filters);
     out.push(HeaderTarget::Refresh);
     out.push(HeaderTarget::Settings);
+    if filters_open {
+        if visible_stores.len() > 1 {
+            out.push(HeaderTarget::AllStores);
+            for &store in visible_stores {
+                out.push(HeaderTarget::Store(store));
+            }
+        }
+        if show_verification {
+            out.push(HeaderTarget::AllVerification);
+            for badge in CompatibilityBadge::ALL {
+                out.push(HeaderTarget::Verification(badge));
+            }
+        }
+        for i in 0..3u8 {
+            out.push(HeaderTarget::Status(i));
+        }
+        for i in 0..4u8 {
+            out.push(HeaderTarget::Os(i));
+        }
+    }
     out
 }
 
@@ -346,6 +344,7 @@ impl Launcher {
             &self.header_state.visible_stores,
             self.header_state.show_verification,
             self.header_state.downloads.is_some(),
+            self.header_state.filters_open,
         );
         targets.get(idx).copied()
     }
@@ -622,6 +621,7 @@ impl Launcher {
             &self.header_state.visible_stores,
             self.header_state.show_verification,
             self.header_state.downloads.is_some(),
+            self.header_state.filters_open,
         );
         let banner_actions = self.banner_actions();
 
@@ -803,6 +803,7 @@ impl Launcher {
                 self.os = i;
                 self.filter(cx);
             }
+            HeaderTarget::Filters => self.toggle_filters(cx),
             HeaderTarget::Friends => self.toggle_friends(cx),
             HeaderTarget::Statistics => {
                 if self.stats_modal.is_some() {
@@ -870,15 +871,19 @@ mod tests {
 
     #[test]
     fn header_targets_include_all_visible_controls() {
-        let targets = header_targets(&[0, 1], true, true);
-        assert!(targets.contains(&HeaderTarget::AllStores));
-        assert!(targets.contains(&HeaderTarget::Store(0)));
-        assert!(targets.contains(&HeaderTarget::Store(1)));
-        assert!(targets.contains(&HeaderTarget::Search));
-        assert!(targets.contains(&HeaderTarget::Downloads));
-        assert!(targets.contains(&HeaderTarget::AllVerification));
-        assert!(targets.contains(&HeaderTarget::Refresh));
-        assert!(targets.contains(&HeaderTarget::Settings));
+        let collapsed = header_targets(&[0, 1], true, true, false);
+        assert!(collapsed.contains(&HeaderTarget::Filters));
+        assert!(!collapsed.contains(&HeaderTarget::AllStores));
+        assert!(collapsed.contains(&HeaderTarget::Search));
+        assert!(collapsed.contains(&HeaderTarget::Downloads));
+        assert!(collapsed.contains(&HeaderTarget::Refresh));
+        assert!(collapsed.contains(&HeaderTarget::Settings));
+
+        let expanded = header_targets(&[0, 1], true, true, true);
+        assert!(expanded.contains(&HeaderTarget::AllStores));
+        assert!(expanded.contains(&HeaderTarget::Store(0)));
+        assert!(expanded.contains(&HeaderTarget::Store(1)));
+        assert!(expanded.contains(&HeaderTarget::AllVerification));
     }
 
     #[test]
@@ -887,7 +892,7 @@ mod tests {
         assert_eq!(DesktopPadState::step_linear(4, 5, 1), 0);
         assert_eq!(DesktopPadState::step_linear(0, 0, 1), 0);
 
-        let single_store = header_targets(&[0], true, false);
+        let single_store = header_targets(&[0], true, false, true);
         assert!(!single_store.contains(&HeaderTarget::AllStores));
         assert!(!single_store.contains(&HeaderTarget::Downloads));
         assert!(single_store.contains(&HeaderTarget::AllVerification));

@@ -18,6 +18,7 @@ pub struct HeaderState {
     pub show_drives: bool,
     pub query: String,
     pub menu: bool,
+    pub filters_open: bool,
     pub stats_open: bool,
     pub friends_open: bool,
     pub friends_online: Option<usize>,
@@ -82,43 +83,36 @@ impl HeaderState {
         self.visible_stores.len() > 1
     }
 
-    pub fn verification_in_store_slot(&self) -> bool {
-        !self.show_stores() && self.show_verification
+    pub fn active_extra_filters(&self) -> Vec<&'static str> {
+        let mut active = Vec::new();
+        if let Some(store) = self.store
+            && let Some(name) = STORE_NAMES.get(store)
+        {
+            active.push(*name);
+        }
+        if let Some(badge) = self.verification {
+            active.push(badge.label());
+        }
+        if self.status != 0
+            && let Some((_, label)) = STATUS_CHOICES.get(self.status as usize)
+        {
+            active.push(*label);
+        }
+        if self.os != 0
+            && let Some((_, label)) = OS_CHOICES.get(self.os as usize)
+        {
+            active.push(*label);
+        }
+        active
     }
 
     fn layout(&self) -> HeaderLayout {
         let inner = self.viewport / self.zoom - 2. * BAR_MARGIN;
         let show_stores = self.show_stores();
-        let verification_in_store_slot = self.verification_in_store_slot();
-        let left_buttons = if show_stores {
-            self.visible_stores.len() + 1
-        } else if verification_in_store_slot {
-            CompatibilityBadge::ALL.len() + 1
-        } else {
-            0
-        };
+        let left_buttons = ACCESS_CHOICES.len();
         let add_pill = pill_width(1);
-        let left_primary = if left_buttons > 0 {
-            pill_width(left_buttons) + PILL_GAP + add_pill
-        } else {
-            add_pill
-        };
-        let left_gap = PILL_GAP;
-        let access = pill_width(ACCESS_CHOICES.len());
-        let installation = pill_width(STATUS_CHOICES.len());
-        let drives = if self.show_drives {
-            PILL_GAP + pill_width(OS_CHOICES.len())
-        } else {
-            0.
-        };
-        let status_and_os = installation + drives;
-        let verification = if self.show_verification && !verification_in_store_slot {
-            pill_width(CompatibilityBadge::ALL.len() + 1) + PILL_GAP
-        } else {
-            0.
-        };
-        let filters = access + PILL_GAP + status_and_os + verification;
-        let actions = pill_width(4) + PILL_GAP + pill_width(3);
+        let left_primary = pill_width(left_buttons) + PILL_GAP + add_pill;
+        let actions = pill_width(2) + PILL_GAP + pill_width(3) + PILL_GAP + pill_width(3);
         let queue_width = self.downloads.as_ref().map_or(0., |label| {
             PILL_GAP
                 + if label.is_empty() {
@@ -127,36 +121,57 @@ impl HeaderState {
                     3.45 + label.len() as f32 * 0.73
                 }
         });
+
+        let extra_stores = if show_stores {
+            pill_width(self.visible_stores.len() + 1) + PILL_GAP
+        } else {
+            0.
+        };
+        let extra_verification = if self.show_verification {
+            pill_width(CompatibilityBadge::ALL.len() + 1) + PILL_GAP
+        } else {
+            0.
+        };
+        let extra_installation = pill_width(STATUS_CHOICES.len());
+        let extra_drives = if self.show_drives {
+            PILL_GAP + pill_width(OS_CHOICES.len())
+        } else {
+            0.
+        };
+        let extra_reset = if self.active_extra_filters().is_empty() {
+            0.
+        } else {
+            PILL_GAP + pill_width(1)
+        };
+        let extra_row_width =
+            extra_stores + extra_verification + extra_installation + extra_drives + extra_reset;
+
         let search_gap = 0.8;
-        let rows = if inner
-            >= left_primary + left_gap + filters + actions + queue_width + PILL_GAP + 2. * search_gap + 10.
-        {
+        let rows = if !self.filters_open {
             1
-        } else if inner >= filters {
+        } else if inner >= extra_row_width {
             2
         } else {
             3
         };
         let controls = left_primary + actions + queue_width;
-        let (search_width, top_button_width, top_gap, search_gap, queue_icon_only) = if rows == 1 {
-            let width = inner - controls - left_gap - filters - PILL_GAP - 2. * search_gap;
-            (width, BUTTON_WIDTH, PILL_GAP, search_gap, false)
-        } else if inner >= controls + 2. * search_gap + 7. {
-            let width = inner - controls - 2. * search_gap;
-            (width, BUTTON_WIDTH, PILL_GAP, search_gap, false)
-        } else {
-            // Keep search and window controls usable at the minimum width, including at high zoom.
-            let gap = 0.35;
-            let queue_icon = if self.downloads.is_some() {
-                2.95 + gap
+        let (search_width, top_button_width, top_gap, search_gap, queue_icon_only) =
+            if inner >= controls + 2. * search_gap + 7. {
+                let width = inner - controls - 2. * search_gap;
+                (width, BUTTON_WIDTH, PILL_GAP, search_gap, false)
             } else {
-                0.
+                // Keep search and window controls usable at the minimum width, including at high zoom.
+                let gap = 0.35;
+                let queue_icon = if self.downloads.is_some() {
+                    2.95 + gap
+                } else {
+                    0.
+                };
+                let actions = actions - PILL_GAP + gap + queue_icon;
+                let available = inner - left_primary - actions - 2. * gap - 7.;
+                let delta = (available / (left_buttons + 8).max(1) as f32).min(0.);
+                (7. + available.max(0.), BUTTON_WIDTH + delta, gap, gap, true)
             };
-            let actions = actions - PILL_GAP + gap + queue_icon;
-            let available = inner - left_primary - actions - 2. * gap - 7.;
-            let delta = (available / (left_buttons + 6).max(1) as f32).min(0.);
-            (7. + available.max(0.), BUTTON_WIDTH + delta, gap, gap, true)
-        };
         HeaderLayout {
             rows,
             search_width: search_width.min(MAX_SEARCH_WIDTH),
@@ -486,6 +501,58 @@ impl Header {
             }))
     }
 
+    fn filter_toggle_button(&self, width: f32) -> Stateful<Div> {
+        let active = self.state.active_extra_filters();
+        let has_active = !active.is_empty();
+        let tip = if has_active {
+            format!("Filters · {}", active.join(", "))
+        } else if self.state.filters_open {
+            "Hide filters".to_owned()
+        } else {
+            "Filters".to_owned()
+        };
+        self.ring(
+            crate::desktop_pad::HeaderTarget::Filters,
+            button_tooltip(
+                sized_button("header-filters", "filters", self.state.filters_open, width)
+                    .relative()
+                    .when(has_active && !self.state.filters_open, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(rems(0.24))
+                                .right(rems(0.24))
+                                .size(rems(0.46))
+                                .rounded_full()
+                                .bg(rgb(theme::ACCENT))
+                                .shadow(theme::accent_glow(6.)),
+                        )
+                    }),
+                tip,
+            ),
+        )
+        .on_click(self.listener(|this, _, _, cx| {
+            this.toggle_filters(cx);
+        }))
+    }
+
+    fn reset_filters_pill(&self) -> Div {
+        pill().child(
+            button_tooltip(
+                sized_button(
+                    "header-filters-reset",
+                    "edit-clear-symbolic",
+                    false,
+                    BUTTON_WIDTH,
+                ),
+                "Clear filters",
+            )
+            .on_click(self.listener(|this, _, _, cx| {
+                this.reset_extra_filters(cx);
+            })),
+        )
+    }
+
     fn access(&self) -> Div {
         pill().children(ACCESS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
             self.ring(
@@ -712,11 +779,9 @@ impl Render for Header {
         let show_controls = crate::client_titlebar(window);
         let layout = self.state.layout();
         let top_button_width = layout.top_button_width;
-        let wide = layout.rows == 1;
         let show_stores = self.state.show_stores();
-        let verification_in_store_slot = self.state.verification_in_store_slot();
-        let show_verification_right = self.state.show_verification && !verification_in_store_slot;
-        let lower_row = || div().flex().w_full().gap(rems(PILL_GAP)).justify_between();
+        let has_active_filters = !self.state.active_extra_filters().is_empty();
+        let lower_row = || div().flex().w_full().gap(rems(PILL_GAP)).items_center();
         bar()
             .h_auto()
             .flex_col()
@@ -734,12 +799,8 @@ impl Render for Header {
                             .flex()
                             .flex_none()
                             .gap(rems(layout.top_gap))
-                            .when(show_stores, |d| d.child(self.stores(top_button_width)))
-                            .child(self.add_game_pill(top_button_width))
-                            .when(verification_in_store_slot, |d| {
-                                d.child(self.verification_sized(top_button_width))
-                            })
-                            .when(wide, |d| d.child(self.access())),
+                            .child(self.access())
+                            .child(self.add_game_pill(top_button_width)),
                     )
                     .child(if let Some(family) = self.state.controls_pill {
                         use crate::gamepad::Pad;
@@ -818,11 +879,6 @@ impl Render for Header {
                                     ),
                                 )
                             })
-                            .when(wide, |d| {
-                                d.when(show_verification_right, |d| d.child(self.verification()))
-                                    .child(self.installation())
-                                    .when(self.state.show_drives, |d| d.child(self.os()))
-                            })
                             .child(
                                 pill()
                                     .child({
@@ -883,7 +939,11 @@ impl Render for Header {
                                                 this.open_statistics(cx);
                                             }
                                         })),
-                                    )
+                                    ),
+                            )
+                            .child(
+                                pill()
+                                    .child(self.filter_toggle_button(top_button_width))
                                     .child(
                                         self.ring(
                                             crate::desktop_pad::HeaderTarget::Refresh,
@@ -914,22 +974,28 @@ impl Render for Header {
             .when(layout.rows == 2, |d| {
                 d.child(
                     lower_row()
-                        .child(self.access())
-                        .when(show_verification_right, |d| d.child(self.verification()))
+                        .when(show_stores, |d| d.child(self.stores(BUTTON_WIDTH)))
+                        .when(self.state.show_verification, |d| {
+                            d.child(self.verification())
+                        })
                         .child(self.installation())
-                        .when(self.state.show_drives, |d| d.child(self.os())),
+                        .when(self.state.show_drives, |d| d.child(self.os()))
+                        .when(has_active_filters, |d| d.child(self.reset_filters_pill())),
                 )
             })
             .when(layout.rows == 3, |d| {
                 d.child(
                     lower_row()
-                        .child(self.access())
-                        .when(show_verification_right, |d| d.child(self.verification())),
+                        .when(show_stores, |d| d.child(self.stores(BUTTON_WIDTH)))
+                        .when(self.state.show_verification, |d| {
+                            d.child(self.verification())
+                        }),
                 )
                 .child(
                     lower_row()
                         .child(self.installation())
-                        .when(self.state.show_drives, |d| d.child(self.os())),
+                        .when(self.state.show_drives, |d| d.child(self.os()))
+                        .when(has_active_filters, |d| d.child(self.reset_filters_pill())),
                 )
             })
     }

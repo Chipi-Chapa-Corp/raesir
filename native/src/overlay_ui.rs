@@ -1,9 +1,11 @@
 use crate::{
     Launcher,
     backend::Backend,
+    friends_ui::{avatar_badge, format_time, friend_subtitle, status_color},
     header::pill,
     icons::icon,
     replay_ui::chip_button,
+    theme,
     views::switch_pill,
 };
 use gpui::{prelude::*, *};
@@ -26,6 +28,7 @@ use raesir_backend::{
     },
     player_stats::PlayerStats,
     replay::backend::{ActiveSession, ReplayStatus},
+    steam::social::SocialSnapshot,
 };
 use std::{
     sync::{Arc, Mutex},
@@ -40,6 +43,7 @@ const TOAST_HEIGHT: f32 = 240.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OverlayTab {
     Controls,
+    Friends,
     Achievements,
 }
 
@@ -62,6 +66,9 @@ pub(crate) struct OverlayCapsule {
     mangohud_hidden: bool,
     replay_paused_session: bool,
     note_input: Entity<EditableTextState>,
+    chat_input: Entity<EditableTextState>,
+    chat_friend: Option<u64>,
+    social: SocialSnapshot,
     scroll: ScrollHandle,
     _poll_task: Task<()>,
 }
@@ -76,15 +83,23 @@ impl OverlayCapsule {
     ) -> Self {
         window.set_rem_size(px(14.));
         let note_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let chat_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let initial_social = backend.social_snapshot();
         let poll_backend = backend.clone();
         let pids = context.pids.clone();
         let poll_task = cx.spawn(async move |this, cx| {
             loop {
                 let p = pids.clone();
-                let (audio_state, media_player, pads) = cx
+                let sb = poll_backend.clone();
+                let (audio_state, media_player, pads, snap) = cx
                     .background_executor()
                     .spawn(async move {
-                        (audio::read(&p), media::active_player(), read_batteries())
+                        (
+                            audio::read(&p),
+                            media::active_player(),
+                            read_batteries(),
+                            sb.social_snapshot(),
+                        )
                     })
                     .await;
                 let ok = this
@@ -92,7 +107,7 @@ impl OverlayCapsule {
                         this.audio = audio_state;
                         this.media = media_player;
                         this.controllers = pads;
-                        let _ = &poll_backend;
+                        this.social = snap;
                         cx.notify();
                     })
                     .is_ok();
@@ -114,6 +129,9 @@ impl OverlayCapsule {
             mangohud_hidden: false,
             replay_paused_session: false,
             note_input,
+            chat_input,
+            chat_friend: None,
+            social: initial_social,
             scroll: ScrollHandle::new(),
             _poll_task: poll_task,
         }
@@ -243,6 +261,65 @@ impl OverlayCapsule {
             )
     }
 
+    fn send_overlay_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(fid) = self.chat_friend else {
+            return;
+        };
+        let text = self.chat_input.read(cx).as_str().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.chat_input.update(cx, |s, cx| s.emplace("", cx));
+        let backend = self.backend.clone();
+        let owner = self.owner.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.social_send_message(fid, &text) })
+                .await;
+            match res {
+                Ok(()) => {
+                    this.update(cx, |this, cx| {
+                        this.social = this.backend.social_snapshot();
+                        cx.notify();
+                    })
+                    .ok();
+                }
+                Err(err) => {
+                    owner
+                        .update(cx, |launcher, cx| {
+                            launcher.push_overlay_toast(
+                                ToastKind::Error,
+                                "Message failed",
+                                Some(err),
+                                cx,
+                            );
+                        })
+                        .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn running_steam_appids(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        if let Some(game) = &self.context.game
+            && game.store == "steam"
+            && let Ok(id) = game.id.parse::<u32>()
+        {
+            out.push(id);
+        }
+        if let Some(me) = &self.social.me
+            && let Some(game) = &me.in_game
+            && game.appid != 0
+            && !out.contains(&game.appid)
+        {
+            out.push(game.appid);
+        }
+        out
+    }
+
     fn render_tabs(&self, cx: &mut Context<Self>) -> Div {
         let ach_label = self
             .context
@@ -253,9 +330,17 @@ impl OverlayCapsule {
                     .unlocked_count
                     .unwrap_or_else(|| s.achievements.iter().filter(|a| a.unlocked).count());
                 let total = s.total.unwrap_or(s.achievements.len());
-                format!("Achievements {unlocked}/{total}")
+                format!("Ach {unlocked}/{total}")
             })
             .unwrap_or_else(|| "Achievements".into());
+        let attention = self.social.unread_total() + self.social.invites.len() as u32;
+        let friends_label = if attention > 0 {
+            format!("Friends ({attention})")
+        } else if self.social.connected {
+            format!("Friends · {}", self.social.online_count())
+        } else {
+            "Friends".into()
+        };
 
         pill()
             .w_full()
@@ -263,12 +348,21 @@ impl OverlayCapsule {
             .p(rems(0.28))
             .border_1()
             .border_color(rgba(0xffffff16))
-            .gap(rems(0.3))
+            .gap(rems(0.25))
             .child(
                 chip_button("ov-tab-controls", "Controls", self.tab == OverlayTab::Controls)
                     .flex_1()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.tab = OverlayTab::Controls;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                chip_button("ov-tab-friends", friends_label, self.tab == OverlayTab::Friends)
+                    .flex_1()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.tab = OverlayTab::Friends;
+                        this.social = this.backend.social_snapshot();
                         cx.notify();
                     })),
             )
@@ -283,6 +377,592 @@ impl OverlayCapsule {
                     this.tab = OverlayTab::Achievements;
                     cx.notify();
                 })),
+            )
+    }
+
+    fn render_friends(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let snap = &self.social;
+        if !snap.connected {
+            return pill()
+                .w_full()
+                .rounded(rems(1.3))
+                .p(rems(1.0))
+                .border_1()
+                .border_color(rgba(0xffffff16))
+                .flex_col()
+                .items_center()
+                .gap(rems(0.5))
+                .child(icon("steam").size(rems(1.8)))
+                .child(
+                    div()
+                        .text_color(rgb(theme::TEXT_HI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Steam Friends offline"),
+                )
+                .child(
+                    div()
+                        .text_size(rems(0.84))
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .text_center()
+                        .child(
+                            snap.error
+                                .clone()
+                                .unwrap_or_else(|| "Sign in to Steam to chat and join games.".into()),
+                        ),
+                );
+        }
+
+        let can_invite = snap.capabilities.can_invite
+            && snap
+                .me
+                .as_ref()
+                .and_then(|m| m.in_game.as_ref())
+                .is_some_and(|g| g.is_joinable());
+
+        if let Some(fid) = self.chat_friend
+            && let Some(friend) = snap.friends.iter().find(|f| f.steam_id == fid)
+        {
+            let messages = snap.chats.get(&fid).map(Vec::as_slice).unwrap_or(&[]);
+            let joinable = friend.in_game.as_ref().is_some_and(|g| g.is_joinable());
+            let input_focus = self.chat_input.focus_handle(cx);
+            let input_active = input_focus.is_focused(window);
+            let running = self.running_steam_appids();
+
+            return pill()
+                .w_full()
+                .rounded(rems(1.3))
+                .p(rems(0.8))
+                .border_1()
+                .border_color(rgba(0xffffff16))
+                .flex_col()
+                .items_stretch()
+                .gap(rems(0.55))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.45))
+                        .child(
+                            div()
+                                .id("ov-chat-back")
+                                .size(rems(1.8))
+                                .rounded_full()
+                                .bg(rgba(theme::INK_ELEVATED))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child(icon("back").size(rems(0.95)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.chat_friend = None;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(friend.display_name().to_owned()),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(0.76))
+                                        .text_color(rgb(theme::TEXT_DIM))
+                                        .child(friend_subtitle(friend)),
+                                ),
+                        )
+                        .when(joinable, |d| {
+                            let running = running.clone();
+                            d.child(
+                                div()
+                                    .id("ov-chat-join")
+                                    .px(rems(0.6))
+                                    .py(rems(0.25))
+                                    .rounded_full()
+                                    .bg(rgb(theme::ACCENT))
+                                    .text_color(rgb(0x16181a))
+                                    .text_size(rems(0.76))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .cursor_pointer()
+                                    .child("Join")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let backend = this.backend.clone();
+                                        let owner = this.owner.clone();
+                                        let running = running.clone();
+                                        cx.spawn(async move |_, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    backend.social_join_friend(fid, &running)
+                                                })
+                                                .await;
+                                            owner
+                                                .update(cx, |launcher, cx| match res {
+                                                    Ok(()) => launcher.push_overlay_toast(
+                                                        ToastKind::GameInvite,
+                                                        "Joining game…",
+                                                        None,
+                                                        cx,
+                                                    ),
+                                                    Err(err) => launcher.push_overlay_toast(
+                                                        ToastKind::Error,
+                                                        "Could not join",
+                                                        Some(err),
+                                                        cx,
+                                                    ),
+                                                })
+                                                .ok();
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                        })
+                        .when(can_invite && friend.state.is_online(), |d| {
+                            d.child(
+                                div()
+                                    .id("ov-chat-invite")
+                                    .px(rems(0.55))
+                                    .py(rems(0.25))
+                                    .rounded_full()
+                                    .bg(rgba(theme::INK_ELEVATED))
+                                    .text_size(rems(0.76))
+                                    .cursor_pointer()
+                                    .child("Invite")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let backend = this.backend.clone();
+                                        let owner = this.owner.clone();
+                                        cx.spawn(async move |_, cx| {
+                                            let res = cx
+                                                .background_executor()
+                                                .spawn(async move {
+                                                    backend.social_invite_friend(fid)
+                                                })
+                                                .await;
+                                            owner
+                                                .update(cx, |launcher, cx| match res {
+                                                    Ok(()) => launcher.push_overlay_toast(
+                                                        ToastKind::GameInvite,
+                                                        "Invite sent",
+                                                        None,
+                                                        cx,
+                                                    ),
+                                                    Err(err) => launcher.push_overlay_toast(
+                                                        ToastKind::Error,
+                                                        "Invite failed",
+                                                        Some(err),
+                                                        cx,
+                                                    ),
+                                                })
+                                                .ok();
+                                        })
+                                        .detach();
+                                    })),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.35))
+                        .py(rems(0.25))
+                        .children(messages.iter().rev().take(16).rev().map(|msg| {
+                            let time = format_time(msg.timestamp);
+                            div()
+                                .w_full()
+                                .flex()
+                                .when(msg.outgoing, |d| d.justify_end())
+                                .child(
+                                    div()
+                                        .max_w(rems(17.))
+                                        .px(rems(0.65))
+                                        .py(rems(0.38))
+                                        .rounded(rems(0.8))
+                                        .bg(if msg.outgoing {
+                                            rgba(theme::ACCENT_SOFT)
+                                        } else {
+                                            rgba(theme::INK_ELEVATED)
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(rems(0.1))
+                                        .child(
+                                            div()
+                                                .text_size(rems(0.84))
+                                                .child(msg.text.clone()),
+                                        )
+                                        .when(!time.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(rems(0.66))
+                                                    .text_color(rgb(theme::TEXT_DIM))
+                                                    .child(time),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.4))
+                        .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                            if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.shift {
+                                this.send_overlay_chat(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .px(rems(0.65))
+                                .py(rems(0.38))
+                                .rounded(rems(0.8))
+                                .bg(if input_active {
+                                    rgba(0xffffff1f)
+                                } else {
+                                    rgba(theme::INK_ELEVATED)
+                                })
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    window.focus(&input_focus, cx);
+                                })
+                                .child(
+                                    text_input("ov-chat-input")
+                                        .state(self.chat_input.downgrade())
+                                        .placeholder("Reply…")
+                                        .placeholder_color(rgb(theme::TEXT_DIM))
+                                        .caret_color(rgb_to_hsla(rgb(theme::ACCENT)))
+                                        .flex_1()
+                                        .whitespace_nowrap()
+                                        .text_size(rems(0.86))
+                                        .text_color(rgb(theme::TEXT_HI)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ov-chat-send")
+                                .size(rems(2.0))
+                                .rounded_full()
+                                .bg(rgb(theme::ACCENT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .child(icon("send").size(rems(0.9)).text_color(rgb(0x16181a)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.send_overlay_chat(cx);
+                                })),
+                        ),
+                );
+        }
+
+        let online_friends: Vec<_> = snap
+            .friends
+            .iter()
+            .filter(|f| f.in_game.is_some() || f.state.is_online() || f.unread_count > 0)
+            .collect();
+        let running = self.running_steam_appids();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(rems(0.55))
+            .when(!snap.invites.is_empty(), |d| {
+                d.child(
+                    pill()
+                        .w_full()
+                        .rounded(rems(1.3))
+                        .p(rems(0.75))
+                        .border_1()
+                        .border_color(rgba(theme::ACCENT_GLOW))
+                        .flex_col()
+                        .items_stretch()
+                        .gap(rems(0.45))
+                        .children(snap.invites.iter().enumerate().map(|(idx, inv)| {
+                            let inv_id = inv.id.clone();
+                            let dismiss_id = inv.id.clone();
+                            let running = running.clone();
+                            let game = inv
+                                .game_name
+                                .clone()
+                                .unwrap_or_else(|| format!("Steam App {}", inv.appid));
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(rems(0.45))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(format!("{} invited you", inv.friend_name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(rems(0.78))
+                                                .text_color(rgb(theme::TEXT_MID))
+                                                .child(game),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(0.3))
+                                        .child(
+                                            div()
+                                                .id(("ov-accept-inv", idx))
+                                                .px(rems(0.6))
+                                                .py(rems(0.25))
+                                                .rounded_full()
+                                                .bg(rgb(theme::ACCENT))
+                                                .text_color(rgb(0x16181a))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(rems(0.76))
+                                                .cursor_pointer()
+                                                .child("Join")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let backend = this.backend.clone();
+                                                    let owner = this.owner.clone();
+                                                    let id = inv_id.clone();
+                                                    let running = running.clone();
+                                                    cx.spawn(async move |this, cx| {
+                                                        let res = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                backend
+                                                                    .social_accept_invite(&id, &running)
+                                                            })
+                                                            .await;
+                                                        this.update(cx, |this, cx| {
+                                                            this.social =
+                                                                this.backend.social_snapshot();
+                                                            cx.notify();
+                                                        })
+                                                        .ok();
+                                                        if let Err(err) = res {
+                                                            owner
+                                                                .update(cx, |launcher, cx| {
+                                                                    launcher.push_overlay_toast(
+                                                                        ToastKind::Error,
+                                                                        "Join failed",
+                                                                        Some(err),
+                                                                        cx,
+                                                                    );
+                                                                })
+                                                                .ok();
+                                                        }
+                                                    })
+                                                    .detach();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ov-dismiss-inv", idx))
+                                                .px(rems(0.35))
+                                                .cursor_pointer()
+                                                .text_color(rgb(theme::TEXT_MID))
+                                                .child(icon("close").size(rems(0.78)).text_color(rgb(theme::TEXT_MID)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.backend.social_dismiss_invite(&dismiss_id);
+                                                    this.social = this.backend.social_snapshot();
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                        })),
+                )
+            })
+            .child(
+                pill()
+                    .w_full()
+                    .rounded(rems(1.3))
+                    .p(rems(0.65))
+                    .border_1()
+                    .border_color(rgba(0xffffff16))
+                    .flex_col()
+                    .items_stretch()
+                    .gap(rems(0.25))
+                    .when(online_friends.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .p(rems(0.8))
+                                .text_center()
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child("No friends online"),
+                        )
+                    })
+                    .children(online_friends.into_iter().map(|friend| {
+                        let fid = friend.steam_id;
+                        let in_game = friend.in_game.is_some();
+                        let joinable = friend.in_game.as_ref().is_some_and(|g| g.is_joinable());
+                        let running = running.clone();
+                        div()
+                            .id(("ov-friend", fid as usize))
+                            .px(rems(0.45))
+                            .py(rems(0.4))
+                            .rounded(rems(0.75))
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.55))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.chat_friend = Some(fid);
+                                this.backend.social_mark_read(fid);
+                                this.social = this.backend.social_snapshot();
+                                cx.notify();
+                            }))
+                            .child(avatar_badge(
+                                friend.avatar_path.as_ref(),
+                                friend.display_name(),
+                                status_color(friend.state, in_game),
+                                2.0,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(rems(0.3))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(friend.display_name().to_owned()),
+                                            )
+                                            .when(friend.unread_count > 0, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px(rems(0.32))
+                                                        .rounded_full()
+                                                        .bg(rgb(theme::ACCENT))
+                                                        .text_color(rgb(0x16181a))
+                                                        .text_size(rems(0.68))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .child(friend.unread_count.to_string()),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(rems(0.75))
+                                            .text_color(rgb(theme::TEXT_DIM))
+                                            .child(friend_subtitle(friend)),
+                                    ),
+                            )
+                            .when(joinable, |d| {
+                                d.child(
+                                    div()
+                                        .id(("ov-join-fr", fid as usize))
+                                        .px(rems(0.5))
+                                        .py(rems(0.2))
+                                        .rounded_full()
+                                        .bg(rgba(theme::ACCENT_SOFT))
+                                        .text_color(rgb(theme::ACCENT_HI))
+                                        .text_size(rems(0.74))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .cursor_pointer()
+                                        .child("Join")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let backend = this.backend.clone();
+                                            let owner = this.owner.clone();
+                                            let running = running.clone();
+                                            cx.spawn(async move |_, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        backend.social_join_friend(fid, &running)
+                                                    })
+                                                    .await;
+                                                if let Err(err) = res {
+                                                    owner
+                                                        .update(cx, |launcher, cx| {
+                                                            launcher.push_overlay_toast(
+                                                                ToastKind::Error,
+                                                                "Join failed",
+                                                                Some(err),
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .ok();
+                                                }
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                            })
+                            .when(can_invite && friend.state.is_online(), |d| {
+                                d.child(
+                                    div()
+                                        .id(("ov-inv-fr", fid as usize))
+                                        .px(rems(0.55))
+                                        .py(rems(0.2))
+                                        .rounded_full()
+                                        .bg(rgba(theme::INK_ELEVATED))
+                                        .text_color(rgb(theme::TEXT_HI))
+                                        .text_size(rems(0.74))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .child("Invite")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            let backend = this.backend.clone();
+                                            let owner = this.owner.clone();
+                                            cx.spawn(async move |_, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        backend.social_invite_friend(fid)
+                                                    })
+                                                    .await;
+                                                owner
+                                                    .update(cx, |launcher, cx| match res {
+                                                        Ok(()) => launcher.push_overlay_toast(
+                                                            ToastKind::GameInvite,
+                                                            "Invite sent",
+                                                            None,
+                                                            cx,
+                                                        ),
+                                                        Err(err) => launcher.push_overlay_toast(
+                                                            ToastKind::Error,
+                                                            "Invite failed",
+                                                            Some(err),
+                                                            cx,
+                                                        ),
+                                                    })
+                                                    .ok();
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                            })
+                    })),
             )
     }
 
@@ -858,7 +1538,7 @@ impl OverlayCapsule {
 }
 
 impl Render for OverlayCapsule {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .bg(rgba(0x00000000))
@@ -884,6 +1564,7 @@ impl Render for OverlayCapsule {
                     .track_scroll(&self.scroll)
                     .child(match self.tab {
                         OverlayTab::Controls => self.render_controls(cx),
+                        OverlayTab::Friends => self.render_friends(window, cx),
                         OverlayTab::Achievements => self.render_achievements(),
                     }),
             )
@@ -952,6 +1633,8 @@ impl Render for OverlayToastView {
                     ToastKind::AchievementUnlocked => rgb(0xf0f8f3),
                     ToastKind::ReplaySaved => rgb(0xdce6e1),
                     ToastKind::ScreenshotSaved | ToastKind::NoteSaved => rgb(0xdce6e1),
+                    ToastKind::FriendMessage => rgb(0x66c0f4),
+                    ToastKind::GameInvite => rgb(theme::ACCENT_HI),
                     ToastKind::Error => rgb(0xff9b9b),
                 };
                 let icon_name = match toast.kind {
@@ -959,6 +1642,8 @@ impl Render for OverlayToastView {
                     ToastKind::ReplaySaved => "play",
                     ToastKind::ScreenshotSaved => "eye",
                     ToastKind::NoteSaved => "edit",
+                    ToastKind::FriendMessage => "message-circle",
+                    ToastKind::GameInvite => "gamepad",
                     ToastKind::Error => "warning",
                 };
                 pill()
