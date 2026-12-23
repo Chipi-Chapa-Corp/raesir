@@ -110,14 +110,10 @@ impl Socket {
 }
 
 pub(super) fn cdp(port: u16, allowed: impl Fn(&str) -> bool) -> Result<Socket, String> {
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| UNAVAILABLE)?;
-    let mut response = client
+    let mut response = crate::http::local()
+        .map_err(|_| UNAVAILABLE)?
         .get(format!("http://127.0.0.1:{port}/json/list"))
+        .timeout(Duration::from_secs(2))
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
         .map_err(|_| UNAVAILABLE)?;

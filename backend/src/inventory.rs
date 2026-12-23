@@ -7,7 +7,7 @@ pub fn scan(
     previous: Option<&Report>,
 ) -> Report {
     let mut report = steam::scan(options, owned, previous);
-    let mut prefixes = crate::discovery::prefixes(&report);
+    let (roots, homes, mut prefixes) = crate::discovery::roots_homes_prefixes(&report);
     for (id, client) in [
         ("ea", "EA app"),
         ("ubisoft", "Ubisoft Connect"),
@@ -54,7 +54,8 @@ pub fn scan(
     report.warnings.extend(epic_warnings);
     report.ea = ea;
     report.warnings.extend(ea_warnings);
-    let (catalog, warnings) = adapters::scan(options, &report, previous, prefixes);
+    let (catalog, warnings) =
+        adapters::scan_with_locations(options, &report, previous, roots, homes, prefixes);
     report.catalog = catalog;
     steam::userdata::hydrate_play_history(&mut report);
     crate::catalog::remove_host_mount_aliases(&mut report.catalog);

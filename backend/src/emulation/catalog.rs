@@ -42,6 +42,16 @@ const WII_EXTS: &[&str] = &["rvz", "wbfs", "iso", "gcz", "ciso", "wia", "dol", "
 const NDS_EXTS: &[&str] = &["nds", "dsi", "ids", "srl", "zip", "7z"];
 const GBA_EXTS: &[&str] = &["gba", "agb", "mb", "zip", "7z"];
 const GB_EXTS: &[&str] = &["gb", "gbc", "sgb", "zip", "7z"];
+const PS2_EXTS: &[&str] = &["iso", "chd", "cso", "zso", "bin", "gz", "mdf", "nrg", "m3u"];
+const PS1_EXTS: &[&str] = &["chd", "cue", "bin", "pbp", "iso", "m3u", "ecm", "mds", "img"];
+const PSP_EXTS: &[&str] = &["iso", "cso", "chd", "pbp", "elf", "prx"];
+const PS3_EXTS: &[&str] = &["bin", "iso", "ps3", "pkg", "desktop"];
+const PS4_EXTS: &[&str] = &["bin", "pkg", "elf"];
+const XBOX360_EXTS: &[&str] = &["iso", "xex", "zar", "god"];
+const SNES_EXTS: &[&str] = &["sfc", "smc", "fig", "swc", "zip", "7z"];
+const NES_EXTS: &[&str] = &["nes", "unf", "unif", "fds", "zip", "7z"];
+const N64_EXTS: &[&str] = &["z64", "n64", "v64", "ndd", "zip", "7z"];
+const GENESIS_EXTS: &[&str] = &["md", "gen", "smd", "bin", "zip", "7z"];
 
 static DEFINITIONS: &[EmulatorDefinition] = &[
     EmulatorDefinition {
@@ -125,7 +135,7 @@ static DEFINITIONS: &[EmulatorDefinition] = &[
             launchbox_platform: "Nintendo Wii U",
             extensions: WIIU_EXTS,
             playlists: &[],
-            arguments: "-g {ImagePath} -f",
+            arguments: "-f -g {ImagePath}",
         }],
     },
     EmulatorDefinition {
@@ -233,6 +243,178 @@ static DEFINITIONS: &[EmulatorDefinition] = &[
         ],
     },
     EmulatorDefinition {
+        id: "pcsx2",
+        name: "PCSX2",
+        linux_binaries: &["pcsx2-qt", "pcsx2"],
+        appimage_prefixes: &["pcsx2"],
+        windows_binaries: &["pcsx2-qt.exe", "pcsx2.exe"],
+        windows_folders: &["PCSX2"],
+        flatpak_ids: &["net.pcsx2.PCSX2"],
+        flatpak_extra_args: &[],
+        profiles: &[EmulatorProfile {
+            id: "ps2",
+            name: "PlayStation 2",
+            platform_id: "sony_ps2",
+            platform_name: "PlayStation 2",
+            launchbox_platform: "Sony Playstation 2",
+            extensions: PS2_EXTS,
+            playlists: &["m3u"],
+            arguments: "-batch -fullscreen {ImagePath}",
+        }],
+    },
+    EmulatorDefinition {
+        id: "duckstation",
+        name: "DuckStation",
+        linux_binaries: &["duckstation-qt", "duckstation"],
+        appimage_prefixes: &["duckstation"],
+        windows_binaries: &["duckstation-qt-x64-ReleaseLTCG.exe", "duckstation.exe"],
+        windows_folders: &["DuckStation"],
+        flatpak_ids: &["org.duckstation.DuckStation"],
+        flatpak_extra_args: &[],
+        profiles: &[EmulatorProfile {
+            id: "ps1",
+            name: "PlayStation",
+            platform_id: "sony_ps1",
+            platform_name: "PlayStation",
+            launchbox_platform: "Sony Playstation",
+            extensions: PS1_EXTS,
+            playlists: &["m3u"],
+            arguments: "-batch -fullscreen {ImagePath}",
+        }],
+    },
+    EmulatorDefinition {
+        id: "ppsspp",
+        name: "PPSSPP",
+        linux_binaries: &["PPSSPPQt", "PPSSPPSDL", "ppsspp"],
+        appimage_prefixes: &["ppsspp"],
+        windows_binaries: &["PPSSPPWindows64.exe", "PPSSPPWindows.exe"],
+        windows_folders: &["PPSSPP"],
+        flatpak_ids: &["org.ppsspp.PPSSPP"],
+        flatpak_extra_args: &[],
+        profiles: &[EmulatorProfile {
+            id: "psp",
+            name: "PlayStation Portable",
+            platform_id: "sony_psp",
+            platform_name: "PlayStation Portable",
+            launchbox_platform: "Sony PSP",
+            extensions: PSP_EXTS,
+            playlists: &[],
+            arguments: "--fullscreen {ImagePath}",
+        }],
+    },
+    EmulatorDefinition {
+        id: "rpcs3",
+        name: "RPCS3",
+        linux_binaries: &["rpcs3"],
+        appimage_prefixes: &["rpcs3"],
+        windows_binaries: &["rpcs3.exe"],
+        windows_folders: &["RPCS3", "rpcs3"],
+        flatpak_ids: &["net.rpcs3.RPCS3"],
+        flatpak_extra_args: &[],
+        profiles: &[EmulatorProfile {
+            id: "ps3",
+            name: "PlayStation 3",
+            platform_id: "sony_ps3",
+            platform_name: "PlayStation 3",
+            launchbox_platform: "Sony Playstation 3",
+            extensions: PS3_EXTS,
+            playlists: &[],
+            arguments: "--no-gui {ImagePath}",
+        }],
+    },
+    EmulatorDefinition {
+        id: "shadps4",
+        name: "shadPS4",
+        linux_binaries: &["shadps4", "shadPS4"],
+        appimage_prefixes: &["shadps4"],
+        windows_binaries: &["shadPS4.exe", "shadps4.exe"],
+        windows_folders: &["shadPS4", "shadps4"],
+        flatpak_ids: &["net.shadps4.shadPS4"],
+        flatpak_extra_args: &[],
+        profiles: &[EmulatorProfile {
+            id: "ps4",
+            name: "PlayStation 4",
+            platform_id: "sony_ps4",
+            platform_name: "PlayStation 4",
+            launchbox_platform: "Sony Playstation 4",
+            extensions: PS4_EXTS,
+            playlists: &[],
+            arguments: "-g {ImagePath}",
+        }],
+    },
+    EmulatorDefinition {
+        id: "xenia",
+        name: "Xenia",
+        linux_binaries: &["xenia_canary", "xenia"],
+        appimage_prefixes: &["xenia"],
+        windows_binaries: &["xenia_canary.exe", "xenia.exe"],
+        windows_folders: &["Xenia", "xenia_canary", "xenia"],
+        flatpak_ids: &[],
+        flatpak_extra_args: &[],
+        profiles: &[EmulatorProfile {
+            id: "xbox360",
+            name: "Xbox 360",
+            platform_id: "microsoft_xbox360",
+            platform_name: "Xbox 360",
+            launchbox_platform: "Microsoft Xbox 360",
+            extensions: XBOX360_EXTS,
+            playlists: &[],
+            arguments: "{ImagePath}",
+        }],
+    },
+    EmulatorDefinition {
+        id: "retroarch",
+        name: "RetroArch",
+        linux_binaries: &["retroarch"],
+        appimage_prefixes: &["retroarch"],
+        windows_binaries: &["retroarch.exe"],
+        windows_folders: &["RetroArch", "RetroArch-Win64"],
+        flatpak_ids: &["org.libretro.RetroArch"],
+        flatpak_extra_args: &[],
+        profiles: &[
+            EmulatorProfile {
+                id: "snes",
+                name: "Super Nintendo",
+                platform_id: "nintendo_snes",
+                platform_name: "Super Nintendo",
+                launchbox_platform: "Super Nintendo Entertainment System",
+                extensions: SNES_EXTS,
+                playlists: &[],
+                arguments: "-f {ImagePath}",
+            },
+            EmulatorProfile {
+                id: "nes",
+                name: "Nintendo (NES)",
+                platform_id: "nintendo_nes",
+                platform_name: "NES",
+                launchbox_platform: "Nintendo Entertainment System",
+                extensions: NES_EXTS,
+                playlists: &[],
+                arguments: "-f {ImagePath}",
+            },
+            EmulatorProfile {
+                id: "n64",
+                name: "Nintendo 64",
+                platform_id: "nintendo_n64",
+                platform_name: "Nintendo 64",
+                launchbox_platform: "Nintendo 64",
+                extensions: N64_EXTS,
+                playlists: &[],
+                arguments: "-f {ImagePath}",
+            },
+            EmulatorProfile {
+                id: "genesis",
+                name: "Sega Genesis / Mega Drive",
+                platform_id: "sega_genesis",
+                platform_name: "Sega Genesis",
+                launchbox_platform: "Sega Genesis",
+                extensions: GENESIS_EXTS,
+                playlists: &[],
+                arguments: "-f {ImagePath}",
+            },
+        ],
+    },
+    EmulatorDefinition {
         id: "custom",
         name: "Custom emulator",
         linux_binaries: &[],
@@ -290,6 +472,13 @@ pub fn guess_definition_id(name: &str) -> &'static str {
         ("dolphin", "dolphin"),
         ("melonds", "melonds"),
         ("mgba", "mgba"),
+        ("pcsx2", "pcsx2"),
+        ("duckstation", "duckstation"),
+        ("ppsspp", "ppsspp"),
+        ("rpcs3", "rpcs3"),
+        ("shadps4", "shadps4"),
+        ("xenia", "xenia"),
+        ("retroarch", "retroarch"),
     ];
     for &(needle, id) in ALIASES {
         if normalized.contains(needle) {
@@ -420,8 +609,22 @@ mod tests {
         assert_eq!(
             ids,
             [
-                "eden", "ryubing", "kenji_nx", "cemu", "azahar", "dolphin", "melonds", "mgba",
-                "custom"
+                "eden",
+                "ryubing",
+                "kenji_nx",
+                "cemu",
+                "azahar",
+                "dolphin",
+                "melonds",
+                "mgba",
+                "pcsx2",
+                "duckstation",
+                "ppsspp",
+                "rpcs3",
+                "shadps4",
+                "xenia",
+                "retroarch",
+                "custom",
             ]
         );
         let rom = "/roms/switch/Zelda Tears of the Kingdom.nsp";
@@ -441,7 +644,7 @@ mod tests {
                 "/usr/bin/cemu",
                 "BotW"
             ),
-            ["-g", "/roms/wiiu/BotW.wua", "-f"]
+            ["-f", "-g", "/roms/wiiu/BotW.wua"]
         );
         assert_eq!(
             expand_argv(

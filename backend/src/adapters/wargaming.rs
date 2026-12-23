@@ -232,7 +232,7 @@ fn read_games(
             continue;
         }
         match read_game(&path, location, launcher, source) {
-            Ok(Some(game)) => catalog::merge(&mut scan.games, game),
+            Ok(Some(game)) => scan.merge(game),
             Ok(None) => {}
             Err(e) => {
                 valid = false;
@@ -690,15 +690,7 @@ mod tests {
         }
     }
     fn fixture<'a>(report: &'a Report, location: Location) -> Scan<'a> {
-        Scan {
-            report,
-            homes: vec![],
-            prefixes: vec![location],
-            roots: vec![],
-            games: vec![],
-            verified: BTreeSet::new(),
-            warnings: vec![],
-        }
+        Scan::new(report, vec![], vec![location], vec![], vec![])
     }
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();

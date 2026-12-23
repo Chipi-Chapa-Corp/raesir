@@ -208,18 +208,21 @@ impl Manager {
             return Err("Nexus Mod installation cancelled".into());
         }
         // Use a separate client without the account key for the CDN request.
-        let cdn = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.url().scheme() == "https" && attempt.previous().len() < 5 {
-                    attempt.follow()
-                } else {
-                    attempt.error("Insecure or excessive redirects during mod download")
-                }
-            }))
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(900))
-            .build()
-            .map_err(|_| "Could not prepare the Nexus Mods download")?;
+        static CDN_CLIENT: crate::http::Shared = std::sync::LazyLock::new(|| {
+            reqwest::blocking::Client::builder()
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.url().scheme() == "https" && attempt.previous().len() < 5 {
+                        attempt.follow()
+                    } else {
+                        attempt.error("Insecure or excessive redirects during mod download")
+                    }
+                }))
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(900))
+                .build()
+                .map_err(|_| "Could not prepare the Nexus Mods download".into())
+        });
+        let cdn = crate::http::shared(&CDN_CLIENT)?;
         let mut response = cdn
             .get(link)
             .send()

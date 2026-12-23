@@ -48,13 +48,16 @@ struct ApiRecord {
     machine_secret: String,
 }
 
-fn local_http() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(API_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|_| "Could not initialize local Epic v2 HTTP client".into())
+fn local_http() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: crate::http::Shared = std::sync::LazyLock::new(|| {
+        reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(API_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|_| "Could not initialize local Epic v2 HTTP client".into())
+    });
+    crate::http::shared(&CLIENT)
 }
 
 fn read_api_record(profile: &Path) -> Option<ApiEndpoint> {

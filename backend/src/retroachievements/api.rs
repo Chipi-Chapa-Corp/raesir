@@ -71,19 +71,15 @@ fn scrub(text: String, secrets: &[&str]) -> String {
         .fold(text, |acc, s| acc.replace(s, "***"))
 }
 
-fn client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
-    crate::http::build(reqwest::blocking::Client::builder(), timeout)
-}
-
 fn post_dorequest(
     base: &str,
     params: &[(&str, &str)],
     secrets: &[&str],
     big: bool,
 ) -> Result<Value, String> {
-    let http = client(Duration::from_secs(if big { 120 } else { 30 }))?;
-    let resp = http
+    let resp = crate::http::client()?
         .post(dorequest_url(base))
+        .timeout(Duration::from_secs(if big { 120 } else { 30 }))
         .header("User-Agent", USER_AGENT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body(form_encode(params))
@@ -132,12 +128,12 @@ fn get_web_api(
     endpoint: &str,
     params: &[(&str, &str)],
 ) -> Result<Value, String> {
-    let http = client(Duration::from_secs(30))?;
     let mut query = vec![("y", api_key)];
     query.extend_from_slice(params);
     let url = format!("{base}{endpoint}?{}", form_encode(&query));
-    let resp = http
+    let resp = crate::http::client()?
         .get(&url)
+        .timeout(Duration::from_secs(30))
         .header("User-Agent", USER_AGENT)
         .send()
         .map_err(|e| scrub(format!("RetroAchievements request failed: {e}"), &[api_key]))?;

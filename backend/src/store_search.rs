@@ -61,6 +61,8 @@ pub struct StoreItem {
     pub windows_supported: bool,
     pub linux_native: bool,
     pub owned_on_store: bool,
+    #[serde(default)]
+    pub wishlisted: bool,
     pub eligibility: PurchaseEligibility,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epic_namespace: Option<String>,
@@ -70,6 +72,12 @@ pub struct StoreItem {
 pub struct StoreListing {
     pub primary: LibraryGame,
     pub offers: Vec<StoreItem>,
+}
+
+impl StoreListing {
+    pub fn is_wishlisted(&self) -> bool {
+        self.offers.iter().any(|o| o.wishlisted)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -302,6 +310,28 @@ fn search_with_mode(
         }
     }
 
+    let steam_wishlist = crate::steam::wishlist::load_or_fetch(cache_dir, report);
+    if discounts_only
+        && !steam_wishlist.is_empty()
+        && !http::network_disabled()
+        && let Ok(client) = http::client()
+    {
+        let existing_steam: HashSet<u32> = all_candidates
+            .iter()
+            .filter(|c| c.game.store == "steam")
+            .filter_map(|c| c.game.id.parse::<u32>().ok())
+            .collect();
+        let missing: Vec<u32> = steam_wishlist
+            .iter()
+            .copied()
+            .filter(|id| !existing_steam.contains(id))
+            .take(32)
+            .collect();
+        if !missing.is_empty() {
+            all_candidates.extend(fetch_steam_wishlist_discounts(client, &missing, trimmed));
+        }
+    }
+
     if discounts_only {
         all_candidates.retain(|c| {
             c.price
@@ -377,6 +407,15 @@ fn search_with_mode(
             None,
             &context,
         );
+        let wishlisted = candidate
+            .game
+            .metadata_steam_appid
+            .or_else(|| {
+                (candidate.game.store == "steam")
+                    .then(|| candidate.game.id.parse::<u32>().ok())
+                    .flatten()
+            })
+            .is_some_and(|id| steam_wishlist.contains(&id));
         items.push(StoreItem {
             game: candidate.game,
             price: candidate.price,
@@ -384,6 +423,7 @@ fn search_with_mode(
             windows_supported: candidate.windows_supported,
             linux_native: candidate.linux_native,
             owned_on_store,
+            wishlisted,
             eligibility,
             epic_namespace: candidate.epic_namespace,
         });
@@ -468,6 +508,7 @@ fn append_matching_owned_entries(
             coming_soon: false,
             linux_native: false,
             owned_on_store: true,
+            wishlisted: false,
             eligibility,
             epic_namespace: None,
         });
@@ -1291,12 +1332,105 @@ fn rank_discount_listings(
             }
         }
         (
+            std::cmp::Reverse(listing.is_wishlisted()),
             std::cmp::Reverse(best_genre_minutes),
             std::cmp::Reverse(best_discount),
             std::cmp::Reverse(best_popularity),
             listing.primary.title.to_lowercase(),
         )
     });
+}
+
+fn fetch_steam_wishlist_discounts(
+    client: &Client,
+    appids: &[u32],
+    query: &str,
+) -> Vec<RawCandidate> {
+    let query_lower = query.trim().to_ascii_lowercase();
+    let ids_csv = appids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let url = format!(
+        "https://store.steampowered.com/api/appdetails?appids={ids_csv}&filters=price_overview,basic"
+    );
+    let Ok(doc) = get_json(client, &url) else {
+        return Vec::new();
+    };
+    let Some(map) = doc.as_object() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &appid in appids {
+        let key = appid.to_string();
+        let Some(entry) = map.get(&key) else {
+            continue;
+        };
+        if entry.get("success").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(data) = entry.get("data") else {
+            continue;
+        };
+        let Some(po) = data.get("price_overview") else {
+            continue;
+        };
+        let discount = po
+            .get("discount_percent")
+            .and_then(Value::as_u64)
+            .and_then(|d| u8::try_from(d).ok())
+            .filter(|&d| d > 0);
+        let Some(discount_pct) = discount else {
+            continue;
+        };
+        let title = data
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Steam Game")
+            .to_owned();
+        if !query_lower.is_empty() && !title.to_ascii_lowercase().contains(&query_lower) {
+            continue;
+        }
+        let formatted = po
+            .get("final_formatted")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if formatted.is_empty() {
+            continue;
+        }
+        let original = po
+            .get("initial_formatted")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut game = catalog::entry("steam", &key, &title, vec![], "store:steam:wishlist");
+        game.in_library = false;
+        game.store_page = Some(catalog::url(
+            "Steam",
+            format!("https://store.steampowered.com/app/{appid}/"),
+        ));
+        out.push(RawCandidate {
+            game,
+            price: Some(StorePrice {
+                formatted,
+                original,
+                discount_percent: Some(discount_pct),
+                is_free: false,
+            }),
+            coming_soon: false,
+            windows_supported: true,
+            linux_native: false,
+            epic_namespace: None,
+            popularity: None,
+            store_rank: 0,
+            genres: Vec::new(),
+        });
+    }
+    out
 }
 
 fn get_json(client: &Client, url: &str) -> Result<Value, String> {
@@ -2794,6 +2928,7 @@ mod tests {
                 windows_supported: true,
                 linux_native: false,
                 owned_on_store: owned,
+                wishlisted: false,
                 epic_namespace: None,
             }
         };
@@ -2845,6 +2980,7 @@ mod tests {
             windows_supported: true,
             linux_native: false,
             owned_on_store: false,
+            wishlisted: false,
             epic_namespace: None,
         }];
         append_matching_owned_entries(&mut items, &report, &ctx);
@@ -2961,6 +3097,7 @@ mod tests {
                 windows_supported: true,
                 linux_native: false,
                 owned_on_store: false,
+                wishlisted: false,
                 epic_namespace: None,
             }
         };
@@ -3053,6 +3190,7 @@ mod tests {
                 windows_supported: true,
                 linux_native: false,
                 owned_on_store: false,
+                wishlisted: false,
                 epic_namespace: None,
             }
         };

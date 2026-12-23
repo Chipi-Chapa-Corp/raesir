@@ -8,7 +8,8 @@ use crate::{
     platform, saves, storage,
 };
 use chrono::{Local, SecondsFormat, Utc};
-use format::{DEVICES_DIR, DeviceFile, DeviceInfo, PlaySession, STATE_FILE};
+use format::{CustomTierlist, DEVICES_DIR, DeviceFile, DeviceInfo, PlaySession, STATE_FILE};
+pub use format::{CustomTierlist as SyncTierlist, DEFAULT_TIERLIST_ID};
 use merge::{LocalGame, LocalGameSessions, LocalState, PersonalGame, SyncLedger};
 use rclone::{Provider, Rclone, ServerConfig, remote_path};
 use serde::{Deserialize, Serialize};
@@ -172,6 +173,8 @@ pub fn save_settings(data_dir: &Path, settings: &SyncSettings) -> Result<(), Str
 struct PersonalStateFile {
     #[serde(default)]
     games: BTreeMap<String, PersonalGame>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tierlists: BTreeMap<String, CustomTierlist>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -227,6 +230,7 @@ pub fn load_local_state(data_dir: &Path, report: Option<&Report>) -> LocalState 
         });
         entry.personal = pg;
     }
+    state.tierlists = personal.tierlists;
     for (key, sg) in sessions.games {
         let entry = state.games.entry(key).or_insert_with(|| LocalGame {
             personal: PersonalGame {
@@ -254,6 +258,7 @@ pub fn save_local_state(data_dir: &Path, state: &LocalState) -> Result<(), Strin
             || game.personal.rating.is_some()
             || game.personal.status.is_some()
             || game.personal.notes.is_some()
+            || game.personal.tier.is_some()
             || !game.personal.tags.is_empty()
         {
             personal.games.insert(key.clone(), game.personal.clone());
@@ -275,9 +280,195 @@ pub fn save_local_state(data_dir: &Path, state: &LocalState) -> Result<(), Strin
             );
         }
     }
+    personal.tierlists = state.tierlists.clone();
     storage::write_json(&data_dir.join(PERSONAL_STATE_FILE), &personal)?;
     storage::write_json(&data_dir.join(SESSIONS_FILE), &sessions)?;
     Ok(())
+}
+
+pub const COMPLETION_STATUSES: &[(&str, &str)] = &[
+    ("backlog", "Backlog"),
+    ("playing", "Playing"),
+    ("completed", "Completed"),
+    ("dropped", "Dropped"),
+];
+
+pub const TIER_GRADES: &[&str] = &["S", "A", "B", "C", "D"];
+
+fn load_personal_file(data_dir: &Path) -> PersonalStateFile {
+    fs::read_to_string(data_dir.join(PERSONAL_STATE_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str::<PersonalStateFile>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn load_personal_map(data_dir: &Path) -> BTreeMap<String, PersonalGame> {
+    load_personal_file(data_dir).games
+}
+
+pub fn save_personal_map(
+    data_dir: &Path,
+    games: &BTreeMap<String, PersonalGame>,
+) -> Result<(), String> {
+    let existing = load_personal_file(data_dir);
+    let mut cleaned = PersonalStateFile {
+        games: BTreeMap::new(),
+        tierlists: existing.tierlists,
+    };
+    for (key, pg) in games {
+        if pg.favourite
+            || pg.hidden
+            || pg.rating.is_some()
+            || pg.status.is_some()
+            || pg.notes.is_some()
+            || pg.tier.is_some()
+            || !pg.tags.is_empty()
+        {
+            cleaned.games.insert(key.clone(), pg.clone());
+        }
+    }
+    storage::write_json(&data_dir.join(PERSONAL_STATE_FILE), &cleaned)
+}
+
+pub fn load_tierlists(data_dir: &Path) -> BTreeMap<String, CustomTierlist> {
+    load_personal_file(data_dir).tierlists
+}
+
+fn save_tierlists(
+    data_dir: &Path,
+    tierlists: &BTreeMap<String, CustomTierlist>,
+) -> Result<(), String> {
+    let mut file = load_personal_file(data_dir);
+    file.tierlists = tierlists.clone();
+    storage::write_json(&data_dir.join(PERSONAL_STATE_FILE), &file)
+}
+
+pub fn create_tierlist(
+    data_dir: &Path,
+    name: String,
+    played_only: bool,
+) -> Result<(CustomTierlist, BTreeMap<String, CustomTierlist>), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Tierlist name cannot be empty.".into());
+    }
+    let mut tierlists = load_tierlists(data_dir);
+    let id = uuid::Uuid::new_v4().to_string();
+    let list = CustomTierlist {
+        id: id.clone(),
+        name: trimmed.to_owned(),
+        played_only,
+        created_at: crate::util::unix_now(),
+        entries: BTreeMap::new(),
+    };
+    tierlists.insert(id, list.clone());
+    save_tierlists(data_dir, &tierlists)?;
+    Ok((list, tierlists))
+}
+
+pub fn rename_tierlist(
+    data_dir: &Path,
+    id: &str,
+    name: String,
+) -> Result<BTreeMap<String, CustomTierlist>, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("Tierlist name cannot be empty.".into());
+    }
+    let mut tierlists = load_tierlists(data_dir);
+    let Some(list) = tierlists.get_mut(id) else {
+        return Err("Tierlist not found.".into());
+    };
+    list.name = trimmed.to_owned();
+    save_tierlists(data_dir, &tierlists)?;
+    Ok(tierlists)
+}
+
+pub fn set_tierlist_entry(
+    data_dir: &Path,
+    id: &str,
+    game_key: &str,
+    grade: Option<&str>,
+) -> Result<BTreeMap<String, CustomTierlist>, String> {
+    let mut tierlists = load_tierlists(data_dir);
+    let Some(list) = tierlists.get_mut(id) else {
+        return Err("Tierlist not found.".into());
+    };
+    match grade.filter(|g| TIER_GRADES.contains(g)) {
+        Some(g) => {
+            list.entries.insert(game_key.to_owned(), g.to_owned());
+        }
+        None => {
+            list.entries.remove(game_key);
+        }
+    }
+    save_tierlists(data_dir, &tierlists)?;
+    Ok(tierlists)
+}
+
+pub fn delete_tierlist(
+    data_dir: &Path,
+    id: &str,
+) -> Result<BTreeMap<String, CustomTierlist>, String> {
+    let mut tierlists = load_tierlists(data_dir);
+    tierlists.remove(id);
+    save_tierlists(data_dir, &tierlists)?;
+    Ok(tierlists)
+}
+
+pub fn update_personal_game(
+    data_dir: &Path,
+    game: &LibraryGame,
+    mutate: impl FnOnce(&mut PersonalGame),
+) -> Result<BTreeMap<String, PersonalGame>, String> {
+    let mut map = load_personal_map(data_dir);
+    let entry = map.entry(game.key.clone()).or_insert_with(|| PersonalGame {
+        store: game.store.clone(),
+        id: game.id.clone(),
+        title: game.title.clone(),
+        ..Default::default()
+    });
+    if entry.title.is_empty() {
+        entry.title = game.title.clone();
+    }
+    mutate(entry);
+    save_personal_map(data_dir, &map)?;
+    Ok(map)
+}
+
+pub fn update_personal_bulk(
+    data_dir: &Path,
+    games: &[&LibraryGame],
+    mutate: impl Fn(&mut PersonalGame),
+) -> Result<BTreeMap<String, PersonalGame>, String> {
+    let mut map = load_personal_map(data_dir);
+    for game in games {
+        let entry = map.entry(game.key.clone()).or_insert_with(|| PersonalGame {
+            store: game.store.clone(),
+            id: game.id.clone(),
+            title: game.title.clone(),
+            ..Default::default()
+        });
+        if entry.title.is_empty() {
+            entry.title = game.title.clone();
+        }
+        mutate(entry);
+    }
+    save_personal_map(data_dir, &map)?;
+    Ok(map)
+}
+
+pub fn all_collections(personal: &BTreeMap<String, PersonalGame>) -> Vec<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for pg in personal.values() {
+        for tag in &pg.tags {
+            let t = tag.trim();
+            if !t.is_empty() {
+                set.insert(t.to_owned());
+            }
+        }
+    }
+    set.into_iter().collect()
 }
 
 pub fn record_session(
@@ -714,5 +905,33 @@ mod tests {
         assert!(merged_b.games[&game.key].personal.favourite);
         assert_eq!(merged_b.games[&game.key].playtime.minutes, 45);
         assert_eq!(merged_b.games[&game.key].sessions.len(), 1);
+    }
+
+    #[test]
+    fn custom_tierlists_persist_across_personal_game_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = crate::catalog::entry("steam", "42", "Portal", vec![], "Steam");
+        let (created, all) = create_tierlist(dir.path(), "  Co-op Favorites  ".into(), false).unwrap();
+        assert_eq!(created.name, "Co-op Favorites");
+        assert_eq!(all.len(), 1);
+
+        let all = set_tierlist_entry(dir.path(), &created.id, &game.key, Some("S")).unwrap();
+        assert_eq!(
+            all[&created.id].entries.get(&game.key).map(String::as_str),
+            Some("S")
+        );
+
+        update_personal_game(dir.path(), &game, |pg| pg.tier = Some("A".into())).unwrap();
+        let reloaded = load_tierlists(dir.path());
+        assert_eq!(
+            reloaded[&created.id].entries.get(&game.key).map(String::as_str),
+            Some("S")
+        );
+
+        let all = rename_tierlist(dir.path(), &created.id, "All-Time".into()).unwrap();
+        assert_eq!(all[&created.id].name, "All-Time");
+
+        let all = delete_tierlist(dir.path(), &created.id).unwrap();
+        assert!(all.is_empty());
     }
 }

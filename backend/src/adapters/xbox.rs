@@ -87,7 +87,7 @@ pub fn scan(scan: &mut Scan<'_>) {
                     {
                         game.title = title;
                     }
-                    catalog::merge(&mut scan.games, game);
+                    scan.merge(game);
                 }
                 Ok(())
             });
@@ -169,7 +169,7 @@ fn ferestre_library(
         if home.local {
             game.install = client.map(|client| client.action(vec!["install".into(), id.into()]));
         }
-        catalog::merge(&mut scan.games, game);
+        scan.merge(game);
     }
 }
 
@@ -272,7 +272,7 @@ fn native_config(
                 Some("Windows will open Installed Apps to complete this game's uninstall.".into());
         }
     }
-    catalog::merge(&mut scan.games, game);
+    scan.merge(game);
     Ok(())
 }
 
@@ -329,7 +329,7 @@ fn legacy_config(scan: &mut Scan<'_>, folder: &Path, path: &Path) -> Result<(), 
             game.cover = Some(path.to_string_lossy().into());
         }
     }
-    catalog::merge(&mut scan.games, game);
+    scan.merge(game);
     Ok(())
 }
 
@@ -387,7 +387,7 @@ fn nexus(scan: &mut Scan<'_>, home: &Location, profile: &Path, path: &Path) -> R
                 game.uninstall = Some(a);
             }
         }
-        catalog::merge(&mut scan.games, game);
+        scan.merge(game);
     }
     Ok(())
 }
@@ -513,15 +513,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let mut scan = Scan {
-            report: &report,
-            homes: vec![],
-            prefixes: vec![],
-            roots: vec![],
-            games: vec![],
-            verified: BTreeSet::new(),
-            warnings: vec![],
-        };
+        let mut scan = Scan::new(&report, vec![], vec![], vec![], vec![]);
         legacy_config(&mut scan, dir.path(), &path).unwrap();
         assert_eq!(scan.games[0].key, "xbox:uwp:Fixture.Game");
         assert_eq!(scan.games[0].installations[0].os, Os::Windows);

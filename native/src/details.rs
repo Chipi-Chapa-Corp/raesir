@@ -115,6 +115,7 @@ pub(crate) enum DetailsPadFocus {
 pub struct DetailsPage {
     pad_focus: Option<DetailsPadFocus>,
     game: LibraryGame,
+    library_variants: Vec<LibraryGame>,
     store_offers: Vec<raesir_backend::store_search::StoreItem>,
     offer_downloads: HashMap<String, raesir_backend::steam_control::Progress>,
     offer_play_buttons: HashMap<String, PlayButton>,
@@ -204,6 +205,7 @@ impl DetailsPage {
         Self {
             pad_focus: None,
             game: source,
+            library_variants: Vec::new(),
             store_offers: Vec::new(),
             offer_downloads: HashMap::new(),
             offer_play_buttons: HashMap::new(),
@@ -791,6 +793,37 @@ impl Launcher {
         let steam_claim_available = self.steam_claim_available;
         let epic_v2_checkout_available = self.epic_v2_checkout_available;
         let pending_store_offer = self.store_claim_task.as_ref().map(|(k, _)| k.clone());
+        let library_variants: Vec<LibraryGame> = if self.in_store_mode() {
+            Vec::new()
+        } else {
+            let mut variants = Vec::new();
+            if let Some(primary_idx) = self
+                .games
+                .iter()
+                .position(|g| g.source.key == key)
+            {
+                let mut group_indices = vec![primary_idx];
+                if let Some(alts) = self.duplicate_alts.get(&primary_idx) {
+                    group_indices.extend(alts.iter().copied());
+                } else if let Some((&p, alts)) = self
+                    .duplicate_alts
+                    .iter()
+                    .find(|(_, alts)| alts.contains(&primary_idx))
+                {
+                    group_indices.clear();
+                    group_indices.push(p);
+                    group_indices.extend(alts.iter().copied());
+                }
+                if group_indices.len() > 1 {
+                    for idx in group_indices {
+                        if let Some(g) = self.games.get(idx) {
+                            variants.push(g.source.clone());
+                        }
+                    }
+                }
+            }
+            variants
+        };
         let page = cx.new(|cx| {
             let mut page = DetailsPage::new(
                 source,
@@ -801,6 +834,7 @@ impl Launcher {
                 download_progress,
                 cx,
             );
+            page.library_variants = library_variants;
             page.store_offers = store_offers;
             page.offer_downloads = offer_downloads;
             page.steam_claim_available = steam_claim_available;
@@ -3074,8 +3108,44 @@ impl Render for DetailsPage {
         body = if self.mod_context.is_some() {
             body.child(self.mod_header(cx))
         } else {
-            body.child(self.game_header(info.as_deref(), cx))
-                .children(self.store_offer_cards(info.as_deref()))
+            let mut b = body
+                .child(self.game_header(info.as_deref(), cx))
+                .children(self.store_offer_cards(info.as_deref()));
+            if self.library_variants.len() > 1 {
+                let current_key = self.game.key.clone();
+                let variants = self.library_variants.clone();
+                b = b.child(
+                    panel().child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rems(0.5))
+                            .child(muted("Available in your library on:"))
+                            .children(variants.into_iter().enumerate().map(|(i, variant)| {
+                                let active = variant.key == current_key;
+                                let label = raesir_backend::store_search::store_display_name(
+                                    &variant.store,
+                                );
+                                let switch_key = variant.key.clone();
+                                crate::views::choice_chip(("lib-variant", i), label, active)
+                                    .when(!active, |d| {
+                                        d.on_click(cx.listener(move |this, _, _, cx| {
+                                            let key = switch_key.clone();
+                                            this.owner
+                                                .update(cx, |launcher, cx| {
+                                                    launcher.details = None;
+                                                    launcher.open_details(&key, cx);
+                                                })
+                                                .ok();
+                                        }))
+                                    })
+                            })),
+                    ),
+                );
+            }
+            b.child(self.personal_library_panel(cx))
+                .child(self.pcgamingwiki_panel(cx))
         };
         if let Some(error) = &self.error {
             body = body.child(
@@ -3353,6 +3423,7 @@ mod tests {
             windows_supported: true,
             linux_native: false,
             owned_on_store,
+            wishlisted: false,
             eligibility: PurchaseEligibility {
                 verdict: EligibilityVerdict::AlreadyOwned,
                 headline: "Owned".into(),

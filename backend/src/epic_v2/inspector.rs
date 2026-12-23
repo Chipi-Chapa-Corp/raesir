@@ -201,14 +201,10 @@ fn find_websocket_path(port: u16) -> Option<String> {
 }
 
 fn find_websocket_path_for(port: u16, origin_needle: &str) -> Option<String> {
-    let client = reqwest::blocking::Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .ok()?;
-    let html = client
+    let html = crate::http::local()
+        .ok()?
         .get(format!("http://127.0.0.1:{port}/"))
+        .timeout(Duration::from_secs(2))
         .send()
         .ok()?
         .error_for_status()

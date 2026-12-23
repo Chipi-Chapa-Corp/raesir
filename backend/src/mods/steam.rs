@@ -299,6 +299,76 @@ fn verify_windows_launch_code<'a>(
     saw_interface && saw_method && writes_and_reads_u64 && writes_u32_fields && derefs_game_id_ptr
 }
 
+const LAUNCH_APP_RESULT_CALLBACK: i32 = 0x13610b;
+#[cfg(windows)]
+const LAUNCH_APP_RESULT_SIZE: usize = 0x210;
+#[cfg(not(windows))]
+const LAUNCH_APP_RESULT_SIZE: usize = 0x20c;
+
+fn launch_error_description(error: u32) -> Option<&'static str> {
+    Some(match error {
+        5 => "no license for this game",
+        6 => "Steam is not connected",
+        8 => "game content is still encrypted",
+        9 => "app configuration unavailable",
+        10 => "disk read error",
+        11 => "disk write error",
+        12 => "not enough free disk space",
+        13 => "corrupt content files",
+        15 => "invalid install path",
+        16 => "this game is already running",
+        18 => "this game is not installed",
+        19 => "an update is required",
+        20 => "Steam is busy",
+        22 => "invalid app configuration",
+        25 => "this game is not released yet",
+        26 => "region restricted",
+        28 => "missing executable",
+        29 => "invalid platform",
+        33 => "shared library is locked",
+        34 => "purchase pending",
+        35 => "another Steam session is currently playing",
+        38 => "missing file privileges",
+        39 => "content file locked",
+        40 => "content unavailable",
+        41 => "requires a 64-bit operating system",
+        42 => "missing downloaded files",
+        44 => "site license locked",
+        45 => "blocked by parental controls",
+        46 => "failed to start game process",
+        47 => "Steam client is outdated",
+        48 => "allowed playtime exceeded",
+        49 => "Steam files are corrupt",
+        50 => "missing content files",
+        51 => "compatibility tool configuration failed",
+        52 => "install drive is unmounted",
+        53 => "invalid install disk",
+        _ => return None,
+    })
+}
+
+fn launch_error_message(error: u32, detail: Option<&str>) -> String {
+    match (launch_error_description(error), detail) {
+        (Some(reason), Some(detail)) => {
+            format!("Steam could not start the game: {reason} ({detail})")
+        }
+        (Some(reason), None) => format!("Steam could not start the game: {reason}"),
+        (None, Some(detail)) => {
+            format!("Steam could not start the game: {detail} (error {error})")
+        }
+        (None, None) => format!("Steam could not start the game (error {error})"),
+    }
+}
+
+fn launch_app_result(error: u32, detail: Option<&str>, wait_for_logon: bool) -> Result<(), Error> {
+    match error {
+        0 => Ok(()),
+        6 | 9 | 20 if wait_for_logon => Err(Error::AppNotReady),
+        19 | 22 | 33 | 35 | 44 => Err(Error::Unavailable(launch_error_message(error, detail))),
+        _ => Err(Error::Failed(launch_error_message(error, detail))),
+    }
+}
+
 #[cfg(not(all(any(target_os = "linux", windows), target_arch = "x86_64")))]
 fn request_impl(_: &Path, _: Request, _: &Path) -> Result<Option<String>, Error> {
     Err(Error::Unavailable(
@@ -641,12 +711,53 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
                     unsafe extern "C" fn(Object, *const u64, u32, u32, *const c_char) -> u64;
                 // Launch option 0 is the client's default; 300 denotes its
                 // command-line launcher. Steam owns the runtime and process.
-                if method::<Launch>(manager, 2)(manager, &game_id, 0, 300, args.as_ptr()) == 0 {
+                let api_call =
+                    method::<Launch>(manager, 2)(manager, &game_id, 0, 300, args.as_ptr());
+                if api_call == 0 {
                     return Err(if wait_for_logon {
                         Error::AppNotReady
                     } else {
                         Error::Failed("Steam rejected the game launch".into())
                     });
+                }
+                type GetUtils = unsafe extern "C" fn(Object, i32, *const c_char) -> Object;
+                let utils =
+                    method::<GetUtils>(client, 9)(client, session.pipe, c"SteamUtils007".as_ptr());
+                if !utils.is_null() {
+                    type RunFrame = unsafe extern "C" fn(Object);
+                    type IsCompleted = unsafe extern "C" fn(Object, u64, *mut bool) -> bool;
+                    type GetResult =
+                        unsafe extern "C" fn(Object, u64, *mut c_void, i32, i32, *mut bool) -> bool;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    let mut failed = false;
+                    while Instant::now() < deadline {
+                        method::<RunFrame>(client, 19)(client);
+                        if method::<IsCompleted>(utils, 11)(utils, api_call, &mut failed) {
+                            if !failed {
+                                let mut payload = [0u8; LAUNCH_APP_RESULT_SIZE];
+                                let ok = method::<GetResult>(utils, 13)(
+                                    utils,
+                                    api_call,
+                                    payload.as_mut_ptr().cast(),
+                                    payload.len() as i32,
+                                    LAUNCH_APP_RESULT_CALLBACK,
+                                    &mut failed,
+                                );
+                                if ok && !failed {
+                                    let error =
+                                        u32::from_le_bytes(payload[8..12].try_into().unwrap());
+                                    let detail = CStr::from_bytes_until_nul(&payload[12..524])
+                                        .ok()
+                                        .and_then(|s| s.to_str().ok())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty());
+                                    launch_app_result(error, detail, wait_for_logon)?;
+                                }
+                            }
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                 }
                 return Ok(None);
             }
@@ -915,8 +1026,8 @@ mod tests {
 #include <string.h>
 
 typedef struct { void **vtable; } Object;
-static Object client, engine, user, apps, manager;
-static void *client_table[16], *engine_table[45], *user_table[3], *apps_table[20], *manager_table[4];
+static Object client, engine, user, apps, manager, utils;
+static void *client_table[20], *engine_table[45], *user_table[3], *apps_table[20], *manager_table[4], *utils_table[14];
 #ifdef _WIN32
 struct ManagerInfo {
     void *type_vtable, *spare;
@@ -938,13 +1049,31 @@ static uint64_t f_steam_id = 76561198000000000ULL;
 static bool f_logged_on = true, f_installed = true, f_subscribed = true, f_accept_launch = true;
 static char f_install_dir[4096] = "";
 static uint32_t f_launches = 0;
+static uint32_t f_launch_error = 0;
+static char f_launch_detail[512] = "";
 
 static int create_pipe(void *self) { return f_pipe; }
 static bool release_pipe(void *self, int pipe) { return pipe == f_pipe; }
 static int connect_user(void *self, int pipe) { return f_user; }
 static void release_user(void *self, int pipe, int handle) {}
 static void *get_user(void *self, int h, int p, const char *v) { return strcmp(v, "SteamUser019") == 0 ? &user : 0; }
+static void *get_utils(void *self, int p, const char *v) { return strcmp(v, "SteamUtils007") == 0 ? &utils : 0; }
 static void *get_apps(void *self, int h, int p, const char *v) { return strcmp(v, "STEAMAPPS_INTERFACE_VERSION008") == 0 ? &apps : 0; }
+static void run_frame(void *self) {}
+static bool is_api_call_completed(void *self, uint64_t call, bool *failed) {
+    if (failed) *failed = false;
+    return call == 1;
+}
+static bool get_api_call_result(void *self, uint64_t call, void *buf, int size, int expected, bool *failed) {
+    if (failed) *failed = false;
+    if (call != 1 || expected != 0x13610b || size < 524) return false;
+    memset(buf, 0, (size_t)size);
+    uint64_t gid = 881100;
+    memcpy(buf, &gid, 8);
+    memcpy((char *)buf + 8, &f_launch_error, 4);
+    strncpy((char *)buf + 12, f_launch_detail, 511);
+    return true;
+}
 static bool logged_on(void *self) { return f_logged_on; }
 #ifdef _WIN32
 static uint64_t *steam_id(void *self, uint64_t *out) { *out = f_steam_id; return out; }
@@ -975,22 +1104,31 @@ __attribute__((naked, noinline)) static uint64_t launch_map(void *self, const ui
 void fixture_set(int pipe, int u, uint64_t sid, bool online, bool inst, bool sub, bool accept, const char *path) {
     f_pipe = pipe; f_user = u; f_steam_id = sid;
     f_logged_on = online; f_installed = inst; f_subscribed = sub; f_accept_launch = accept;
+    f_launch_error = 0; f_launch_detail[0] = 0;
     strncpy(f_install_dir, path ? path : "", sizeof(f_install_dir) - 1);
     f_install_dir[sizeof(f_install_dir) - 1] = 0;
+}
+void fixture_set_launch_result(uint32_t err, const char *detail) {
+    f_launch_error = err;
+    strncpy(f_launch_detail, detail ? detail : "", sizeof(f_launch_detail) - 1);
+    f_launch_detail[sizeof(f_launch_detail) - 1] = 0;
 }
 uint32_t fixture_launches(void) { return f_launches; }
 
 void *CreateInterface(const char *version, int *result) {
     client_table[0] = create_pipe; client_table[1] = release_pipe;
     client_table[2] = connect_user; client_table[4] = release_user;
-    client_table[5] = get_user; client_table[15] = get_apps;
+    client_table[5] = get_user; client_table[9] = get_utils;
+    client_table[15] = get_apps; client_table[19] = run_frame;
     user_table[1] = logged_on; user_table[2] = steam_id;
     apps_table[6] = subscribed; apps_table[18] = install_dir; apps_table[19] = is_installed;
+    utils_table[11] = is_api_call_completed; utils_table[13] = get_api_call_result;
     engine_table[43] = get_manager;
     manager_table[0] = MANAGER_RTTI;
     manager_table[3] = launch_map;
     client.vtable = client_table; engine.vtable = engine_table;
     user.vtable = user_table; apps.vtable = apps_table;
+    utils.vtable = utils_table;
     manager.vtable = &manager_table[1];
     if (strcmp(version, "SteamClient017") == 0) return &client;
     if (strcmp(version, "CLIENTENGINE_INTERFACE_VERSION005") == 0) return &engine;
@@ -1011,6 +1149,9 @@ void *CreateInterface(const char *version, int *result) {
         let set: libloading::Symbol<
             unsafe extern "C" fn(i32, i32, u64, bool, bool, bool, bool, *const std::ffi::c_char),
         > = unsafe { lib.get(b"fixture_set\0").unwrap() };
+        let set_launch_result: libloading::Symbol<
+            unsafe extern "C" fn(u32, *const std::ffi::c_char),
+        > = unsafe { lib.get(b"fixture_set_launch_result\0").unwrap() };
         let launches: libloading::Symbol<unsafe extern "C" fn() -> u32> =
             unsafe { lib.get(b"fixture_launches\0").unwrap() };
 
@@ -1082,6 +1223,24 @@ void *CreateInterface(const char *version, int *result) {
             assert_eq!(launches(), 1);
             assert_eq!(run(true), Ok(None));
             assert_eq!(launches(), 2);
+
+            set_launch_result(35, empty_c.as_ptr());
+            assert!(matches!(run(false), Err(Error::Unavailable(_))));
+
+            set_launch_result(22, empty_c.as_ptr());
+            assert!(matches!(run(false), Err(Error::Unavailable(_))));
+
+            set_launch_result(20, empty_c.as_ptr());
+            assert_eq!(run(true), Err(Error::AppNotReady));
+
+            let missing_exe = std::ffi::CString::new("TyrClient.exe").unwrap();
+            set_launch_result(28, missing_exe.as_ptr());
+            assert_eq!(
+                run(false),
+                Err(Error::Failed(
+                    "Steam could not start the game: missing executable (TyrClient.exe)".into()
+                ))
+            );
         }
     }
 }

@@ -4,6 +4,8 @@ use raesir_backend::{
     details::{CommunityItem, CriticScore, Details, DlcItem, NewsItem, OpenCritic},
     game_props::{GameCapture, GameNotes, GameProperties, format_bytes},
     hardware::{FitVerdict, PerformanceFit},
+    pcgamingwiki::PcgwSummary,
+    sync::{COMPLETION_STATUSES, TIER_GRADES, merge::PersonalGame},
 };
 use std::path::PathBuf;
 
@@ -31,6 +33,10 @@ pub(super) struct ExtrasState {
     pub note_editing: bool,
     pub note_input: Entity<EditableTextState>,
     pub note_status: Option<String>,
+    pub pcgw: Option<PcgwSummary>,
+    pub personal: PersonalGame,
+    pub adding_collection: bool,
+    pub collection_input: Entity<EditableTextState>,
     pub load_task: Option<Task<()>>,
     pub save_task: Option<Task<()>>,
 }
@@ -51,6 +57,10 @@ impl ExtrasState {
             note_editing: false,
             note_input: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
             note_status: None,
+            pcgw: None,
+            personal: PersonalGame::default(),
+            adding_collection: false,
+            collection_input: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
             load_task: None,
             save_task: None,
         }
@@ -169,13 +179,23 @@ impl DetailsPage {
         let backend = self.backend.clone();
         let game = self.game.clone();
         self.extras.load_task = Some(cx.spawn(async move |this, cx| {
-            let (properties, notes, captures) = cx
+            let (properties, notes, captures, pcgw, personal) = cx
                 .background_executor()
                 .spawn(async move {
                     let properties = backend.game_properties(&game);
                     let notes = backend.game_notes(&game);
                     let captures = backend.game_captures(&game);
-                    (properties, notes, captures)
+                    let pcgw = backend.pcgamingwiki_summary(&game).ok().flatten();
+                    let personal = backend
+                        .personal_games()
+                        .remove(&game.key)
+                        .unwrap_or_else(|| PersonalGame {
+                            store: game.store.clone(),
+                            id: game.id.clone(),
+                            title: game.title.clone(),
+                            ..Default::default()
+                        });
+                    (properties, notes, captures, pcgw, personal)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -188,11 +208,274 @@ impl DetailsPage {
                 this.extras.properties = Some(properties);
                 this.extras.notes = Some(notes);
                 this.extras.captures = captures;
+                this.extras.pcgw = pcgw;
+                this.extras.personal = personal;
                 this.request_capture_thumbs(cx);
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    pub(super) fn mutate_personal(
+        &mut self,
+        mutate: impl FnOnce(&mut PersonalGame) + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.backend.clone();
+        let game = self.game.clone();
+        let owner = self.owner.clone();
+        let key = game.key.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { backend.update_personal_game(&game, mutate) })
+                .await;
+            if let Ok(map) = res {
+                let updated = map.get(&key).cloned().unwrap_or_default();
+                this.update(cx, |this, cx| {
+                    this.extras.personal = updated;
+                    cx.notify();
+                })
+                .ok();
+                owner
+                    .update(cx, |launcher, cx| {
+                        launcher.personal_games = map;
+                        launcher.filter(cx);
+                    })
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn personal_library_panel(&self, cx: &mut Context<Self>) -> Div {
+        let pg = &self.extras.personal;
+        let fav = pg.favourite;
+        let hidden = pg.hidden;
+        let cur_status = pg.status.clone();
+        let cur_tier = pg.tier.clone();
+        let tags: Vec<String> = pg.tags.iter().cloned().collect();
+        let adding_col = self.extras.adding_collection;
+
+        panel()
+            .gap(rems(0.7))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(rems(0.5))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rems(0.4))
+                            .child(
+                                crate::views::choice_chip(
+                                    "details-fav-toggle",
+                                    if fav { "★ Favorite" } else { "☆ Favorite" },
+                                    fav,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_personal(move |p| p.favourite = !fav, cx);
+                                })),
+                            )
+                            .children(COMPLETION_STATUSES.iter().enumerate().map(
+                                |(i, &(key, label))| {
+                                    let active = cur_status.as_deref() == Some(key);
+                                    crate::views::choice_chip(("details-status", i), label, active)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.mutate_personal(
+                                                move |p| {
+                                                    p.status = if active {
+                                                        None
+                                                    } else {
+                                                        Some(key.into())
+                                                    };
+                                                },
+                                                cx,
+                                            );
+                                        }))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(rems(0.35))
+                            .children(TIER_GRADES.iter().enumerate().map(|(i, &grade)| {
+                                let active = cur_tier.as_deref() == Some(grade);
+                                crate::views::choice_chip(("details-tier", i), grade, active)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.mutate_personal(
+                                            move |p| {
+                                                p.tier = if active {
+                                                    None
+                                                } else {
+                                                    Some(grade.into())
+                                                };
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                            }))
+                            .child(
+                                crate::views::choice_chip(
+                                    "details-hide-toggle",
+                                    if hidden { "Hidden" } else { "Hide" },
+                                    hidden,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.mutate_personal(move |p| p.hidden = !hidden, cx);
+                                })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(rems(0.4))
+                    .child(muted("Collections:"))
+                    .children(tags.into_iter().enumerate().map(|(i, tag)| {
+                        let tag_rm = tag.clone();
+                        crate::views::choice_chip(("details-tag", i), format!("{tag} ×"), true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let t = tag_rm.clone();
+                                this.mutate_personal(
+                                    move |p| {
+                                        p.tags.remove(&t);
+                                    },
+                                    cx,
+                                );
+                            }))
+                    }))
+                    .when(!adding_col, |d| {
+                        d.child(
+                            crate::views::choice_chip("details-add-col-open", "+ Collection", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.extras.adding_collection = true;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(adding_col, |d| {
+                        d.child(
+                            div()
+                                .w(rems(14.))
+                                .child(styled_input(
+                                    "details-col-input",
+                                    &self.extras.collection_input,
+                                    "Collection name…",
+                                )),
+                        )
+                        .child(
+                            primary_button("details-col-save", "Add").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    let name = this
+                                        .extras
+                                        .collection_input
+                                        .read(cx)
+                                        .as_str()
+                                        .trim()
+                                        .to_owned();
+                                    this.extras.adding_collection = false;
+                                    this.extras
+                                        .collection_input
+                                        .update(cx, |s, cx| s.emplace("", cx));
+                                    if !name.is_empty() {
+                                        this.mutate_personal(
+                                            move |p| {
+                                                p.tags.insert(name);
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(text_button("details-col-cancel", "Cancel").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.extras.adding_collection = false;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
+    }
+
+    pub(super) fn pcgamingwiki_panel(&self, cx: &mut Context<Self>) -> Div {
+        let summary = self.extras.pcgw.as_ref();
+        let url = summary
+            .map(|s| s.url.clone())
+            .unwrap_or_else(|| raesir_backend::pcgamingwiki::direct_search_url(&self.game.title));
+        let mut chips: Vec<(&'static str, String)> = Vec::new();
+        if let Some(s) = summary {
+            if let Some(v) = &s.ultrawide {
+                chips.push(("Ultrawide", v.clone()));
+            }
+            if let Some(v) = &s.hdr {
+                chips.push(("HDR", v.clone()));
+            }
+            if let Some(v) = &s.high_fps {
+                chips.push(("High FPS", v.clone()));
+            }
+            if let Some(v) = &s.borderless {
+                chips.push(("Borderless", v.clone()));
+            }
+            if let Some(v) = s.full_controller.as_ref().or(s.controller.as_ref()) {
+                chips.push(("Controller", v.clone()));
+            }
+        }
+        panel().child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(rems(0.65))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(rems(0.5))
+                        .child(heading("PCGamingWiki"))
+                        .children(chips.into_iter().map(|(label, val)| {
+                            let ok = val.eq_ignore_ascii_case("true")
+                                || val.eq_ignore_ascii_case("native");
+                            div()
+                                .px(rems(0.55))
+                                .py(rems(0.15))
+                                .rounded_full()
+                                .bg(if ok {
+                                    rgba(0x4ade8022)
+                                } else {
+                                    rgba(0xffffff14)
+                                })
+                                .text_color(if ok {
+                                    rgb(0x9ff4bc)
+                                } else {
+                                    rgb(0xdce6e1)
+                                })
+                                .child(format!("{label}: {val}"))
+                        })),
+                )
+                .child(
+                    text_button("open-pcgamingwiki", "Open fixes & tweaks").on_click(cx.listener(
+                        move |_, _, _, _| {
+                            let _ = raesir_backend::actions::open_url(&url);
+                        },
+                    )),
+                ),
+        )
     }
 
     fn request_capture_thumbs(&mut self, cx: &mut Context<Self>) {

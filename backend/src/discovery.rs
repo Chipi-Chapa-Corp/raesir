@@ -62,6 +62,10 @@ pub fn roots(report: &Report) -> Vec<Location> {
 }
 
 pub fn homes(report: &Report) -> Vec<Location> {
+    homes_from_roots(&roots(report))
+}
+
+fn homes_from_roots(roots: &[Location]) -> Vec<Location> {
     let mut result = Vec::new();
     if let Some(path) = platform::home() {
         result.push(Location {
@@ -72,7 +76,7 @@ pub fn homes(report: &Report) -> Vec<Location> {
             drive_c: None,
         });
     }
-    for root in roots(report) {
+    for root in roots {
         for directory in ["home", "var/home", "@home", "@/home", "@/var/home", "Users"] {
             let parent = root.path.join(directory);
             if parent.is_symlink() {
@@ -105,6 +109,21 @@ pub fn homes(report: &Report) -> Vec<Location> {
 }
 
 pub fn prefixes(report: &Report) -> Vec<Location> {
+    let roots = roots(report);
+    let homes = homes_from_roots(&roots);
+    prefixes_from(report, &roots, &homes)
+}
+
+pub(crate) fn roots_homes_prefixes(
+    report: &Report,
+) -> (Vec<Location>, Vec<Location>, Vec<Location>) {
+    let roots = roots(report);
+    let homes = homes_from_roots(&roots);
+    let prefixes = prefixes_from(report, &roots, &homes);
+    (roots, homes, prefixes)
+}
+
+fn prefixes_from(report: &Report, roots: &[Location], homes: &[Location]) -> Vec<Location> {
     let mut result = Vec::new();
     if let Some(path) = env::var_os("WINEPREFIX") {
         result.push(Location {
@@ -126,7 +145,7 @@ pub fn prefixes(report: &Report) -> Vec<Location> {
             });
         }
     }
-    for home in homes(report) {
+    for home in homes {
         for suffix in [
             ".wine",
             "Games/ea-app",
@@ -172,7 +191,7 @@ pub fn prefixes(report: &Report) -> Vec<Location> {
                 if let Ok(content) = steam::read_text(&entry.path())
                     && let Ok(config) = serde_yaml_ng::from_str::<serde_json::Value>(&content)
                     && let Some(raw) = config.pointer("/game/prefix").and_then(|v| v.as_str())
-                    && let Some(path) = resolve(raw, &home, report)
+                    && let Some(path) = resolve_with_roots(raw, home, roots)
                 {
                     result.push(Location {
                         path,
@@ -196,7 +215,7 @@ pub fn prefixes(report: &Report) -> Vec<Location> {
             {
                 if let Ok(value) = json(&entry.path()) {
                     for raw in strings(&value, "winePrefix", 0) {
-                        if let Some(path) = resolve(&raw, &home, report) {
+                        if let Some(path) = resolve_with_roots(&raw, home, roots) {
                             result.push(Location {
                                 path,
                                 os: Os::Linux,
@@ -262,6 +281,10 @@ pub fn strings(value: &serde_json::Value, field: &str, depth: usize) -> Vec<Stri
 }
 
 pub fn resolve(raw: &str, source: &Location, report: &Report) -> Option<PathBuf> {
+    resolve_with_roots(raw, source, &roots(report))
+}
+
+fn resolve_with_roots(raw: &str, source: &Location, roots: &[Location]) -> Option<PathBuf> {
     let raw = raw.replace('\\', "/");
     if raw.split('/').any(|p| p == "..") {
         return None;
@@ -301,7 +324,7 @@ pub fn resolve(raw: &str, source: &Location, report: &Report) -> Option<PathBuf>
         return None;
     }
     let suffix = if windows { &raw[2..] } else { &raw };
-    let mut candidates: Vec<_> = roots(report)
+    let mut candidates: Vec<_> = roots
         .iter()
         .map(|l| l.path.join(suffix.trim_start_matches('/')))
         .filter(|p| p.is_dir())

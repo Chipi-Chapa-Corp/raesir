@@ -107,11 +107,66 @@ fn is_disc_tag(inner: &str) -> bool {
 
 fn is_switch_update_or_dlc(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.contains("[upd")
+    if lower.contains("[upd")
         || lower.contains("[dlc")
         || lower.contains("(upd")
         || lower.contains("(dlc")
         || lower.contains("[update")
+    {
+        return true;
+    }
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'['
+            && let Some(end) = bytes[i + 1..].iter().position(|&b| b == b']')
+        {
+            let tag = &lower[i + 1..i + 1 + end];
+            if tag.len() == 16
+                && tag.starts_with("01")
+                && tag.bytes().all(|b| b.is_ascii_hexdigit())
+                && !tag.ends_with("000")
+            {
+                return true;
+            }
+            i += end + 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+fn wiiu_rpx_title(path: &Path) -> Option<String> {
+    let code_dir = path.parent()?;
+    if !code_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("code"))
+    {
+        return None;
+    }
+    let game_dir = code_dir.parent()?;
+    if let Ok(meta) = fs::read_to_string(game_dir.join("meta/meta.xml"))
+        && let Ok(doc) = roxmltree::Document::parse(&meta)
+        && let Some(title) = doc
+            .descendants()
+            .find(|n| n.has_tag_name("longname_en") || n.has_tag_name("shortname_en"))
+            .and_then(|n| n.text())
+            .map(|t| {
+                t.lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .filter(|t| !t.is_empty())
+    {
+        return Some(title);
+    }
+    let folder = game_dir.file_name()?.to_str()?;
+    let cleaned = clean_rom_title(folder);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn read_m3u_entries(file: &Path) -> Vec<PathBuf> {
@@ -277,11 +332,18 @@ pub fn scan_directory(
                     skip_children.insert(normalize_path_key(&child));
                 }
             }
+            let (title, title_from_dir) = if ext == "rpx"
+                && let Some(wiiu_title) = wiiu_rpx_title(&path)
+            {
+                (wiiu_title, true)
+            } else {
+                (title_from_filename(file_name), false)
+            };
             candidates.push(Candidate {
-                title: title_from_filename(file_name),
+                title,
                 distinct: strip_disc_tags(file_name),
                 path,
-                title_from_dir: false,
+                title_from_dir,
             });
         }
     }

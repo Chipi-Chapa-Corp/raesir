@@ -193,11 +193,16 @@ impl Launcher {
                     let sync_res = backend.run_sync();
                     let backups = backend.list_collection_backups();
                     let settings = backend.sync_settings();
-                    (sync_res, backups, settings)
+                    let personal = backend.personal_games();
+                    let tierlists = backend.tierlists();
+                    (sync_res, backups, settings, personal, tierlists)
                 })
                 .await;
             this.update(cx, |this, cx| {
-                let (sync_res, backups, settings) = result;
+                let (sync_res, backups, settings, personal, tierlists) = result;
+                this.personal_games = personal;
+                this.custom_tierlists = tierlists;
+                this.filter(cx);
                 if let Some(state) = this.sync_modal.as_mut() {
                     state.busy = false;
                     state.backups = backups;

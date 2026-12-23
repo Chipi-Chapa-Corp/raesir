@@ -2,7 +2,7 @@ use crate::{Launcher, backend::Backend};
 use gpui::{Context, RenderImage, Window};
 use raesir_backend::model::LibraryGame;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::Write,
@@ -59,10 +59,21 @@ impl Ready {
     }
 }
 
+struct CacheSlot {
+    key: String,
+    ready: Ready,
+    bytes: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
 #[derive(Default)]
 pub struct Cache {
-    entries: HashMap<String, Ready>,
-    recent: VecDeque<String>,
+    index: HashMap<String, usize>,
+    slots: Vec<Option<CacheSlot>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
     bytes: usize,
     retired: Vec<Arc<RenderImage>>,
     pub memory_hits: usize,
@@ -77,43 +88,115 @@ pub struct Cache {
 
 impl Cache {
     pub(crate) fn peek(&self, key: &str) -> Option<Ready> {
-        self.entries.get(key).cloned()
+        let &slot = self.index.get(key)?;
+        self.slots[slot].as_ref().map(|entry| entry.ready.clone())
     }
 
     pub(crate) fn get(&mut self, key: &str) -> Option<Ready> {
-        let ready = self.entries.get(key)?.clone();
-        self.recent.retain(|item| item != key);
-        self.recent.push_back(key.to_owned());
+        let &slot = self.index.get(key)?;
+        self.move_to_tail(slot);
         self.memory_hits += 1;
-        Some(ready)
+        self.slots[slot].as_ref().map(|entry| entry.ready.clone())
     }
+
     pub(crate) fn insert(&mut self, key: String, ready: Ready) {
-        if let Some(old) = self.entries.remove(&key) {
-            self.retire(old);
+        if let Some(old_slot) = self.index.remove(&key) {
+            self.unlink_and_retire(old_slot);
         }
-        self.recent.retain(|item| item != &key);
-        self.bytes += ready.bytes();
-        self.entries.insert(key.clone(), ready);
-        self.recent.push_back(key);
+        let bytes = ready.bytes();
+        self.bytes += bytes;
+        let prev = self.tail;
+        let slot_idx = if let Some(reused) = self.free.pop() {
+            self.slots[reused] = Some(CacheSlot {
+                key: key.clone(),
+                ready,
+                bytes,
+                prev,
+                next: None,
+            });
+            reused
+        } else {
+            let idx = self.slots.len();
+            self.slots.push(Some(CacheSlot {
+                key: key.clone(),
+                ready,
+                bytes,
+                prev,
+                next: None,
+            }));
+            idx
+        };
+        if let Some(old_tail) = prev {
+            self.slots[old_tail].as_mut().unwrap().next = Some(slot_idx);
+        } else {
+            self.head = Some(slot_idx);
+        }
+        self.tail = Some(slot_idx);
+        self.index.insert(key, slot_idx);
         self.trim_to(HOT_BYTES);
     }
+
     pub(crate) fn trim_to(&mut self, budget: usize) {
         while self.bytes > budget {
-            let Some(key) = self.recent.pop_front() else {
+            let Some(oldest) = self.head else {
                 break;
             };
-            if let Some(old) = self.entries.remove(&key) {
-                self.retire(old);
-            }
+            let key = self.slots[oldest].as_ref().unwrap().key.clone();
+            self.index.remove(&key);
+            self.unlink_and_retire(oldest);
         }
     }
-    fn retire(&mut self, ready: Ready) {
-        self.bytes -= ready.bytes();
-        if let Some(poster) = ready.poster {
+
+    fn move_to_tail(&mut self, slot: usize) {
+        if self.tail == Some(slot) {
+            return;
+        }
+        let (prev, next) = {
+            let entry = self.slots[slot].as_ref().unwrap();
+            (entry.prev, entry.next)
+        };
+        if let Some(p) = prev {
+            self.slots[p].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            self.slots[n].as_mut().unwrap().prev = prev;
+        }
+        let old_tail = self.tail;
+        if let Some(t) = old_tail {
+            self.slots[t].as_mut().unwrap().next = Some(slot);
+        } else {
+            self.head = Some(slot);
+        }
+        let entry = self.slots[slot].as_mut().unwrap();
+        entry.prev = old_tail;
+        entry.next = None;
+        self.tail = Some(slot);
+    }
+
+    fn unlink_and_retire(&mut self, slot: usize) {
+        let Some(entry) = self.slots[slot].take() else {
+            return;
+        };
+        self.free.push(slot);
+        if let Some(p) = entry.prev {
+            self.slots[p].as_mut().unwrap().next = entry.next;
+        } else {
+            self.head = entry.next;
+        }
+        if let Some(n) = entry.next {
+            self.slots[n].as_mut().unwrap().prev = entry.prev;
+        } else {
+            self.tail = entry.prev;
+        }
+        self.bytes -= entry.bytes;
+        if let Some(poster) = entry.ready.poster {
             self.retired.push(poster);
         }
-        self.retired.extend([ready.card, ready.background]);
+        self.retired.extend([entry.ready.card, entry.ready.background]);
     }
+
     pub(crate) fn release_textures(&mut self, window: &mut Window) {
         self.retired.retain(|image| {
             if Arc::strong_count(image) > 1 {
@@ -140,10 +223,9 @@ pub(crate) fn load_cancelable(
 
 impl Cache {
     pub(crate) fn remove(&mut self, key: &str) {
-        if let Some(old) = self.entries.remove(key) {
-            self.retire(old);
+        if let Some(slot) = self.index.remove(key) {
+            self.unlink_and_retire(slot);
         }
-        self.recent.retain(|item| item != key);
     }
     pub(crate) fn clear(&mut self, window: &mut Window) {
         self.trim_to(0);
@@ -172,12 +254,18 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
     let end = ((row + rows + if up { 2 } else { 8 }) * this.columns).min(this.visible.len());
     this.artwork_cache.viewport = Some((first, after));
     let store_mode = this.in_store_mode();
+    let tierlist_indices = this.tierlist_artwork_indices(cx);
     let active_games = this.active_games();
     let mut foreground: HashSet<String> = this.visible[first..after]
         .iter()
         .filter_map(|i| active_games.get(*i).map(|g| job_key(store_mode, &g.source.key)))
         .collect();
     foreground.extend(this.downloads_visible.iter().cloned());
+    for &idx in &tierlist_indices {
+        if let Some(g) = this.games.get(idx) {
+            foreground.insert(job_key(false, &g.source.key));
+        }
+    }
     let mut keep: HashSet<_> = this
         .visible
         .get(start..end)
@@ -191,6 +279,7 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
                 keep.insert(index);
             }
         }
+        keep.extend(tierlist_indices.iter().copied());
     }
     let mut wanted: HashMap<String, usize> = this
         .visible
@@ -206,6 +295,11 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
         .collect();
     for key in &this.downloads_visible {
         wanted.entry(key.clone()).or_insert(first);
+    }
+    for &idx in &tierlist_indices {
+        if let Some(g) = this.games.get(idx) {
+            wanted.entry(job_key(false, &g.source.key)).or_insert(0);
+        }
     }
     let games = if store_mode {
         &mut this.store_games
@@ -296,9 +390,12 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
                 .copied(),
         );
     }
-    for index in indices {
-        let foreground = this.visible[first..after].contains(&index);
-        request_prioritized(this, index, foreground, false, cx);
+    let foreground_len = after.saturating_sub(first);
+    for index in tierlist_indices {
+        request_prioritized(this, index, true, true, cx);
+    }
+    for (pos, index) in indices.into_iter().enumerate() {
+        request_prioritized(this, index, pos < foreground_len, false, cx);
     }
 }
 
@@ -381,8 +478,11 @@ fn request_prioritized(
     library_only: bool,
     cx: &mut Context<Launcher>,
 ) {
+    if this.closing {
+        return;
+    }
     let store_target = !library_only && this.in_store_mode();
-    let (game_key, tracking_key, cache_key, fallback_applies, source) = {
+    let (tracking_key, cache_key, fallback_applies) = {
         let games = if store_target {
             &this.store_games
         } else {
@@ -391,19 +491,17 @@ fn request_prioritized(
         let Some(game) = games.get(index) else {
             return;
         };
+        if game.card_poster.is_some() {
+            return;
+        }
         let tracking_key = job_key(store_target, &game.source.key);
-        if this.closing
-            || game.card_poster.is_some()
-            || this.artwork_pending.contains_key(&tracking_key)
-        {
+        if this.artwork_pending.contains_key(&tracking_key) {
             return;
         }
         (
-            game.source.key.clone(),
             tracking_key,
             key(&game.source, CardShape::Source),
             raesir_backend::artwork::fallback_applies(&game.source),
-            game.source.clone(),
         )
     };
     if let Some(ready) = this.artwork_cache.get(&cache_key) {
@@ -425,29 +523,34 @@ fn request_prioritized(
     } else {
         DOWNLOADS
     };
-    if this
-        .artwork_pending
-        .values()
-        .filter(|job| {
-            job.lane == lane
-                && !job.cancel.load(Ordering::Relaxed)
-                && (lane == Lane::Disk || job.foreground == foreground)
-        })
-        .count()
-        >= limit
-    {
+    let mut lane_active = 0usize;
+    let mut slot_active = 0usize;
+    let mut total_downloads = 0usize;
+    for job in this.artwork_pending.values() {
+        if job.lane == Lane::Download {
+            total_downloads += 1;
+        }
+        if job.lane == lane && !job.cancel.load(Ordering::Relaxed) {
+            lane_active += 1;
+            if lane == Lane::Disk || job.foreground == foreground {
+                slot_active += 1;
+            }
+        }
+    }
+    if slot_active >= limit || (lane == Lane::Download && total_downloads >= MAX_DOWNLOADS) {
         return;
     }
-    if lane == Lane::Download
-        && this
-            .artwork_pending
-            .values()
-            .filter(|job| job.lane == Lane::Download)
-            .count()
-            >= MAX_DOWNLOADS
-    {
-        return;
-    }
+    let (game_key, source) = {
+        let games = if store_target {
+            &this.store_games
+        } else {
+            &this.games
+        };
+        let Some(game) = games.get(index) else {
+            return;
+        };
+        (game.source.key.clone(), game.source.clone())
+    };
     this.artwork_attempted.insert(tracking_key.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     this.artwork_pending.insert(
@@ -458,11 +561,7 @@ fn request_prioritized(
             foreground,
         },
     );
-    let active = this
-        .artwork_pending
-        .values()
-        .filter(|job| job.lane == lane && !job.cancel.load(Ordering::Relaxed))
-        .count();
+    let active = lane_active + 1;
     if lane == Lane::Disk {
         this.artwork_cache.peak_disk_loads = this.artwork_cache.peak_disk_loads.max(active);
     } else {
@@ -553,7 +652,7 @@ fn apply(
             && let Some(title) = ready.title
             && title != game.title
         {
-            game.title = title;
+            game.set_title(title);
             let launcher = cx.weak_entity();
             cx.defer(move |cx| {
                 launcher
@@ -988,23 +1087,28 @@ fn fit_card_image(image: &image_codec::DynamicImage, shape: CardShape) -> image_
 
 fn card_pixels(source: &image_codec::RgbaImage) -> image_codec::RgbaImage {
     let mut image = source.clone();
-    let start = image.height() * 3 / 4;
-    let strip =
-        image_codec::imageops::crop_imm(source, 0, start, image.width(), image.height() - start)
-            .to_image();
-    let blurred = image_codec::imageops::fast_blur(&strip, image.width() as f32 / 48.);
-    for (x, y, pixel) in image.enumerate_pixels_mut() {
-        if y >= start {
-            let t = (y - start) as f32 / (source.height() - start - 1).max(1) as f32;
-            let blur = t * t * (3. - 2. * t);
-            let fade = ((t - 0.35) / 0.65).clamp(0., 1.);
-            let alpha = 1. - fade * fade * (3. - 2. * fade);
-            for channel in 0..3 {
-                pixel[channel] = (pixel[channel] as f32 * (1. - blur)
-                    + blurred.get_pixel(x, y - start)[channel] as f32 * blur)
-                    .round() as u8;
-            }
-            pixel[3] = (pixel[3] as f32 * alpha).round() as u8;
+    let width = image.width();
+    let height = image.height();
+    let start = height * 3 / 4;
+    let strip = image_codec::imageops::crop_imm(source, 0, start, width, height - start).to_image();
+    let blurred = image_codec::imageops::fast_blur(&strip, width as f32 / 48.);
+    let span = (height - start - 1).max(1) as f32;
+    let row_bytes = width as usize * 4;
+    let dst_raw = image.as_mut();
+    let blur_raw = blurred.as_raw();
+    for y in start..height {
+        let t = (y - start) as f32 / span;
+        let blur = t * t * (3. - 2. * t);
+        let inv_blur = 1. - blur;
+        let fade = ((t - 0.35) / 0.65).clamp(0., 1.);
+        let alpha = 1. - fade * fade * (3. - 2. * fade);
+        let dst_row = &mut dst_raw[y as usize * row_bytes..(y as usize + 1) * row_bytes];
+        let src_row = &blur_raw[(y - start) as usize * row_bytes..(y - start + 1) as usize * row_bytes];
+        for (dp, sp) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+            dp[0] = (dp[0] as f32 * inv_blur + sp[0] as f32 * blur + 0.5) as u8;
+            dp[1] = (dp[1] as f32 * inv_blur + sp[1] as f32 * blur + 0.5) as u8;
+            dp[2] = (dp[2] as f32 * inv_blur + sp[2] as f32 * blur + 0.5) as u8;
+            dp[3] = (dp[3] as f32 * alpha + 0.5) as u8;
         }
     }
     image
@@ -1042,6 +1146,14 @@ mod tests {
         assert!(cache.get("b").is_none());
         assert_eq!(cache.get("a").unwrap().card.id, id);
         assert!(cache.bytes <= bytes * 2);
+        cache.remove("a");
+        assert!(cache.peek("a").is_none());
+        cache.insert("d".into(), sample());
+        cache.insert("e".into(), sample());
+        cache.trim_to(bytes * 2);
+        assert!(cache.peek("c").is_none());
+        assert!(cache.peek("d").is_some());
+        assert!(cache.peek("e").is_some());
     }
 
     #[test]

@@ -2717,14 +2717,6 @@ impl Backend {
         raesir_backend::game_settings::get(&self.data, key)
     }
 
-    pub fn steamgriddb_api_key(&self) -> Option<String> {
-        raesir_backend::game_settings::steamgriddb_api_key(&self.data)
-    }
-
-    pub fn set_steamgriddb_api_key(&self, key: Option<String>) -> Result<(), String> {
-        raesir_backend::game_settings::set_steamgriddb_api_key(&self.data, key)
-    }
-
     pub fn update_game_override(
         &self,
         key: &str,
@@ -2767,17 +2759,10 @@ impl Backend {
         &self,
         source: raesir_backend::game_settings::CoverSource,
         query: &str,
-        steam_app_id: Option<u32>,
         launchbox_path: Option<&str>,
     ) -> Result<Vec<raesir_backend::game_settings::CoverCandidate>, String> {
         self.ready()?;
         match source {
-            raesir_backend::game_settings::CoverSource::SteamGridDb => {
-                let key = self
-                    .steamgriddb_api_key()
-                    .ok_or("Add a SteamGridDB API key to search SteamGridDB covers.")?;
-                raesir_backend::game_settings::search_steamgriddb_covers(&key, query, steam_app_id)
-            }
             raesir_backend::game_settings::CoverSource::LaunchBox => {
                 raesir_backend::game_settings::search_launchbox_covers(query, launchbox_path)
             }
@@ -4003,6 +3988,20 @@ impl Backend {
         )
     }
 
+    pub fn inspect_emulator_setups(
+        &self,
+    ) -> HashMap<String, raesir_backend::emulation::EmulatorSetupStatus> {
+        raesir_backend::emulation::install_specs()
+            .iter()
+            .map(|spec| {
+                (
+                    spec.id.to_owned(),
+                    raesir_backend::emulation::inspect_setup(&self.data, spec.id),
+                )
+            })
+            .collect()
+    }
+
     pub fn install_emulator(
         &self,
         def_id: &str,
@@ -4014,6 +4013,186 @@ impl Backend {
     pub fn uninstall_emulator(&self, def_id: &str) -> Result<(), String> {
         self.ready()?;
         raesir_backend::emulation::uninstall_emulator(&self.data, def_id)
+    }
+
+    pub fn install_switch_keys(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<raesir_backend::emulation::SwitchKeysReport, String> {
+        self.ready()?;
+        raesir_backend::emulation::install_switch_keys(paths)
+    }
+
+    pub fn install_switch_firmware(&self, path: &Path) -> Result<usize, String> {
+        self.ready()?;
+        raesir_backend::emulation::install_switch_firmware(path)
+    }
+
+    pub fn configure_emulator(
+        &self,
+        def_id: &str,
+        deck_mode: bool,
+        physical_abxy: bool,
+    ) -> Result<Vec<String>, String> {
+        self.ready()?;
+        raesir_backend::emulation::configure_emulator(def_id, deck_mode, physical_abxy)
+    }
+
+    pub fn import_emulated_games(
+        &self,
+        def_id: &str,
+        paths: &[PathBuf],
+    ) -> Result<
+        (
+            raesir_backend::emulation::ImportGamesReport,
+            Arc<Report>,
+            Option<raesir_backend::emulation::SteamSyncReport>,
+        ),
+        String,
+    > {
+        self.ready()?;
+        let imported = raesir_backend::emulation::import_games(&self.data, def_id, paths)?;
+        let report = self.scan_inventory(Vec::new());
+        let steam_sync = if raesir_backend::emulation::is_steam_deck() {
+            raesir_backend::emulation::sync_emulated_to_steam(&self.cache, &report).ok()
+        } else {
+            None
+        };
+        Ok((imported, report, steam_sync))
+    }
+
+    pub fn sync_emulated_to_steam(
+        &self,
+    ) -> Result<raesir_backend::emulation::SteamSyncReport, String> {
+        self.ready()?;
+        let report = self
+            .latest_report()
+            .unwrap_or_else(|| self.scan_inventory(Vec::new()));
+        raesir_backend::emulation::sync_emulated_to_steam(&self.cache, &report)
+    }
+
+    pub fn personal_games(
+        &self,
+    ) -> std::collections::BTreeMap<String, raesir_backend::sync::merge::PersonalGame> {
+        raesir_backend::sync::load_personal_map(&self.data)
+    }
+
+    pub fn tierlists(
+        &self,
+    ) -> std::collections::BTreeMap<String, raesir_backend::sync::SyncTierlist> {
+        raesir_backend::sync::load_tierlists(&self.data)
+    }
+
+    pub fn create_tierlist(
+        &self,
+        name: String,
+        played_only: bool,
+    ) -> Result<
+        (
+            raesir_backend::sync::SyncTierlist,
+            std::collections::BTreeMap<String, raesir_backend::sync::SyncTierlist>,
+        ),
+        String,
+    > {
+        raesir_backend::sync::create_tierlist(&self.data, name, played_only)
+    }
+
+    pub fn rename_tierlist(
+        &self,
+        id: &str,
+        name: String,
+    ) -> Result<std::collections::BTreeMap<String, raesir_backend::sync::SyncTierlist>, String> {
+        raesir_backend::sync::rename_tierlist(&self.data, id, name)
+    }
+
+    pub fn set_tierlist_entry(
+        &self,
+        id: &str,
+        game_key: &str,
+        grade: Option<&str>,
+    ) -> Result<std::collections::BTreeMap<String, raesir_backend::sync::SyncTierlist>, String> {
+        raesir_backend::sync::set_tierlist_entry(&self.data, id, game_key, grade)
+    }
+
+    pub fn delete_tierlist(
+        &self,
+        id: &str,
+    ) -> Result<std::collections::BTreeMap<String, raesir_backend::sync::SyncTierlist>, String> {
+        raesir_backend::sync::delete_tierlist(&self.data, id)
+    }
+
+    pub fn played_seconds_by_game(&self) -> HashMap<String, u64> {
+        let now = raesir_backend::util::unix_now();
+        let mut by_game: HashMap<String, u64> = HashMap::new();
+        for session in self.all_time_sessions(now) {
+            *by_game.entry(session.game_key).or_default() += session.duration_seconds;
+        }
+        by_game
+    }
+
+    pub fn update_personal_game(
+        &self,
+        game: &LibraryGame,
+        mutate: impl FnOnce(&mut raesir_backend::sync::merge::PersonalGame),
+    ) -> Result<std::collections::BTreeMap<String, raesir_backend::sync::merge::PersonalGame>, String>
+    {
+        let updated = raesir_backend::sync::update_personal_game(&self.data, game, mutate)?;
+        if game.store == "steam"
+            && let Some(report) = self.latest_report()
+        {
+            let _ = raesir_backend::steam::collections::push_personal_to_steam(&self.data, &report);
+        }
+        Ok(updated)
+    }
+
+    pub fn update_personal_bulk(
+        &self,
+        games: &[&LibraryGame],
+        mutate: impl Fn(&mut raesir_backend::sync::merge::PersonalGame),
+    ) -> Result<std::collections::BTreeMap<String, raesir_backend::sync::merge::PersonalGame>, String>
+    {
+        let updated = raesir_backend::sync::update_personal_bulk(&self.data, games, mutate)?;
+        if games.iter().any(|g| g.store == "steam")
+            && let Some(report) = self.latest_report()
+        {
+            let _ = raesir_backend::steam::collections::push_personal_to_steam(&self.data, &report);
+        }
+        Ok(updated)
+    }
+
+    pub fn sync_steam_collections(
+        &self,
+    ) -> Result<
+        (
+            std::collections::BTreeMap<String, raesir_backend::sync::merge::PersonalGame>,
+            raesir_backend::steam::collections::SteamCollectionSyncReport,
+        ),
+        String,
+    > {
+        self.ready()?;
+        let report = self
+            .latest_report()
+            .unwrap_or_else(|| self.scan_inventory(Vec::new()));
+        let summary =
+            raesir_backend::steam::collections::sync_with_personal(&self.data, &report)?;
+        let personal = raesir_backend::sync::load_personal_map(&self.data);
+        Ok((personal, summary))
+    }
+
+    pub fn pcgamingwiki_summary(
+        &self,
+        game: &LibraryGame,
+    ) -> Result<Option<raesir_backend::pcgamingwiki::PcgwSummary>, String> {
+        raesir_backend::pcgamingwiki::fetch_summary(&self.cache, game)
+    }
+
+    pub fn cached_disk_size(&self, game: &LibraryGame) -> Option<u64> {
+        let report = self.latest_report()?;
+        if game.store == "steam" {
+            raesir_backend::game_props::load_properties(game, &report).size_bytes
+        } else {
+            None
+        }
     }
 
     pub fn sideload_store(&self) -> raesir_backend::sideload::SideloadStore {

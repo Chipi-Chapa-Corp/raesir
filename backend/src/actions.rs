@@ -779,7 +779,7 @@ fn client_command(target: &ActionTarget, hide: bool) -> Result<Command, String> 
     Ok(command)
 }
 
-fn open_url(url: &str) -> Result<(), String> {
+pub fn open_url(url: &str) -> Result<(), String> {
     let scheme = url.split(':').next().unwrap_or("");
     if ![
         "https",

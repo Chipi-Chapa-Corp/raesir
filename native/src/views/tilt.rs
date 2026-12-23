@@ -503,6 +503,21 @@ fn rgb_to_bgr(rgb: u32) -> (f32, f32, f32) {
     )
 }
 
+#[inline(always)]
+fn fast_neg_exp(x: f32) -> f32 {
+    if x <= -10.0 {
+        return 0.0;
+    }
+    let t = x * std::f32::consts::LOG2_E;
+    let ki = t as i32 - i32::from(t < (t as i32) as f32);
+    let f = t - ki as f32;
+    let p = 1.0
+        + f * (0.693_147_2
+            + f * (0.240_226_5 + f * (0.055_504_1 + f * (0.009_618_1 + f * 0.001_504_1))));
+    let bits = ((ki + 127) as u32) << 23;
+    f32::from_bits(bits) * p
+}
+
 #[allow(clippy::type_complexity)]
 fn render_tilted(
     fill: TiltFill<'_>,
@@ -519,30 +534,6 @@ fn render_tilted(
     Point<f32>,
     Point<f32>,
 )> {
-    let image_src = match fill {
-        TiltFill::Image {
-            source,
-            saturation,
-            art_height,
-            bg_rgb,
-        } => {
-            let src_size = source.size(0);
-            let src_w = usize::try_from(src_size.width.0).ok()?;
-            let src_h = usize::try_from(src_size.height.0).ok()?;
-            let src = source.as_bytes(0)?;
-            if src_w < 2 || src_h < 2 || src.len() < src_w * src_h * 4 {
-                return None;
-            }
-            let art_fraction = (art_height / height.max(1.)).clamp(0., 1.);
-            Some((src, src_w, src_h, saturation, art_fraction, bg_rgb.map(rgb_to_bgr)))
-        }
-        TiltFill::Solid(_) => None,
-    };
-    let solid_bgr = match fill {
-        TiltFill::Solid(rgb) => rgb_to_bgr(rgb),
-        TiltFill::Image { .. } => (0., 0., 0.),
-    };
-
     let out_w = (width + pad_x * 2.).round().max(2.) as usize;
     let out_h = (height + pad_y * 2.).round().max(2.) as usize;
     let ox = out_w as f32 * 0.5;
@@ -568,94 +559,170 @@ fn render_tilted(
     let inner_y = hh - r;
     let spec_u = sample.x * 0.65;
     let spec_v = sample.y * 0.65;
+    let sheen_scale = sample.hover * 16.;
+    let shade_x = sample.hover * 0.045 * sample.x;
+    let shade_y = sample.hover * 0.045 * sample.y;
     let m = inv.0;
 
-    for y in min_y..max_y {
-        let py = y as f32 + 0.5;
-        let x0 = min_x as f32 + 0.5;
-        let mut nu = m[0][0] * x0 + m[0][1] * py + m[0][2];
-        let mut nv = m[1][0] * x0 + m[1][1] * py + m[1][2];
-        let mut nw = m[2][0] * x0 + m[2][1] * py + m[2][2];
-        let row_offset = y * out_w * 4;
+    #[inline(always)]
+    fn corner_edge_alpha(u: f32, v: f32, hw: f32, hh: f32, inner_x: f32, inner_y: f32, r: f32) -> f32 {
+        let qx = u.abs() * hw - inner_x;
+        let qy = v.abs() * hh - inner_y;
+        let dist = if qx <= 0. && qy <= 0. {
+            qx.max(qy) - r
+        } else if qx > 0. && qy > 0. {
+            (qx * qx + qy * qy).sqrt() - r
+        } else {
+            qx.max(qy) - r
+        };
+        if dist >= 0.75 {
+            0.
+        } else if dist <= -0.6 {
+            1.
+        } else {
+            (0.6 - dist) * (1. / 1.2)
+        }
+    }
 
-        for x in min_x..max_x {
-            let inv_w = 1. / nw;
-            let u = nu * inv_w;
-            let v = nv * inv_w;
-            nu += m[0][0];
-            nv += m[1][0];
-            nw += m[2][0];
-
-            if u.abs() > 1.03 || v.abs() > 1.03 {
-                continue;
+    match fill {
+        TiltFill::Solid(rgb) => {
+            let (sb, sg, sr) = rgb_to_bgr(rgb);
+            for y in min_y..max_y {
+                let py = y as f32 + 0.5;
+                let x0 = min_x as f32 + 0.5;
+                let mut nu = m[0][0] * x0 + m[0][1] * py + m[0][2];
+                let mut nv = m[1][0] * x0 + m[1][1] * py + m[1][2];
+                let mut nw = m[2][0] * x0 + m[2][1] * py + m[2][2];
+                let row = &mut out[y * out_w * 4..(y + 1) * out_w * 4];
+                for x in min_x..max_x {
+                    let inv_w = 1. / nw;
+                    let u = nu * inv_w;
+                    let v = nv * inv_w;
+                    nu += m[0][0];
+                    nv += m[1][0];
+                    nw += m[2][0];
+                    if u.abs() > 1.03 || v.abs() > 1.03 {
+                        continue;
+                    }
+                    let edge_alpha = corner_edge_alpha(u, v, hw, hh, inner_x, inner_y, r);
+                    if edge_alpha <= 0. {
+                        continue;
+                    }
+                    let du = u - spec_u;
+                    let dv = v - spec_v;
+                    let sheen = sheen_scale * fast_neg_exp(-(du * du + dv * dv) * 1.45);
+                    let shade = 1. + u * shade_x + v * shade_y;
+                    let dst = x * 4;
+                    row[dst] = ((sb * shade + sheen).clamp(0., 255.) + 0.5) as u8;
+                    row[dst + 1] = ((sg * shade + sheen).clamp(0., 255.) + 0.5) as u8;
+                    row[dst + 2] = ((sr * shade + sheen).clamp(0., 255.) + 0.5) as u8;
+                    row[dst + 3] = (255. * edge_alpha + 0.5) as u8;
+                }
             }
-            let lx = u.abs() * hw;
-            let ly = v.abs() * hh;
-            let qx = lx - inner_x;
-            let qy = ly - inner_y;
-            let dist = (qx.max(0.).hypot(qy.max(0.)) + qx.max(qy).min(0.)) - r;
-            if dist >= 0.75 {
-                continue;
+        }
+        TiltFill::Image {
+            source,
+            saturation,
+            art_height,
+            bg_rgb,
+        } => {
+            let src_size = source.size(0);
+            let src_w = usize::try_from(src_size.width.0).ok()?;
+            let src_h = usize::try_from(src_size.height.0).ok()?;
+            let src = source.as_bytes(0)?;
+            if src_w < 2 || src_h < 2 || src.len() < src_w * src_h * 4 {
+                return None;
             }
-            let edge_alpha = ((0.6 - dist) / 1.2).clamp(0., 1.);
+            let art_fraction = (art_height / height.max(1.)).clamp(0., 1.);
+            let inv_art_fraction = 1. / art_fraction.max(1e-4);
+            let bg_bgr = bg_rgb.map(rgb_to_bgr);
+            let max_sx = (src_w - 1) as f32;
+            let max_sy = (src_h - 1) as f32;
+            let max_ix = src_w - 2;
+            let max_iy = src_h - 2;
+            let src_stride = src_w * 4;
+            let apply_dim = saturation < 1.;
+            let dim_scale = (1. - saturation) * (85. / 255.);
 
-            let (mut b, mut g, mut red, a) =
-                if let Some((src, src_w, src_h, saturation, art_fraction, bg_bgr)) = image_src {
+            for y in min_y..max_y {
+                let py = y as f32 + 0.5;
+                let x0 = min_x as f32 + 0.5;
+                let mut nu = m[0][0] * x0 + m[0][1] * py + m[0][2];
+                let mut nv = m[1][0] * x0 + m[1][1] * py + m[1][2];
+                let mut nw = m[2][0] * x0 + m[2][1] * py + m[2][2];
+                let row = &mut out[y * out_w * 4..(y + 1) * out_w * 4];
+
+                for x in min_x..max_x {
+                    let inv_w = 1. / nw;
+                    let u = nu * inv_w;
+                    let v = nv * inv_w;
+                    nu += m[0][0];
+                    nv += m[1][0];
+                    nw += m[2][0];
+
+                    if u.abs() > 1.03 || v.abs() > 1.03 {
+                        continue;
+                    }
+                    let edge_alpha = corner_edge_alpha(u, v, hw, hh, inner_x, inner_y, r);
+                    if edge_alpha <= 0. {
+                        continue;
+                    }
+
                     let ty = v * 0.5 + 0.5;
-                    if let Some((bg_b, bg_g, bg_r)) = bg_bgr
+                    let (mut b, mut g, mut red, a) = if let Some((bg_b, bg_g, bg_r)) = bg_bgr
                         && ty >= art_fraction
                     {
                         (bg_b, bg_g, bg_r, 255.)
                     } else {
                         let art_v = if bg_bgr.is_some() {
-                            (ty / art_fraction.max(1e-4)).clamp(0., 1.)
+                            (ty * inv_art_fraction).clamp(0., 1.)
                         } else {
                             ty.clamp(0., 1.)
                         };
-                        let max_sx = (src_w - 1) as f32;
-                        let max_sy = (src_h - 1) as f32;
                         let sx = ((u * 0.5 + 0.5) * max_sx).clamp(0., max_sx);
                         let sy = (art_v * max_sy).clamp(0., max_sy);
-                        let ix = (sx as usize).min(src_w - 2);
-                        let iy = (sy as usize).min(src_h - 2);
+                        let ix = (sx as usize).min(max_ix);
+                        let iy = (sy as usize).min(max_iy);
                         let fx = sx - ix as f32;
                         let fy = sy - iy as f32;
-                        let w00 = (1. - fx) * (1. - fy);
-                        let w10 = fx * (1. - fy);
-                        let w01 = (1. - fx) * fy;
+                        let one_fx = 1. - fx;
+                        let one_fy = 1. - fy;
+                        let w00 = one_fx * one_fy;
+                        let w10 = fx * one_fy;
+                        let w01 = one_fx * fy;
                         let w11 = fx * fy;
-                        let p00 = (iy * src_w + ix) * 4;
-                        let p10 = p00 + 4;
-                        let p01 = p00 + src_w * 4;
-                        let p11 = p01 + 4;
+                        let p00 = iy * src_stride + ix * 4;
+                        let p01 = p00 + src_stride;
+                        let top = &src[p00..p00 + 8];
+                        let bot = &src[p01..p01 + 8];
 
-                        let mut b = src[p00] as f32 * w00
-                            + src[p10] as f32 * w10
-                            + src[p01] as f32 * w01
-                            + src[p11] as f32 * w11;
-                        let mut g = src[p00 + 1] as f32 * w00
-                            + src[p10 + 1] as f32 * w10
-                            + src[p01 + 1] as f32 * w01
-                            + src[p11 + 1] as f32 * w11;
-                        let mut red = src[p00 + 2] as f32 * w00
-                            + src[p10 + 2] as f32 * w10
-                            + src[p01 + 2] as f32 * w01
-                            + src[p11 + 2] as f32 * w11;
-                        let mut a = src[p00 + 3] as f32 * w00
-                            + src[p10 + 3] as f32 * w10
-                            + src[p01 + 3] as f32 * w01
-                            + src[p11 + 3] as f32 * w11;
+                        let mut b = top[0] as f32 * w00
+                            + top[4] as f32 * w10
+                            + bot[0] as f32 * w01
+                            + bot[4] as f32 * w11;
+                        let mut g = top[1] as f32 * w00
+                            + top[5] as f32 * w10
+                            + bot[1] as f32 * w01
+                            + bot[5] as f32 * w11;
+                        let mut red = top[2] as f32 * w00
+                            + top[6] as f32 * w10
+                            + bot[2] as f32 * w01
+                            + bot[6] as f32 * w11;
+                        let mut a = top[3] as f32 * w00
+                            + top[7] as f32 * w10
+                            + bot[3] as f32 * w01
+                            + bot[7] as f32 * w11;
 
                         if let Some((bg_b, bg_g, bg_r)) = bg_bgr {
-                            let alpha = a / 255.;
-                            let inv = 1. - alpha;
-                            b = b * alpha + bg_b * inv;
-                            g = g * alpha + bg_g * inv;
-                            red = red * alpha + bg_r * inv;
+                            let alpha = a * (1. / 255.);
+                            let inv_a = 1. - alpha;
+                            b = b * alpha + bg_b * inv_a;
+                            g = g * alpha + bg_g * inv_a;
+                            red = red * alpha + bg_r * inv_a;
                             a = 255.;
                         }
 
-                        if saturation < 1. {
+                        if apply_dim {
                             let gray = 0.2126 * red + 0.7152 * g + 0.0722 * b;
                             red = gray + (red - gray) * saturation;
                             g = gray + (g - gray) * saturation;
@@ -663,32 +730,32 @@ fn render_tilted(
                             let grad = if art_v <= 0.75 {
                                 1.
                             } else {
-                                ((1. - art_v) / 0.25).clamp(0., 1.)
+                                ((1. - art_v) * 4.).clamp(0., 1.)
                             };
-                            let dim_alpha = (1. - saturation) * (85. / 255.) * grad;
-                            red = red * (1. - dim_alpha) + 2. * dim_alpha;
-                            g = g * (1. - dim_alpha) + 11. * dim_alpha;
-                            b = b * (1. - dim_alpha) + 7. * dim_alpha;
+                            let dim_alpha = dim_scale * grad;
+                            let inv_d = 1. - dim_alpha;
+                            red = red * inv_d + 2. * dim_alpha;
+                            g = g * inv_d + 11. * dim_alpha;
+                            b = b * inv_d + 7. * dim_alpha;
                         }
                         (b, g, red, a)
-                    }
-                } else {
-                    (solid_bgr.0, solid_bgr.1, solid_bgr.2, 255.)
-                };
+                    };
 
-            let du = u - spec_u;
-            let dv = v - spec_v;
-            let sheen = sample.hover * 16. * (-(du * du + dv * dv) * 1.45).exp();
-            let shade = 1. + sample.hover * 0.045 * (u * sample.x + v * sample.y);
-            b = (b * shade + sheen).clamp(0., 255.);
-            g = (g * shade + sheen).clamp(0., 255.);
-            red = (red * shade + sheen).clamp(0., 255.);
+                    let du = u - spec_u;
+                    let dv = v - spec_v;
+                    let sheen = sheen_scale * fast_neg_exp(-(du * du + dv * dv) * 1.45);
+                    let shade = 1. + u * shade_x + v * shade_y;
+                    b = (b * shade + sheen).clamp(0., 255.);
+                    g = (g * shade + sheen).clamp(0., 255.);
+                    red = (red * shade + sheen).clamp(0., 255.);
 
-            let dst = row_offset + x * 4;
-            out[dst] = b.round() as u8;
-            out[dst + 1] = g.round() as u8;
-            out[dst + 2] = red.round() as u8;
-            out[dst + 3] = (a * edge_alpha).round() as u8;
+                    let dst = x * 4;
+                    row[dst] = (b + 0.5) as u8;
+                    row[dst + 1] = (g + 0.5) as u8;
+                    row[dst + 2] = (red + 0.5) as u8;
+                    row[dst + 3] = (a * edge_alpha + 0.5) as u8;
+                }
+            }
         }
     }
 
@@ -897,5 +964,18 @@ mod tests {
         }
         assert!(tilt.sample(7).is_none());
         assert!(tilt.entries.is_empty());
+    }
+
+    #[test]
+    fn fast_neg_exp_matches_std_exp_within_sub_lsb_error() {
+        for i in 0..=1000 {
+            let x = -(i as f32) * 0.01;
+            let approx = fast_neg_exp(x);
+            let exact = x.exp();
+            assert!(
+                (approx - exact).abs() < 0.002,
+                "x={x}: approx={approx}, exact={exact}"
+            );
+        }
     }
 }

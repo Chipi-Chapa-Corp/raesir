@@ -90,7 +90,7 @@ impl Launcher {
                         game.card_poster = previous.card_poster.clone();
                     }
                     if game.title == game.source.id && previous.title != previous.source.id {
-                        game.title = previous.title.clone();
+                        game.set_title(previous.title.clone());
                     }
                 }
                 game

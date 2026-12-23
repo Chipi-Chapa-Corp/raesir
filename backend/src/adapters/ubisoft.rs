@@ -178,7 +178,7 @@ pub fn scan(scan: &mut Scan<'_>) {
                         &epic::key(&path),
                     );
                     excluded.is_game = Some(false);
-                    catalog::merge(&mut scan.games, excluded);
+                    scan.merge(excluded);
                     continue;
                 }
                 let mut title = text(root, "name").unwrap_or("").to_owned();
@@ -195,8 +195,7 @@ pub fn scan(scan: &mut Scan<'_>) {
                 let id = product.id.to_string();
                 if product.install_id != 0 && product.install_id != product.id {
                     let alias = format!("ubisoft:{}", product.install_id);
-                    if let Some(game) = scan.games.iter_mut().find(|g| g.key == alias) {
-                        game.key = format!("ubisoft:{id}");
+                    scan.rename_game(&alias, format!("ubisoft:{id}"), |game| {
                         game.id = id.clone();
                         if cfg!(windows) && catalog::local(&game.installations) {
                             game.launch = Some(catalog::url(
@@ -208,7 +207,7 @@ pub fn scan(scan: &mut Scan<'_>) {
                                 format!("uplay://uninstall/{id}"),
                             ));
                         }
-                    }
+                    });
                 }
 
                 let mut game = catalog::entry("ubisoft", &id, &title, vec![], &epic::key(&path));
@@ -227,7 +226,7 @@ pub fn scan(scan: &mut Scan<'_>) {
                         catalog::encode(&title)
                     ),
                 ));
-                catalog::merge(&mut scan.games, game);
+                scan.merge(game);
             }
             Ok(())
         });
@@ -496,21 +495,19 @@ mod tests {
             vec![],
             vec![],
         );
-        let mut scan = Scan {
-            report: &report,
-            homes: vec![Location {
+        let mut scan = Scan::new(
+            &report,
+            vec![Location {
                 path: dir.path().into(),
                 os: Os::Windows,
                 local: false,
                 client: String::new(),
                 drive_c: None,
             }],
-            prefixes: vec![],
-            roots: vec![],
-            games: vec![],
-            verified: BTreeSet::new(),
-            warnings: vec![],
-        };
+            vec![],
+            vec![],
+            vec![],
+        );
         super::scan(&mut scan);
         assert!(scan.warnings.is_empty());
         scan.games.retain(catalog::visible);

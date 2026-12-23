@@ -42,21 +42,13 @@ const LINUX_INSTALL_SPECS: &[EmulatorInstallSpec] = &[
         },
     },
     EmulatorInstallSpec {
-        id: "ryubing",
-        name: "Ryubing",
-        console_label: "Nintendo Switch",
-        source: InstallSource::ForgejoAppImage {
-            api_url: "https://git.ryujinx.app/api/v1/repos/ryubing/ryujinx/releases?limit=1",
-            x86_64_suffix: "-x64.AppImage",
-            aarch64_suffix: "-arm64.AppImage",
-        },
-    },
-    EmulatorInstallSpec {
         id: "cemu",
         name: "Cemu",
         console_label: "Wii U",
-        source: InstallSource::Flathub {
-            app_id: "info.cemu.Cemu",
+        source: InstallSource::ForgejoAppImage {
+            api_url: "https://api.github.com/repos/cemu-project/Cemu/releases/latest",
+            x86_64_suffix: "-x86_64.AppImage",
+            aarch64_suffix: "-aarch64.AppImage",
         },
     },
     EmulatorInstallSpec {
@@ -89,6 +81,60 @@ const LINUX_INSTALL_SPECS: &[EmulatorInstallSpec] = &[
         console_label: "Game Boy / GBA",
         source: InstallSource::Flathub {
             app_id: "io.mgba.mGBA",
+        },
+    },
+    EmulatorInstallSpec {
+        id: "pcsx2",
+        name: "PCSX2",
+        console_label: "PlayStation 2",
+        source: InstallSource::ForgejoAppImage {
+            api_url: "https://api.github.com/repos/PCSX2/pcsx2/releases/latest",
+            x86_64_suffix: "-linux-appimage-x64-Qt.AppImage",
+            aarch64_suffix: "-linux-appimage-arm64-Qt.AppImage",
+        },
+    },
+    EmulatorInstallSpec {
+        id: "duckstation",
+        name: "DuckStation",
+        console_label: "PlayStation",
+        source: InstallSource::ForgejoAppImage {
+            api_url: "https://api.github.com/repos/stenzek/duckstation/releases/tags/preview",
+            x86_64_suffix: "-x64.AppImage",
+            aarch64_suffix: "-arm64.AppImage",
+        },
+    },
+    EmulatorInstallSpec {
+        id: "ppsspp",
+        name: "PPSSPP",
+        console_label: "PSP",
+        source: InstallSource::Flathub {
+            app_id: "org.ppsspp.PPSSPP",
+        },
+    },
+    EmulatorInstallSpec {
+        id: "rpcs3",
+        name: "RPCS3",
+        console_label: "PlayStation 3",
+        source: InstallSource::ForgejoAppImage {
+            api_url: "https://api.github.com/repos/RPCS3/rpcs3-binaries-linux/releases/latest",
+            x86_64_suffix: "_linux64.AppImage",
+            aarch64_suffix: "_linux_aarch64.AppImage",
+        },
+    },
+    EmulatorInstallSpec {
+        id: "shadps4",
+        name: "shadPS4",
+        console_label: "PlayStation 4",
+        source: InstallSource::Flathub {
+            app_id: "net.shadps4.shadPS4",
+        },
+    },
+    EmulatorInstallSpec {
+        id: "retroarch",
+        name: "RetroArch",
+        console_label: "Multi-System",
+        source: InstallSource::Flathub {
+            app_id: "org.libretro.RetroArch",
         },
     },
 ];
@@ -210,12 +256,10 @@ pub fn install_emulator(data_dir: &Path, def_id: &str) -> Result<DetectedEmulato
             } else {
                 x86_64_suffix
             };
-            let client = crate::http::build(
-                reqwest::blocking::Client::builder(),
-                Duration::from_secs(600),
-            )?;
+            let client = crate::http::client()?;
             let releases: serde_json::Value = client
                 .get(api_url)
+                .timeout(Duration::from_secs(600))
                 .header(reqwest::header::USER_AGENT, "raesir")
                 .send()
                 .map_err(|e| format!("Could not check {} release: {e}", spec.name))?
@@ -236,6 +280,7 @@ pub fn install_emulator(data_dir: &Path, def_id: &str) -> Result<DetectedEmulato
             let dest = dir.join(&filename);
             let mut resp = client
                 .get(&url)
+                .timeout(Duration::from_secs(600))
                 .header(reqwest::header::USER_AGENT, "raesir")
                 .send()
                 .map_err(|e| format!("Download failed for {}: {e}", spec.name))?
@@ -267,6 +312,7 @@ pub fn install_emulator(data_dir: &Path, def_id: &str) -> Result<DetectedEmulato
             }
 
             tmp.persist(&dest).map_err(|e| e.to_string())?;
+            let _ = super::setup::auto_configure_emulator(def_id);
             Ok(DetectedEmulator {
                 definition_id: def_id.into(),
                 name: def_name.into(),

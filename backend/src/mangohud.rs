@@ -601,12 +601,10 @@ pub fn install_managed(data_dir: &Path) -> Result<PathBuf, String> {
     use std::{fs, io::Cursor, time::Duration};
     use tar::Archive;
 
-    let client = crate::http::build(
-        reqwest::blocking::Client::builder(),
-        Duration::from_secs(300),
-    )?;
+    let client = crate::http::client()?;
     let release: serde_json::Value = client
         .get("https://api.github.com/repos/flightlessmango/MangoHud/releases/latest")
+        .timeout(Duration::from_secs(300))
         .header(reqwest::header::USER_AGENT, "raesir")
         .send()
         .map_err(|e| format!("Could not check MangoHud release: {e}"))?
@@ -633,6 +631,7 @@ pub fn install_managed(data_dir: &Path) -> Result<PathBuf, String> {
 
     let bytes = client
         .get(&asset_url)
+        .timeout(Duration::from_secs(300))
         .header(reqwest::header::USER_AGENT, "raesir")
         .send()
         .map_err(|e| format!("Could not download MangoHud: {e}"))?

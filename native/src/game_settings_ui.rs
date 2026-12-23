@@ -145,9 +145,7 @@ pub(crate) struct GameSettingsState {
     pub title_input: Entity<EditableTextState>,
     pub steam_id_input: Entity<EditableTextState>,
     pub cover_query: Entity<EditableTextState>,
-    pub sgdb_key_input: Entity<EditableTextState>,
     pub hltb_query: Entity<EditableTextState>,
-    pub editing_sgdb_key: bool,
     pub cover_source: Option<CoverSource>,
     pub cover_results: Vec<CoverCandidate>,
     pub cover_thumbs: HashMap<String, Arc<RenderImage>>,
@@ -284,7 +282,6 @@ impl Launcher {
             .title
             .clone()
             .unwrap_or_else(|| original.title.clone());
-        let initial_sgdb_key = self.backend.steamgriddb_api_key().unwrap_or_default();
         let hltb_entry = self.backend.cached_hltb(&game).flatten();
 
         let title_input = cx.new(|cx| EditableTextState::new(StringStorage::from(initial_title), cx));
@@ -292,8 +289,6 @@ impl Launcher {
             cx.new(|cx| EditableTextState::new(StringStorage::from(initial_steam_id), cx));
         let cover_query =
             cx.new(|cx| EditableTextState::new(StringStorage::from(effective_title.clone()), cx));
-        let sgdb_key_input =
-            cx.new(|cx| EditableTextState::new(StringStorage::from(initial_sgdb_key), cx));
         let hltb_query =
             cx.new(|cx| EditableTextState::new(StringStorage::from(effective_title), cx));
 
@@ -313,9 +308,7 @@ impl Launcher {
             title_input,
             steam_id_input,
             cover_query,
-            sgdb_key_input,
             hltb_query,
-            editing_sgdb_key: false,
             cover_source: None,
             cover_results: Vec::new(),
             cover_thumbs: HashMap::new(),
@@ -566,21 +559,12 @@ impl Launcher {
         state.cover_source = Some(source);
         state.error = None;
         state.status = None;
-        if source == CoverSource::SteamGridDb && self.backend.steamgriddb_api_key().is_none() {
-            state.editing_sgdb_key = true;
-            state.cover_results.clear();
-            state.cover_loading = false;
-            cx.notify();
-            return;
-        }
-        state.editing_sgdb_key = false;
         let query = state.cover_query.read(cx).as_str().trim().to_owned();
         let query = if query.is_empty() {
             state.store_title.clone()
         } else {
             query
         };
-        let steam_app_id = state.overrides.steam_app_id.or(state.original_steam_appid);
         let launchbox_path = state.overrides.launchbox_url.clone();
         state.cover_loading = true;
         state.cover_results.clear();
@@ -589,12 +573,7 @@ impl Launcher {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    backend.search_covers(
-                        source,
-                        &query,
-                        steam_app_id,
-                        launchbox_path.as_deref(),
-                    )
+                    backend.search_covers(source, &query, launchbox_path.as_deref())
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -622,32 +601,6 @@ impl Launcher {
             state.task = Some(task);
         }
         cx.notify();
-    }
-
-    fn save_sgdb_key_and_search(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self
-            .game_settings
-            .as_ref()
-            .map(|s| s.sgdb_key_input.read(cx).as_str().trim().to_owned())
-        else {
-            return;
-        };
-        if key.is_empty() {
-            if let Some(state) = &mut self.game_settings {
-                state.error = Some("Enter a SteamGridDB API key first.".into());
-            }
-            cx.notify();
-            return;
-        }
-        match self.backend.set_steamgriddb_api_key(Some(key)) {
-            Ok(()) => self.start_cover_search(CoverSource::SteamGridDb, cx),
-            Err(error) => {
-                if let Some(state) = &mut self.game_settings {
-                    state.error = Some(error);
-                }
-                cx.notify();
-            }
-        }
     }
 
     fn request_cover_thumb(&mut self, url: &str, cx: &mut Context<Self>) {
@@ -1023,9 +976,7 @@ impl Launcher {
             cover_source,
             cover_loading,
             cover_applying,
-            editing_sgdb_key,
             cover_query,
-            sgdb_key_input,
             results,
             thumbs,
         ) = {
@@ -1036,9 +987,7 @@ impl Launcher {
                 state.cover_source,
                 state.cover_loading,
                 state.cover_applying,
-                state.editing_sgdb_key,
                 state.cover_query.clone(),
-                state.sgdb_key_input.clone(),
                 state.cover_results.clone(),
                 state.cover_thumbs.clone(),
             )
@@ -1051,7 +1000,6 @@ impl Launcher {
             .iter()
             .find(|g| g.source.key == game_key)
             .and_then(|g| g.card_poster.clone().or_else(|| g.poster.clone()));
-        let has_sgdb_key = self.backend.steamgriddb_api_key().is_some();
 
         let body = div()
             .flex()
@@ -1098,14 +1046,6 @@ impl Launcher {
                             .flex_wrap()
                             .items_center()
                             .gap(rems(0.45))
-                            .child(
-                                action_pill("gs-cover-sgdb", "SteamGridDB", false)
-                                    .when(!cover_applying, |d| {
-                                        d.on_click(cx.listener(|this, _, _, cx| {
-                                            this.start_cover_search(CoverSource::SteamGridDb, cx);
-                                        }))
-                                    }),
-                            )
                             .child(
                                 action_pill("gs-cover-launchbox", "LaunchBox", false)
                                     .when(!cover_applying, |d| {
@@ -1156,79 +1096,36 @@ impl Launcher {
                                         .child(format!("Search {}", source.label())),
                                 )
                                 .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(rems(0.35))
-                                        .when(
-                                            source == CoverSource::SteamGridDb && has_sgdb_key,
-                                            |d| {
-                                                d.child(
-                                                    action_pill("gs-sgdb-edit-key", "API key", false)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            if let Some(state) =
-                                                                &mut this.game_settings
-                                                            {
-                                                                state.editing_sgdb_key =
-                                                                    !state.editing_sgdb_key;
-                                                            }
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                            },
-                                        )
-                                        .child(action_pill("gs-cover-hide", "Close", false).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                if let Some(state) = &mut this.game_settings {
-                                                    state.cover_source = None;
-                                                    state.cover_results.clear();
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )),
+                                    action_pill("gs-cover-hide", "Close", false).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            if let Some(state) = &mut this.game_settings {
+                                                state.cover_source = None;
+                                                state.cover_results.clear();
+                                            }
+                                            cx.notify();
+                                        }),
+                                    ),
                                 ),
                         )
-                        .when(source == CoverSource::SteamGridDb && editing_sgdb_key, |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(0.4))
-                                    .child(compact_input(
-                                        "gs-sgdb-key",
-                                        &sgdb_key_input,
-                                        "SteamGridDB API key",
-                                    ))
-                                    .child(
-                                        action_pill("gs-sgdb-save-key", "Save", true).on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.save_sgdb_key_and_search(cx);
-                                            }),
-                                        ),
-                                    ),
-                            )
-                        })
-                        .when(!(source == CoverSource::SteamGridDb && editing_sgdb_key), |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(0.4))
-                                    .child(compact_input(
-                                        "gs-cover-search-input",
-                                        &cover_query,
-                                        "Game title",
-                                    ))
-                                    .child(
-                                        action_pill("gs-cover-search-go", "Search", false)
-                                            .when(!cover_loading, |d| {
-                                                d.on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.start_cover_search(source, cx);
-                                                }))
-                                            }),
-                                    ),
-                            )
-                        })
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.4))
+                                .child(compact_input(
+                                    "gs-cover-search-input",
+                                    &cover_query,
+                                    "Game title",
+                                ))
+                                .child(
+                                    action_pill("gs-cover-search-go", "Search", false)
+                                        .when(!cover_loading, |d| {
+                                            d.on_click(cx.listener(move |this, _, _, cx| {
+                                                this.start_cover_search(source, cx);
+                                            }))
+                                        }),
+                                ),
+                        )
                         .when(cover_loading || cover_applying, |d| {
                             d.child(
                                 div()

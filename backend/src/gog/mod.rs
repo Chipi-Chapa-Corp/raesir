@@ -306,11 +306,8 @@ pub fn galaxy_login(
     }))
 }
 
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    crate::http::build(
-        reqwest::blocking::Client::builder(),
-        Duration::from_secs(30),
-    )
+fn http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    crate::http::client()
 }
 
 fn api_get_json(client: &reqwest::blocking::Client, url: &str, token: &str) -> Result<Value, String> {

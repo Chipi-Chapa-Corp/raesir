@@ -43,7 +43,7 @@ pub fn scan(scan: &mut Scan<'_>) {
                         let mut excluded =
                             catalog::entry("epic", id, id, vec![], &epic::key(&path));
                         excluded.is_game = Some(false);
-                        catalog::merge(&mut scan.games, excluded);
+                        scan.merge(excluded);
                         continue;
                     }
                     if let Some(game) = scan
@@ -74,7 +74,7 @@ pub fn scan(scan: &mut Scan<'_>) {
                         game.in_library = true;
                         game.client = "Heroic".into();
                         catalog::add_os(&mut game.client_os, home.os);
-                        catalog::merge(&mut scan.games, game);
+                        scan.merge(game);
                     }
                 }
             }

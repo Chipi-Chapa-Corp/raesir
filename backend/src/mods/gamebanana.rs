@@ -411,24 +411,27 @@ impl Manager {
         if crate::http::network_disabled() {
             return Err("Mod networking is disabled".into());
         }
-        let client = reqwest::blocking::Client::builder()
-            .user_agent(crate::http::USER_AGENT)
-            .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                if attempt.previous().len() < 5
-                    && attempt.url().scheme() == "https"
-                    && attempt.url().host_str().is_some_and(|host| {
-                        host == "gamebanana.com" || host.ends_with(".gamebanana.com")
-                    })
-                {
-                    attempt.follow()
-                } else {
-                    attempt.error("Unexpected GameBanana download redirect")
-                }
-            }))
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(300))
-            .build()
-            .map_err(|error| error.to_string())?;
+        static DOWNLOAD_CLIENT: crate::http::Shared = std::sync::LazyLock::new(|| {
+            reqwest::blocking::Client::builder()
+                .user_agent(crate::http::USER_AGENT)
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    if attempt.previous().len() < 5
+                        && attempt.url().scheme() == "https"
+                        && attempt.url().host_str().is_some_and(|host| {
+                            host == "gamebanana.com" || host.ends_with(".gamebanana.com")
+                        })
+                    {
+                        attempt.follow()
+                    } else {
+                        attempt.error("Unexpected GameBanana download redirect")
+                    }
+                }))
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(300))
+                .build()
+                .map_err(|error| error.to_string())
+        });
+        let client = crate::http::shared(&DOWNLOAD_CLIENT)?;
         let mut response = client
             .get(format!("{SITE}/dl/{file}"))
             .send()

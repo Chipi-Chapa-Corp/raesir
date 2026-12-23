@@ -214,12 +214,9 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 pub fn download_pinned_bytes(url: &str, expected_sha256: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let client = crate::http::build(
-        reqwest::blocking::Client::builder(),
-        Duration::from_secs(90),
-    )?;
-    let response = client
+    let response = crate::http::client()?
         .get(url)
+        .timeout(Duration::from_secs(90))
         .send()
         .map_err(|e| format!("Failed to download {url}: {e}"))?
         .error_for_status()

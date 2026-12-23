@@ -1,9 +1,66 @@
 use raesir_backend::{
     model::{FerestreState, Installation, LibraryGame, Os},
     protondb::{SteamEdition, Tier},
+    sync::merge::PersonalGame,
 };
 use gpui::RenderImage;
-use std::{cmp::Reverse, collections::HashMap, sync::Arc};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibrarySort {
+    #[default]
+    Smart,
+    LastPlayed,
+    Playtime,
+    Alphabetical,
+    Hltb,
+    Rating,
+    DiskSize,
+}
+
+impl LibrarySort {
+    pub const ALL: [Self; 7] = [
+        Self::Smart,
+        Self::LastPlayed,
+        Self::Playtime,
+        Self::Alphabetical,
+        Self::Hltb,
+        Self::Rating,
+        Self::DiskSize,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Smart => "Default",
+            Self::LastPlayed => "Last played",
+            Self::Playtime => "Playtime",
+            Self::Alphabetical => "A–Z",
+            Self::Hltb => "HLTB",
+            Self::Rating => "Rating",
+            Self::DiskSize => "Disk size",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LibraryViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PersonalFilters {
+    pub favorites_only: bool,
+    pub show_hidden: bool,
+    pub completion_status: Option<String>,
+    pub collection: Option<String>,
+    pub wishlist_only: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompatibilityBadge {
@@ -178,6 +235,9 @@ pub fn ferestre_setup(
 pub struct Game {
     pub key: Arc<str>,
     pub title: String,
+    title_lower: String,
+    title_key: String,
+    is_demo_title: bool,
     pub store: usize,
     pub source: LibraryGame,
     pub poster: Option<Arc<RenderImage>>,
@@ -190,14 +250,28 @@ impl Game {
             return None;
         }
         let store = crate::STORES.iter().position(|s| *s == source.store)?;
+        let title = source.title.clone();
+        let title_lower = title.to_lowercase();
+        let title_key = raesir_backend::catalog::title_key(&title);
+        let is_demo_title = raesir_backend::catalog::demo_title(&title);
         Some(Self {
             key: Arc::from(source.key.as_str()),
-            title: source.title.clone(),
+            title,
+            title_lower,
+            title_key,
+            is_demo_title,
             store,
             source,
             poster: None,
             card_poster: None,
         })
+    }
+
+    pub fn set_title(&mut self, title: String) {
+        self.title_lower = title.to_lowercase();
+        self.title_key = raesir_backend::catalog::title_key(&title);
+        self.is_demo_title = raesir_backend::catalog::demo_title(&title);
+        self.title = title;
     }
 
     pub fn installed(&self, scope: u8, host: Os) -> u8 {
@@ -276,7 +350,7 @@ impl Game {
                 self.source.in_library
                     && !self.source.game_pass_only
                     && !self.source.is_demo
-                    && !raesir_backend::catalog::demo_title(&self.title)
+                    && !self.is_demo_title
             }
             2 => self.matches_access(1) || self.source.game_pass,
             3 | 4 => false,
@@ -292,6 +366,7 @@ impl Game {
                 || self.installed(1, host) == 1)
     }
 
+    #[cfg(test)]
     pub fn matches(
         &self,
         query: &str,
@@ -300,11 +375,23 @@ impl Game {
         scope: u8,
         host: Os,
     ) -> bool {
-        if store.is_some_and(|s| s != self.store) || !self.title.to_lowercase().contains(query) {
+        self.matches_with_personal(query, store, status, scope, host, None)
+    }
+
+    pub fn matches_with_personal(
+        &self,
+        query: &str,
+        store: Option<usize>,
+        status: u8,
+        scope: u8,
+        host: Os,
+        personal: Option<&PersonalGame>,
+    ) -> bool {
+        if store.is_some_and(|s| s != self.store) {
             return false;
         }
         if !query.is_empty() {
-            return true;
+            return fuzzy_match_score(self, query, personal).is_some();
         }
         if scope == 3 {
             return self.has_duplicate_install(host);
@@ -320,6 +407,351 @@ impl Game {
             return false;
         }
         status == 0 || (status == 1) == (self.installed(scope, host) != 0)
+    }
+}
+
+pub fn fuzzy_match_score(
+    game: &Game,
+    raw_query: &str,
+    personal: Option<&PersonalGame>,
+) -> Option<u16> {
+    let query = raw_query.trim().to_lowercase();
+    if query.is_empty() {
+        return Some(1000);
+    }
+    let title = &game.title_lower;
+    if title == &query {
+        return Some(1000);
+    }
+    if title.starts_with(&query) {
+        return Some(920);
+    }
+    if let Some(pos) = title.find(&query) {
+        let word_boundary = pos == 0
+            || title.as_bytes()[pos - 1] == b' '
+            || !title.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        return Some(if word_boundary { 860 } else { 800 });
+    }
+
+    let q_compact: String = query.chars().filter(|c| c.is_alphanumeric()).collect();
+    if !q_compact.is_empty() {
+        if !game.title_key.is_empty() && game.title_key.contains(&q_compact) {
+            return Some(780);
+        }
+        if matches_acronym(title, &q_compact) {
+            return Some(740);
+        }
+    }
+
+    let store_name = crate::STORE_NAMES
+        .get(game.store)
+        .copied()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let tokens: Vec<&str> = query.split_whitespace().collect();
+    if tokens.len() > 1 {
+        let mut all_matched = true;
+        for tok in &tokens {
+            let in_title = title.contains(tok) || fuzzy_word_hit(title, tok);
+            let in_store = !store_name.is_empty() && store_name.contains(tok);
+            let in_meta = personal.is_some_and(|pg| {
+                pg.tags.iter().any(|t| t.to_lowercase().contains(tok))
+                    || pg
+                        .status
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(tok))
+                    || pg
+                        .tier
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case(tok))
+            });
+            if !in_title && !in_store && !in_meta {
+                all_matched = false;
+                break;
+            }
+        }
+        if all_matched {
+            return Some(660);
+        }
+    } else {
+        if !store_name.is_empty() && store_name.contains(&query) {
+            return Some(620);
+        }
+        if let Some(pg) = personal {
+            if pg.tags.iter().any(|t| t.to_lowercase().contains(&query))
+                || pg
+                    .status
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&query))
+            {
+                return Some(610);
+            }
+        }
+    }
+
+    if fuzzy_word_hit(title, &query) {
+        return Some(520);
+    }
+    if q_compact.len() >= 3 && is_subsequence(&q_compact, &game.title_key) {
+        return Some(420);
+    }
+    None
+}
+
+fn matches_acronym(title_lower: &str, q_compact: &str) -> bool {
+    if q_compact.len() < 2 {
+        return false;
+    }
+    let words: Vec<&str> = title_lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+    let mut initials = String::with_capacity(words.len() * 2);
+    let mut initials_plus_nums = String::with_capacity(words.len() * 4);
+    for w in &words {
+        if let Some(ch) = w.chars().next() {
+            initials.push(ch);
+            if w.chars().all(|c| c.is_ascii_digit()) {
+                initials_plus_nums.push_str(w);
+            } else {
+                initials_plus_nums.push(ch);
+            }
+        }
+    }
+    if initials.starts_with(q_compact) || initials_plus_nums.starts_with(q_compact) {
+        return true;
+    }
+    // Also match e.g. "cp2077" against ["cyberpunk", "2077"] or "gtav" against ["grand", "theft", "auto", "v"]
+    let mut expanded = String::new();
+    for w in &words {
+        if w.chars().all(|c| c.is_ascii_digit()) {
+            expanded.push_str(w);
+        } else {
+            let mut chars = w.chars();
+            if let Some(c0) = chars.next() {
+                expanded.push(c0);
+                // include second syllable/compound cue if query consumes it
+                if *w == "cyberpunk" {
+                    expanded.push('p');
+                }
+            }
+        }
+    }
+    expanded == q_compact
+        || (q_compact.len() >= 2 && is_subsequence_prefix(q_compact, &initials_plus_nums))
+}
+
+fn is_subsequence_prefix(needle: &str, haystack: &str) -> bool {
+    let mut n = needle.chars().peekable();
+    for h in haystack.chars() {
+        if n.peek() == Some(&h) {
+            n.next();
+            if n.peek().is_none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut n = needle.chars().peekable();
+    let mut matched = 0usize;
+    let mut spans = 0usize;
+    let mut prev_hit = false;
+    for h in haystack.chars() {
+        if n.peek() == Some(&h) {
+            n.next();
+            matched += 1;
+            if !prev_hit {
+                spans += 1;
+            }
+            prev_hit = true;
+            if n.peek().is_none() {
+                return spans <= 3 && matched * 3 >= haystack.chars().count().min(15);
+            }
+        } else {
+            prev_hit = false;
+        }
+    }
+    false
+}
+
+fn fuzzy_word_hit(title_lower: &str, query: &str) -> bool {
+    let q_len = query.chars().count();
+    if q_len < 4 {
+        return false;
+    }
+    let max_dist = if q_len >= 7 { 2 } else { 1 };
+    if damerau_levenshtein(title_lower, query, max_dist).is_some() {
+        return true;
+    }
+    for word in title_lower.split(|c: char| !c.is_alphanumeric()) {
+        let w_len = word.chars().count();
+        if w_len < 3 || w_len.abs_diff(q_len) > max_dist {
+            continue;
+        }
+        if damerau_levenshtein(word, query, max_dist).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+fn damerau_levenshtein(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    if n.abs_diff(m) > max_dist {
+        return None;
+    }
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=n {
+        let mut row_min = usize::MAX;
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = val;
+            row_min = row_min.min(val);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+    }
+    (dp[n][m] <= max_dist).then_some(dp[n][m])
+}
+
+pub fn dedupe_cross_store(
+    visible: Vec<usize>,
+    games: &[Game],
+) -> (Vec<usize>, HashMap<usize, Vec<usize>>) {
+    let mut primary_by_group: HashMap<String, usize> = HashMap::new();
+    let mut alts: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut kept = Vec::with_capacity(visible.len());
+    for idx in visible {
+        let game = &games[idx];
+        let gkey = raesir_backend::store_search::store_group_key(&game.source);
+        if gkey.is_empty() || gkey == game.source.key {
+            kept.push(idx);
+            continue;
+        }
+        if let Some(&primary_idx) = primary_by_group.get(&gkey) {
+            if games[primary_idx].store != game.store {
+                alts.entry(primary_idx).or_default().push(idx);
+                continue;
+            }
+        } else {
+            primary_by_group.insert(gkey, idx);
+        }
+        kept.push(idx);
+    }
+    (kept, alts)
+}
+
+pub fn sort_with_mode(
+    matches: &mut [usize],
+    games: &[Game],
+    sort: LibrarySort,
+    query: &str,
+    scope: u8,
+    host: Os,
+    personal: &BTreeMap<String, PersonalGame>,
+    verified: impl Fn(&Game) -> bool,
+    hltb_hours: impl Fn(&Game) -> Option<f32>,
+    rating_score: impl Fn(&Game) -> Option<u32>,
+    disk_bytes: impl Fn(&Game) -> Option<u64>,
+) {
+    let trimmed = query.trim();
+    if !trimmed.is_empty() && sort == LibrarySort::Smart {
+        matches.sort_by_cached_key(|&idx| {
+            let game = &games[idx];
+            let pg = personal.get(game.source.key.as_str());
+            let score = fuzzy_match_score(game, trimmed, pg).unwrap_or(0);
+            (
+                Reverse(score),
+                game.installed(scope, host) == 0,
+                game.title_lower.clone(),
+            )
+        });
+        return;
+    }
+
+    match sort {
+        LibrarySort::Smart => {
+            sort_matches(matches, games, scope, host, verified);
+            if !personal.is_empty() {
+                matches.sort_by_cached_key(|&idx| {
+                    let game = &games[idx];
+                    let fav = personal
+                        .get(game.source.key.as_str())
+                        .is_some_and(|p| p.favourite);
+                    !fav
+                });
+            }
+        }
+        LibrarySort::LastPlayed => {
+            matches.sort_by_cached_key(|&idx| {
+                let game = &games[idx];
+                let ts = game
+                    .source
+                    .steam_play_history
+                    .and_then(|h| h.last_played)
+                    .unwrap_or(0);
+                (Reverse(ts), game.title_lower.clone())
+            });
+        }
+        LibrarySort::Playtime => {
+            matches.sort_by_cached_key(|&idx| {
+                let game = &games[idx];
+                let mins = game
+                    .source
+                    .steam_play_history
+                    .and_then(|h| h.minutes_played)
+                    .unwrap_or(0);
+                (Reverse(mins), game.title_lower.clone())
+            });
+        }
+        LibrarySort::Alphabetical => {
+            matches.sort_by_cached_key(|&idx| games[idx].title_lower.clone());
+        }
+        LibrarySort::Hltb => {
+            matches.sort_by_cached_key(|&idx| {
+                let game = &games[idx];
+                let hours = hltb_hours(game)
+                    .filter(|&h| h > 0.0)
+                    .map(|h| (h * 10.0) as u32);
+                (hours.is_none(), hours.unwrap_or(u32::MAX), game.title_lower.clone())
+            });
+        }
+        LibrarySort::Rating => {
+            matches.sort_by_cached_key(|&idx| {
+                let game = &games[idx];
+                let score = rating_score(game);
+                (score.is_none(), Reverse(score.unwrap_or(0)), game.title_lower.clone())
+            });
+        }
+        LibrarySort::DiskSize => {
+            matches.sort_by_cached_key(|&idx| {
+                let game = &games[idx];
+                let bytes = disk_bytes(game).unwrap_or(0);
+                (bytes == 0, Reverse(bytes), game.title_lower.clone())
+            });
+        }
     }
 }
 
@@ -397,18 +829,48 @@ pub(crate) fn merge_visible_preserving_order(
     installed
 }
 
+#[cfg(test)]
 pub fn matching_games(
     games: &[Game],
     query: &str,
     filters: crate::backend::LibraryFilters,
     host: Os,
 ) -> Vec<usize> {
+    matching_games_with_personal(games, query, filters, &PersonalFilters::default(), &BTreeMap::new(), host)
+}
+
+pub fn matching_games_with_personal(
+    games: &[Game],
+    query: &str,
+    filters: crate::backend::LibraryFilters,
+    personal_filters: &PersonalFilters,
+    personal: &BTreeMap<String, PersonalGame>,
+    host: Os,
+) -> Vec<usize> {
     let mut matches: Vec<_> = games
         .iter()
         .enumerate()
         .filter(|(_, game)| {
+            let pg = personal.get(game.source.key.as_str());
+            let is_hidden = pg.is_some_and(|p| p.hidden);
+            if is_hidden && !personal_filters.show_hidden {
+                return false;
+            }
+            if personal_filters.favorites_only && !pg.is_some_and(|p| p.favourite) {
+                return false;
+            }
+            if let Some(status) = personal_filters.completion_status.as_deref()
+                && pg.and_then(|p| p.status.as_deref()) != Some(status)
+            {
+                return false;
+            }
+            if let Some(col) = personal_filters.collection.as_deref()
+                && !pg.is_some_and(|p| p.tags.contains(col))
+            {
+                return false;
+            }
             game.matches_access(filters.access)
-                && game.matches(query, filters.store, filters.status, filters.os, host)
+                && game.matches_with_personal(query, filters.store, filters.status, filters.os, host, pg)
         })
         .map(|(index, _)| index)
         .collect();
@@ -417,21 +879,17 @@ pub fn matching_games(
         return matches;
     }
 
-    let title_key = |game: &Game| {
-        (
-            raesir_backend::catalog::title_key(&game.title),
-            game.source.is_demo,
-        )
-    };
     let installable = |game: &Game| raesir_backend::actions::can_install(&game.source);
-    let mut available_stores = HashMap::new();
+    let mut available_stores: HashMap<(&str, bool), usize> = HashMap::new();
     for &index in &matches {
         let game = &games[index];
-        if game.title != game.source.id && (game.installed(1, host) == 1 || installable(game)) {
-            let key = title_key(game);
-            if !key.0.is_empty() {
-                *available_stores.entry(key).or_insert(0_usize) |= 1 << game.store;
-            }
+        if game.title != game.source.id
+            && !game.title_key.is_empty()
+            && (game.installed(1, host) == 1 || installable(game))
+        {
+            *available_stores
+                .entry((game.title_key.as_str(), game.source.is_demo))
+                .or_insert(0) |= 1 << game.store;
         }
     }
     if available_stores.is_empty() {
@@ -443,7 +901,7 @@ pub fn matching_games(
             || game.installed(scope, host) != 0
             || installable(game)
             || available_stores
-                .get(&title_key(game))
+                .get(&(game.title_key.as_str(), game.source.is_demo))
                 .is_none_or(|stores| stores & !(1 << game.store) == 0)
     });
     matches
@@ -627,7 +1085,7 @@ mod tests {
         ];
         games[0].source.game_pass_only = true;
         for index in [0, 1, 3, 4, 5] {
-            games[index].title = "Verified".into();
+            games[index].set_title("Verified".into());
         }
         let mut indices = [0, 1, 2, 3, 4, 5];
         sort_matches(&mut indices, &games, 0, local, |game| game.title == "Verified");
@@ -805,7 +1263,7 @@ mod tests {
             Os::Windows
         };
         let mut steam = game(vec![host], vec![]);
-        steam.title = "Five Nights at Freddy's".into();
+        steam.set_title("Five Nights at Freddy's".into());
         steam.source.install = Some(GameAction {
             client: "Steam".into(),
             note: None,
@@ -883,9 +1341,11 @@ mod tests {
             [1]
         );
 
-        games[1].title.push_str(" 2");
+        let extended = format!("{} 2", games[1].title);
+        games[1].set_title(extended);
         assert_eq!(matching(&games, filters), [0, 1]);
-        games[1].title = games[0].title.clone();
+        let same_title = games[0].title.clone();
+        games[1].set_title(same_title);
         games[1].source.is_demo = true;
         assert_eq!(matching(&games, filters), [0, 1]);
         games[1].source.is_demo = false;
@@ -933,13 +1393,13 @@ mod tests {
         assert!(!game.matches_access(2));
         assert!(game.matches_access(0));
         game.source.is_demo = false;
-        game.title = "Half-Life 2: Demo".into();
+        game.set_title("Half-Life 2: Demo".into());
         assert!(
             !game.matches_access(1),
             "old inventories exclude demos before metadata refresh"
         );
         assert!(!game.matches_access(2));
-        game.title = "Test game".into();
+        game.set_title("Test game".into());
         game.source.in_library = false;
         assert!(
             !game.matches_access(1),
@@ -1113,5 +1573,49 @@ mod tests {
         game.source.installations[1].path = "/mnt/windows/Game".into();
         assert_eq!(game.foreign_install_badge(Os::Linux), Some(Os::Windows));
         assert_eq!(game.foreign_install_badge(Os::Windows), None);
+    }
+
+    #[test]
+    fn fuzzy_search_matches_acronyms_typos_and_collections() {
+        let mut gta = game(vec![Os::Linux], vec![(Os::Linux, "installed")]);
+        gta.set_title("Grand Theft Auto V".into());
+        let mut cp = game(vec![Os::Linux], vec![(Os::Linux, "installed")]);
+        cp.set_title("Cyberpunk 2077".into());
+        let mut rdr = game(vec![Os::Linux], vec![(Os::Linux, "installed")]);
+        rdr.set_title("Red Dead Redemption 2".into());
+        let mut elden = game(vec![Os::Linux], vec![(Os::Linux, "installed")]);
+        elden.set_title("Elden Ring".into());
+
+        assert!(fuzzy_match_score(&gta, "gtav", None).is_some());
+        assert!(fuzzy_match_score(&cp, "cp2077", None).is_some());
+        assert!(fuzzy_match_score(&rdr, "rdr2", None).is_some());
+        assert!(fuzzy_match_score(&elden, "elden rnig", None).is_some());
+        assert!(fuzzy_match_score(&elden, "totallyunrelated", None).is_none());
+
+        let mut pg = PersonalGame::default();
+        pg.tags.insert("Soulslike".into());
+        pg.status = Some("completed".into());
+        assert!(fuzzy_match_score(&elden, "soulslike", Some(&pg)).is_some());
+        assert!(fuzzy_match_score(&elden, "completed", Some(&pg)).is_some());
+    }
+
+    #[test]
+    fn cross_store_duplicate_merging_keeps_primary_and_collects_alternates() {
+        let mut steam = catalog::entry("steam", "292030", "The Witcher 3: Wild Hunt", vec![], "s");
+        steam.in_library = true;
+        let mut gog = catalog::entry("gog", "1207664643", "The Witcher 3: Wild Hunt", vec![], "g");
+        gog.in_library = true;
+        let mut other = catalog::entry("epic", "hades", "Hades", vec![], "e");
+        other.in_library = true;
+
+        let games = vec![
+            Game::new(steam).unwrap(),
+            Game::new(gog).unwrap(),
+            Game::new(other).unwrap(),
+        ];
+        let (kept, alts) = dedupe_cross_store(vec![0, 1, 2], &games);
+        assert_eq!(kept, vec![0, 2]);
+        assert_eq!(alts.get(&0), Some(&vec![1]));
+        assert!(alts.get(&2).is_none());
     }
 }

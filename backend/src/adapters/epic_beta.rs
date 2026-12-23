@@ -156,7 +156,7 @@ fn read_library(
         if meta.is_some_and(|m| !epic::is_game(m)) {
             let mut excluded = catalog::entry("epic_v2", id, id, vec![], &source);
             excluded.is_game = Some(false);
-            catalog::merge(&mut scan.games, excluded);
+            scan.merge(excluded);
             continue;
         }
         let title = meta.and_then(|m| text(m, "title")).unwrap_or(id);
@@ -181,7 +181,7 @@ fn read_library(
             game.install = Some(action.clone());
             game.library = Some(action);
         }
-        catalog::merge(&mut scan.games, game);
+        scan.merge(game);
     }
     Ok(())
 }
@@ -240,7 +240,7 @@ fn read_installations(
         if meta.is_some_and(|m| !epic::is_game(m)) {
             let mut excluded = catalog::entry("epic_v2", id, id, vec![], &source);
             excluded.is_game = Some(false);
-            catalog::merge(&mut scan.games, excluded);
+            scan.merge(excluded);
             continue;
         }
         let title = meta
@@ -277,7 +277,7 @@ fn read_installations(
             let lib_uri = format!("com.epicgames.launcher://apps/{app}?action=installer");
             game.library = Some(epic_v2::action_for_uri(&lib_uri, custom_path));
         }
-        catalog::merge(&mut scan.games, game);
+        scan.merge(game);
     }
     Ok(())
 }

@@ -52,6 +52,19 @@ pub fn credentials() -> Result<&'static Client, String> {
     shared(&CLIENT)
 }
 
+/// Loopback client with proxy disabled and redirects forbidden.
+pub fn local() -> Result<&'static Client, String> {
+    static CLIENT: Shared = LazyLock::new(|| {
+        Client::builder()
+            .no_proxy()
+            .timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|e| e.to_string())
+    });
+    shared(&CLIENT)
+}
+
 /// Tests and offline runs set `RAESIR_DISABLE_NETWORK` to forbid requests.
 pub fn network_disabled() -> bool {
     std::env::var_os("RAESIR_DISABLE_NETWORK").is_some()

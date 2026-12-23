@@ -1,7 +1,7 @@
 use crate::icons::icon;
-use crate::library::CompatibilityBadge;
+use crate::library::{CompatibilityBadge, LibrarySort, LibraryViewMode, PersonalFilters};
 use crate::theme;
-use crate::{Launcher, STORE_NAMES, STORES};
+use crate::{Launcher, STORE_NAMES};
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, text_input};
 use std::{cell::Cell, rc::Rc};
@@ -16,10 +16,15 @@ pub struct HeaderState {
     pub verification: Option<CompatibilityBadge>,
     pub show_verification: bool,
     pub show_drives: bool,
+    pub sort: LibrarySort,
+    pub view_mode: LibraryViewMode,
+    pub personal: PersonalFilters,
     pub query: String,
     pub menu: bool,
     pub filters_open: bool,
     pub stats_open: bool,
+    pub tierlist_open: bool,
+    pub what_to_play_open: bool,
     pub friends_open: bool,
     pub friends_online: Option<usize>,
     pub friends_attention: u32,
@@ -35,7 +40,7 @@ pub struct HeaderState {
 
 const BAR_TOP: f32 = 0.7;
 const BAR_MARGIN: f32 = 1.1;
-const BAR_HEIGHT: f32 = 2.9;
+pub(crate) const BAR_HEIGHT: f32 = 2.9;
 const PILL_PADDING: f32 = 0.25;
 const BUTTON_GAP: f32 = 0.15;
 pub(crate) const BUTTON_WIDTH: f32 = 2.25;
@@ -103,16 +108,40 @@ impl HeaderState {
         {
             active.push(*label);
         }
+        if self.personal.favorites_only {
+            active.push("Favorites");
+        }
+        if self.personal.show_hidden {
+            active.push("Hidden");
+        }
+        if self.personal.completion_status.is_some() {
+            active.push("Status");
+        }
+        if self.personal.collection.is_some() {
+            active.push("Collection");
+        }
+        if self.personal.wishlist_only {
+            active.push("Wishlist");
+        }
+        if self.sort != LibrarySort::Smart {
+            active.push(self.sort.label());
+        }
         active
     }
 
     fn layout(&self) -> HeaderLayout {
         let inner = self.viewport / self.zoom - 2. * BAR_MARGIN;
-        let show_stores = self.show_stores();
+        let has_active_filters = !self.active_extra_filters().is_empty();
         let left_buttons = ACCESS_CHOICES.len();
         let add_pill = pill_width(1);
         let left_primary = pill_width(left_buttons) + PILL_GAP + add_pill;
-        let actions = pill_width(2) + PILL_GAP + pill_width(3) + PILL_GAP + pill_width(3);
+        let tools_pill_buttons = 4;
+        let filter_pill_buttons = 4 + usize::from(has_active_filters);
+        let actions = pill_width(tools_pill_buttons)
+            + PILL_GAP
+            + pill_width(filter_pill_buttons)
+            + PILL_GAP
+            + pill_width(3);
         let queue_width = self.downloads.as_ref().map_or(0., |label| {
             PILL_GAP
                 + if label.is_empty() {
@@ -122,38 +151,7 @@ impl HeaderState {
                 }
         });
 
-        let extra_stores = if show_stores {
-            pill_width(self.visible_stores.len() + 1) + PILL_GAP
-        } else {
-            0.
-        };
-        let extra_verification = if self.show_verification {
-            pill_width(CompatibilityBadge::ALL.len() + 1) + PILL_GAP
-        } else {
-            0.
-        };
-        let extra_installation = pill_width(STATUS_CHOICES.len());
-        let extra_drives = if self.show_drives {
-            PILL_GAP + pill_width(OS_CHOICES.len())
-        } else {
-            0.
-        };
-        let extra_reset = if self.active_extra_filters().is_empty() {
-            0.
-        } else {
-            PILL_GAP + pill_width(1)
-        };
-        let extra_row_width =
-            extra_stores + extra_verification + extra_installation + extra_drives + extra_reset;
-
         let search_gap = 0.8;
-        let rows = if !self.filters_open {
-            1
-        } else if inner >= extra_row_width {
-            2
-        } else {
-            3
-        };
         let controls = left_primary + actions + queue_width;
         let (search_width, top_button_width, top_gap, search_gap, queue_icon_only) =
             if inner >= controls + 2. * search_gap + 7. {
@@ -169,11 +167,13 @@ impl HeaderState {
                 };
                 let actions = actions - PILL_GAP + gap + queue_icon;
                 let available = inner - left_primary - actions - 2. * gap - 7.;
-                let delta = (available / (left_buttons + 8).max(1) as f32).min(0.);
+                let total_buttons =
+                    left_buttons + 1 + tools_pill_buttons + filter_pill_buttons + 3;
+                let delta = (available / total_buttons.max(1) as f32).min(0.);
                 (7. + available.max(0.), BUTTON_WIDTH + delta, gap, gap, true)
             };
         HeaderLayout {
-            rows,
+            rows: 1,
             search_width: search_width.min(MAX_SEARCH_WIDTH),
             search_gap,
             top_button_width,
@@ -183,7 +183,7 @@ impl HeaderState {
     }
 
     pub fn bottom(&self) -> f32 {
-        BAR_TOP + BAR_HEIGHT + f32::from(self.layout().rows - 1) * (pill_width(1) + ROW_GAP)
+        BAR_TOP + BAR_HEIGHT
     }
 }
 
@@ -191,6 +191,7 @@ pub struct Header {
     pub state: HeaderState,
     pub owner: WeakEntity<Launcher>,
     pub downloads_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    pub filters_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub settings_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     pub search: Entity<EditableTextState>,
     pub _focus_subscriptions: [Subscription; 2],
@@ -471,36 +472,6 @@ impl Header {
         })
     }
 
-    fn stores(&self, width: f32) -> Div {
-        let all = self.ring(
-            crate::desktop_pad::HeaderTarget::AllStores,
-            button_tooltip(
-                sized_button("all-stores", "all", self.state.store.is_none(), width),
-                "All platforms",
-            ),
-        )
-        .on_click(self.listener(|this, _, _, cx| {
-            this.store = None;
-            this.filter(cx);
-        }));
-        pill()
-            .child(all)
-            .children(self.state.visible_stores.iter().copied().map(|i| {
-                let name = STORES[i];
-                self.ring(
-                    crate::desktop_pad::HeaderTarget::Store(i),
-                    button_tooltip(
-                        sized_button(("store", i), name, self.state.store == Some(i), width),
-                        STORE_NAMES[i],
-                    ),
-                )
-                .on_click(self.listener(move |this, _, _, cx| {
-                    this.store = Some(i);
-                    this.filter(cx);
-                }))
-            }))
-    }
-
     fn filter_toggle_button(&self, width: f32) -> Stateful<Div> {
         let active = self.state.active_extra_filters();
         let has_active = !active.is_empty();
@@ -509,13 +480,17 @@ impl Header {
         } else if self.state.filters_open {
             "Hide filters".to_owned()
         } else {
-            "Filters".to_owned()
+            "Filters & Sort".to_owned()
         };
+        let bounds = self.filters_bounds.clone();
         self.ring(
             crate::desktop_pad::HeaderTarget::Filters,
             button_tooltip(
                 sized_button("header-filters", "filters", self.state.filters_open, width)
                     .relative()
+                    .on_prepaint(move |paint, _, _| {
+                        bounds.set(paint.bounds);
+                    })
                     .when(has_active && !self.state.filters_open, |d| {
                         d.child(
                             div()
@@ -536,21 +511,17 @@ impl Header {
         }))
     }
 
-    fn reset_filters_pill(&self) -> Div {
-        pill().child(
+    fn reset_filters_button(&self, width: f32) -> Stateful<Div> {
+        self.ring(
+            crate::desktop_pad::HeaderTarget::ClearFilters,
             button_tooltip(
-                sized_button(
-                    "header-filters-reset",
-                    "edit-clear-symbolic",
-                    false,
-                    BUTTON_WIDTH,
-                ),
+                sized_button("header-filters-reset", "edit-clear-symbolic", false, width),
                 "Clear filters",
-            )
-            .on_click(self.listener(|this, _, _, cx| {
-                this.reset_extra_filters(cx);
-            })),
+            ),
         )
+        .on_click(self.listener(|this, _, _, cx| {
+            this.reset_extra_filters(cx);
+        }))
     }
 
     fn access(&self) -> Div {
@@ -568,98 +539,11 @@ impl Header {
                         this.previous_status = None;
                     } else if i == 1
                         && this.os == 0
-                        && this.store.is_some_and(|store| STORES[store] == "xbox")
+                        && this.store.is_some_and(|store| crate::STORES[store] == "xbox")
                     {
                         this.status = 0;
                     }
                     this.filter(cx);
-                }),
-            )
-        }))
-    }
-
-    fn installation(&self) -> Div {
-        let locked = self.state.os != 0;
-        pill()
-            .when(locked, |d| d.opacity(0.45))
-            .children(STATUS_CHOICES.into_iter().enumerate().map(|(i, (icon_name, label))| {
-                let selected = self.state.status == i as u8;
-                if locked {
-                    button_tooltip(
-                        button_shell(("status", i), selected)
-                            .w(rems(BUTTON_WIDTH))
-                            .cursor_default()
-                            .child(
-                                icon(icon_name)
-                                    .max_w(rems(BUTTON_WIDTH - 0.1))
-                                    .max_h(rems(BUTTON_WIDTH - 0.1)),
-                            ),
-                        label,
-                    )
-                } else {
-                    self.ring(
-                        crate::desktop_pad::HeaderTarget::Status(i as u8),
-                        filter_button(("status", i), icon_name, selected, label),
-                    )
-                    .on_click(self.listener(move |this, _, _, cx| {
-                        this.status = i as u8;
-                        this.filter(cx);
-                    }))
-                }
-            }))
-    }
-
-    fn verification(&self) -> Div {
-        self.verification_sized(BUTTON_WIDTH)
-    }
-
-    fn verification_sized(&self, width: f32) -> Div {
-        pill()
-            .child(
-                self.ring(
-                    crate::desktop_pad::HeaderTarget::AllVerification,
-                    button_tooltip(
-                        sized_button(
-                            "all-verification",
-                            "all",
-                            self.state.verification.is_none(),
-                            width,
-                        ),
-                        "All compatibility ratings",
-                    ),
-                )
-                .on_click(self.listener(|this, _, _, cx| {
-                    this.verification = None;
-                    this.filter(cx);
-                })),
-            )
-            .children(CompatibilityBadge::ALL.into_iter().map(|badge| {
-                self.ring(
-                    crate::desktop_pad::HeaderTarget::Verification(badge),
-                    button_tooltip(
-                        button_shell(badge.key(), self.state.verification == Some(badge))
-                            .w(rems(width))
-                            .hover(|s| s.bg(rgba(0xffffff29)))
-                            .child(badge.icon()),
-                        badge.label(),
-                    ),
-                )
-                .on_click(self.listener(move |this, _, _, cx| {
-                    this.verification = Some(badge);
-                    this.filter(cx);
-                }))
-            }))
-    }
-
-    fn os(&self) -> Div {
-        pill().children(OS_CHOICES.into_iter().enumerate().map(|(i, (icon, label))| {
-            self.ring(
-                crate::desktop_pad::HeaderTarget::Os(i as u8),
-                filter_button(("os", i), icon, self.state.os == i as u8, label),
-            )
-            .on_click(
-                self.listener(move |this, _, _, cx| {
-                    this.select_os_filter(i as u8, cx);
                 }),
             )
         }))
@@ -779,16 +663,7 @@ impl Render for Header {
         let show_controls = crate::client_titlebar(window);
         let layout = self.state.layout();
         let top_button_width = layout.top_button_width;
-        let show_stores = self.state.show_stores();
         let has_active_filters = !self.state.active_extra_filters().is_empty();
-        let lower_row = || {
-            div()
-                .flex()
-                .w_full()
-                .justify_end()
-                .gap(rems(PILL_GAP))
-                .items_center()
-        };
         bar()
             .h_auto()
             .flex_col()
@@ -946,11 +821,72 @@ impl Render for Header {
                                                 this.open_statistics(cx);
                                             }
                                         })),
+                                    )
+                                    .child(
+                                        button_tooltip(
+                                            sized_button(
+                                                "header-tierlist",
+                                                "trophy",
+                                                self.state.tierlist_open,
+                                                top_button_width,
+                                            ),
+                                            "Tierlists",
+                                        )
+                                        .on_click(self.listener(|this, _, _, cx| {
+                                            if this.tierlist.is_some() {
+                                                this.tierlist = None;
+                                                cx.notify();
+                                            } else {
+                                                this.open_tierlist(cx);
+                                            }
+                                        })),
+                                    )
+                                    .child(
+                                        button_tooltip(
+                                            sized_button(
+                                                "header-what-to-play",
+                                                "dices",
+                                                self.state.what_to_play_open,
+                                                top_button_width,
+                                            ),
+                                            "What to play?",
+                                        )
+                                        .on_click(self.listener(|this, _, _, cx| {
+                                            if this.what_to_play.is_some() {
+                                                this.what_to_play = None;
+                                                cx.notify();
+                                            } else {
+                                                this.open_what_to_play(cx);
+                                            }
+                                        })),
                                     ),
                             )
                             .child(
                                 pill()
+                                    .child(
+                                        button_tooltip(
+                                            sized_button(
+                                                "header-view-mode",
+                                                match self.state.view_mode {
+                                                    LibraryViewMode::Grid => "view-list",
+                                                    LibraryViewMode::List => "all",
+                                                },
+                                                self.state.view_mode == LibraryViewMode::List,
+                                                top_button_width,
+                                            ),
+                                            match self.state.view_mode {
+                                                LibraryViewMode::Grid => "Switch to List view",
+                                                LibraryViewMode::List => "Switch to Grid view",
+                                            },
+                                        )
+                                        .on_click(self.listener(|this, _, _, cx| {
+                                            this.toggle_view_mode(cx);
+                                        })),
+                                    )
                                     .child(self.filter_toggle_button(top_button_width))
+                                    .when(has_active_filters, |d| {
+                                        d.child(self.reset_filters_button(top_button_width))
+                                    })
                                     .child(
                                         self.ring(
                                             crate::desktop_pad::HeaderTarget::Refresh,
@@ -978,32 +914,5 @@ impl Render for Header {
                             }),
                     ),
             )
-            .when(layout.rows == 2, |d| {
-                d.child(
-                    lower_row()
-                        .when(has_active_filters, |d| d.child(self.reset_filters_pill()))
-                        .when(show_stores, |d| d.child(self.stores(BUTTON_WIDTH)))
-                        .when(self.state.show_verification, |d| {
-                            d.child(self.verification())
-                        })
-                        .child(self.installation())
-                        .when(self.state.show_drives, |d| d.child(self.os())),
-                )
-            })
-            .when(layout.rows == 3, |d| {
-                d.child(
-                    lower_row()
-                        .when(show_stores, |d| d.child(self.stores(BUTTON_WIDTH)))
-                        .when(self.state.show_verification, |d| {
-                            d.child(self.verification())
-                        }),
-                )
-                .child(
-                    lower_row()
-                        .when(has_active_filters, |d| d.child(self.reset_filters_pill()))
-                        .child(self.installation())
-                        .when(self.state.show_drives, |d| d.child(self.os())),
-                )
-            })
     }
 }

@@ -5,10 +5,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub mod collections;
 pub mod replay;
 pub mod social;
 pub mod social_ipc;
 pub(crate) mod userdata;
+pub mod wishlist;
 
 pub fn read_text(path: &Path) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;

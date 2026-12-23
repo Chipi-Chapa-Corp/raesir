@@ -9,7 +9,7 @@ use gpui_ce_elements::editable_text::{
 };
 use library::{CompatibilityBadge, Game};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Instant,
 };
@@ -36,6 +36,7 @@ mod launch_settings_ui;
 mod header;
 mod icons;
 mod library;
+mod library_tools_ui;
 mod mangohud_ui;
 mod nexus_account;
 mod overlay_ui;
@@ -132,8 +133,11 @@ struct Launcher {
     retro_sync_draft: bool,
     retro_task: Option<Task<()>>,
     detected_emulators: Vec<raesir_backend::emulation::DetectedEmulator>,
+    emulator_setups: HashMap<String, raesir_backend::emulation::EmulatorSetupStatus>,
     emulators_detecting: bool,
     emulator_task: Option<(String, providers_ui::ProviderAction, Task<()>)>,
+    emulator_steam_syncing: bool,
+    emulators_catalog_open: bool,
     eac_modal: Option<eac_ui::EacModalState>,
     eac_task: Option<Task<()>>,
     stats_modal: Option<stats_ui::StatsModalState>,
@@ -180,6 +184,7 @@ struct Launcher {
     game_update_notice: Option<String>,
     mod_update_notice: Option<String>,
     downloads_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
+    filters_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     settings_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     download_rows: ListState,
     downloads_open: bool,
@@ -225,6 +230,17 @@ struct Launcher {
     notice_task: Option<Task<()>>,
     menu: bool,
     filters_open: bool,
+    personal_games: BTreeMap<String, raesir_backend::sync::merge::PersonalGame>,
+    custom_tierlists: BTreeMap<String, raesir_backend::sync::SyncTierlist>,
+    personal_filters: library::PersonalFilters,
+    library_sort: library::LibrarySort,
+    view_mode: library::LibraryViewMode,
+    duplicate_alts: HashMap<usize, Vec<usize>>,
+    selected_keys: HashSet<String>,
+    steam_collections_syncing: bool,
+    quick_launch: Option<library_tools_ui::QuickLaunchState>,
+    what_to_play: Option<library_tools_ui::WhatToPlayState>,
+    tierlist: Option<library_tools_ui::TierlistState>,
     settings_section: settings_ui::SettingsSection,
     settings_scroll: ScrollHandle,
     gamemode_busy: bool,
@@ -300,6 +316,8 @@ impl Launcher {
         });
         let visible_stores = backend.visible_stores();
         let store = store.filter(|i| visible_stores.len() > 1 && visible_stores.contains(i));
+        let personal_games = backend.personal_games();
+        let custom_tierlists = backend.tierlists();
         let header_state = HeaderState {
             store,
             visible_stores,
@@ -309,10 +327,15 @@ impl Launcher {
             verification,
             show_verification,
             show_drives,
+            sort: library::LibrarySort::default(),
+            view_mode: library::LibraryViewMode::default(),
+            personal: library::PersonalFilters::default(),
             query: String::new(),
             menu: false,
             filters_open: false,
             stats_open: false,
+            tierlist_open: false,
+            what_to_play_open: false,
             friends_open: false,
             friends_online: None,
             friends_attention: 0,
@@ -327,6 +350,7 @@ impl Launcher {
         };
         let owner = cx.weak_entity();
         let downloads_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
+        let filters_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let settings_bounds = std::rc::Rc::new(std::cell::Cell::new(Bounds::default()));
         let header = cx.new(|cx| {
             let search_focus = search.focus_handle(cx);
@@ -334,6 +358,7 @@ impl Launcher {
                 state: header_state.clone(),
                 owner,
                 downloads_bounds: downloads_bounds.clone(),
+                filters_bounds: filters_bounds.clone(),
                 settings_bounds: settings_bounds.clone(),
                 search: search.clone(),
                 _focus_subscriptions: [
@@ -402,8 +427,11 @@ impl Launcher {
             retro_sync_draft: true,
             retro_task: None,
             detected_emulators: Vec::new(),
+            emulator_setups: HashMap::new(),
             emulators_detecting: false,
             emulator_task: None,
+            emulator_steam_syncing: false,
+            emulators_catalog_open: false,
             eac_modal: None,
             eac_task: None,
             stats_modal: None,
@@ -535,6 +563,7 @@ impl Launcher {
             game_update_notice: None,
             mod_update_notice: None,
             downloads_bounds,
+            filters_bounds,
             settings_bounds,
             download_rows: ListState::new(0, ListAlignment::Top, px(600.)),
             downloads_open: false,
@@ -580,6 +609,17 @@ impl Launcher {
             notice_task: None,
             menu: false,
             filters_open: false,
+            personal_games,
+            custom_tierlists,
+            personal_filters: library::PersonalFilters::default(),
+            library_sort: library::LibrarySort::default(),
+            view_mode: library::LibraryViewMode::default(),
+            duplicate_alts: HashMap::new(),
+            selected_keys: HashSet::new(),
+            steam_collections_syncing: false,
+            quick_launch: None,
+            what_to_play: None,
+            tierlist: None,
             settings_section: settings_ui::SettingsSection::default(),
             settings_scroll: ScrollHandle::new(),
             gamemode_busy: false,
@@ -625,6 +665,8 @@ impl Launcher {
         self.status = 0;
         self.os = 0;
         self.previous_status = None;
+        self.personal_filters = library::PersonalFilters::default();
+        self.library_sort = library::LibrarySort::default();
         self.filter(cx);
     }
 
@@ -646,9 +688,13 @@ impl Launcher {
             || self.saves_modal.is_some()
             || self.sync_modal.is_some()
             || self.storage_modal.is_some()
+            || self.tierlist.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
+            || self.quick_launch.is_some()
+            || self.what_to_play.is_some()
+            || self.tierlist.is_some()
     }
 
     pub(crate) fn in_store_mode(&self) -> bool {
@@ -894,6 +940,7 @@ impl Launcher {
         }
         if self.in_store_mode() {
             self.matching_games = (0..self.store_games.len()).collect();
+            self.duplicate_alts.clear();
             self.visible = self.sorted_matches();
             self.compatibility.scan_offset = 0;
             compatibility::request_filtered(self, cx);
@@ -903,18 +950,31 @@ impl Launcher {
             return;
         }
         self.matching_games = self.matching_games_for_filters();
-        self.visible = self.sorted_matches();
+        let sorted = self.sorted_matches();
+        let (deduped, alts) = self.maybe_dedupe_cross_store(sorted);
+        self.duplicate_alts = alts;
+        self.visible = deduped;
         self.compatibility.scan_offset = 0;
         compatibility::request_filtered(self, cx);
         self.reset_rows();
         cx.notify();
     }
 
+    fn maybe_dedupe_cross_store(&self, sorted: Vec<usize>) -> (Vec<usize>, HashMap<usize, Vec<usize>>) {
+        let scope = self.library_scope();
+        if self.store.is_some() || matches!(scope, 2 | 3) {
+            return (sorted, HashMap::new());
+        }
+        library::dedupe_cross_store(sorted, &self.games)
+    }
+
     fn matching_games_for_filters(&self) -> Vec<usize> {
-        let mut matches = library::matching_games(
+        let mut matches = library::matching_games_with_personal(
             &self.games,
             &self.query.trim().to_lowercase(),
             self.saved_filters,
+            &self.personal_filters,
+            &self.personal_games,
             self.host,
         );
         if self.active_verification().is_some() {
@@ -964,16 +1024,20 @@ impl Launcher {
         let selected = self.active_verification();
         let show_compat = self.show_linux_compatibility();
         if self.in_store_mode() {
+            let wishlist_only = self.in_discounts_mode() && self.personal_filters.wishlist_only;
             return self
                 .matching_games
                 .iter()
                 .copied()
                 .filter(|&i| {
-                    selected.is_none_or(|badge| {
-                        self.store_games
-                            .get(i)
-                            .is_some_and(|g| self.compatibility.matches_badge(g, show_compat, badge))
-                    })
+                    let g = self.store_games.get(i);
+                    let wish_ok = !wishlist_only
+                        || g.and_then(|game| self.store_listings.get(&game.source.key))
+                            .is_some_and(|l| l.is_wishlisted());
+                    wish_ok
+                        && selected.is_none_or(|badge| {
+                            g.is_some_and(|g| self.compatibility.matches_badge(g, show_compat, badge))
+                        })
                 })
                 .collect();
         }
@@ -987,21 +1051,47 @@ impl Launcher {
                 })
             })
             .collect();
-        library::sort_matches(
+        let backend = &self.backend;
+        library::sort_with_mode(
             &mut visible,
             &self.games,
+            self.library_sort,
+            &self.query,
             self.library_scope(),
             self.host,
+            &self.personal_games,
             |game| {
                 self.compatibility
                     .matches_badge(game, show_compat, CompatibilityBadge::Tick)
             },
+            |game| {
+                backend
+                    .cached_hltb(&game.source)
+                    .flatten()
+                    .filter(|e| e.main_story > 0.0)
+                    .map(|e| e.main_story as f32)
+            },
+            |game| {
+                backend.cached_details(&game.source).and_then(|d| {
+                    d.metacritic
+                        .as_ref()
+                        .map(|c| c.score)
+                        .or_else(|| d.opencritic.as_ref().map(|o| o.score))
+                })
+            },
+            |game| backend.cached_disk_size(&game.source),
         );
         visible
     }
 
     fn update_visible_matches(&mut self) {
-        let visible = self.sorted_matches();
+        let sorted = self.sorted_matches();
+        let (visible, alts) = if self.in_store_mode() {
+            (sorted, HashMap::new())
+        } else {
+            self.maybe_dedupe_cross_store(sorted)
+        };
+        self.duplicate_alts = alts;
         self.apply_visible_matches(visible);
     }
 
@@ -1242,6 +1332,16 @@ impl Launcher {
         self.wheel_needs_sync = false;
         let show_skeletons = (self.starting && self.games.is_empty())
             || (self.in_store_mode() && self.store_loading && self.store_games.is_empty());
+        if self.view_mode == library::LibraryViewMode::List && !self.in_store_mode() && !show_skeletons
+        {
+            let count = if self.visible.is_empty() {
+                1
+            } else {
+                2 + self.visible.len()
+            };
+            self.rows.reset_with_uniform_height(count, px(self.zoom * 4.4));
+            return;
+        }
         self.rows.reset_with_uniform_height(
             1 + (if show_skeletons {
                 24
@@ -1527,9 +1627,43 @@ impl Launcher {
         } else {
             !installed_here
         };
+        let wishlisted = store_listing.is_some_and(|l| l.is_wishlisted());
+        let pg_card = (!self.in_store_mode())
+            .then(|| self.personal_games.get(g.source.key.as_str()))
+            .flatten();
+        let is_fav = pg_card.is_some_and(|p| p.favourite);
+        let card_tier = pg_card.and_then(|p| p.tier.clone());
+        let alt_store_icons: Vec<&'static str> = if store_listing.is_none() {
+            self.duplicate_alts
+                .get(&i)
+                .map(|alts| {
+                    alts.iter()
+                        .filter_map(|&idx| self.games.get(idx).map(|alt| STORES[alt.store]))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let badges = div()
             .absolute()
             .inset_0()
+            .when(wishlisted, |d| {
+                let overlap = width * CARD_POSTER_RATIO * CARD_TITLE_OVERLAP;
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(self.zoom * 0.55 + overlap))
+                        .left(rems(0.5))
+                        .px(rems(0.55))
+                        .py(rems(0.15))
+                        .rounded_full()
+                        .bg(rgba(0xe11d48dd))
+                        .text_color(rgb(0xfff1f2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("♥ Wishlist"),
+                )
+            })
             .when_some(store_rows, |d, rows| {
                 d.child(
                     div()
@@ -1645,6 +1779,43 @@ impl Launcher {
                                 .bg(rgba(0x101010b3))
                                 .child(icon(STORES[g.store])),
                         )
+                        .children(alt_store_icons.into_iter().take(2).map(|st_icon| {
+                            div()
+                                .size(rems(1.9))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(rgba(0x101010b3))
+                                .child(icon(st_icon))
+                        }))
+                        .when(is_fav, |d| {
+                            d.child(
+                                div()
+                                    .size(rems(1.9))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgba(0x101010b3))
+                                    .child(icon("star").size(rems(1.2)).text_color(rgb(0xf6d48b))),
+                            )
+                        })
+                        .when_some(card_tier, |d, t| {
+                            d.child(
+                                div()
+                                    .h(rems(1.9))
+                                    .px(rems(0.5))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgba(0x101010cc))
+                                    .text_color(rgb(0xfef08a))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(t),
+                            )
+                        })
                         .when_some(compatibility_icon, |d, (badge, reason)| {
                             d.child(
                                 div()
@@ -2061,10 +2232,15 @@ impl Render for Launcher {
             verification: self.verification,
             show_verification: self.show_linux_compatibility(),
             show_drives: self.show_drive_filter(),
+            sort: self.library_sort,
+            view_mode: self.view_mode,
+            personal: self.personal_filters.clone(),
             query: self.query.clone(),
             menu: self.menu,
             filters_open: self.filters_open,
             stats_open: self.stats_modal.is_some(),
+            tierlist_open: self.tierlist.is_some(),
+            what_to_play_open: self.what_to_play.is_some(),
             friends_open: self.friends_panel.open,
             friends_online: self.social.connected.then(|| self.social.online_count()),
             friends_attention: self.social.unread_total() + self.social.invites.len() as u32,
@@ -2121,6 +2297,7 @@ impl Render for Launcher {
             || self.saves_modal.is_some()
             || self.sync_modal.is_some()
             || self.storage_modal.is_some()
+            || self.tierlist.is_some()
             || self.downloads_open
             || self.game_menu.is_some()
             || self.confirm.is_some()
@@ -2143,6 +2320,65 @@ impl Render for Launcher {
             this.update(cx, |this, cx| {
                 if row == 0 {
                     return this.banners(cx).into_any_element();
+                }
+                if this.view_mode == library::LibraryViewMode::List
+                    && !this.in_store_mode()
+                    && !(this.starting && this.games.is_empty())
+                {
+                    if row == 1 {
+                        let all_sel = !this.visible.is_empty()
+                            && this.selected_keys.len() == this.visible.len();
+                        return div()
+                            .w_full()
+                            .px(rems(1.5))
+                            .pb(rems(0.4))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.75))
+                                    .px(rems(0.85))
+                                    .py(rems(0.35))
+                                    .text_color(rgb(theme::TEXT_DIM))
+                                    .child(
+                                        div()
+                                            .id("list-select-all")
+                                            .size(rems(1.65))
+                                            .flex_none()
+                                            .rounded(rems(0.4))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff40))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(all_sel, |d| {
+                                                d.child(icon("check").size(rems(1.0)))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.select_all_visible(cx);
+                                            })),
+                                    )
+                                    .child(div().w(rems(2.3)).flex_none())
+                                    .child(div().flex_1().min_w_0().child("Game"))
+                                    .child(div().w(rems(5.)).flex_none().text_right().child("Played"))
+                                    .child(div().w(rems(4.8)).flex_none().text_right().child("HLTB"))
+                                    .child(div().w(rems(2.2)).flex_none())
+                                    .child(div().w(rems(7.2)).flex_none()),
+                            )
+                            .into_any_element();
+                    }
+                    let Some(&idx) = this.visible.get(row - 2) else {
+                        return div().into_any_element();
+                    };
+                    compatibility::request(this, idx, cx);
+                    artwork::request(this, idx, cx);
+                    return div()
+                        .w_full()
+                        .px(rems(1.5))
+                        .pb(rems(0.35))
+                        .child(this.render_list_row(idx, cx))
+                        .into_any_element();
                 }
                 let indices: Vec<_> = this
                     .visible
@@ -2238,6 +2474,27 @@ impl Render for Launcher {
                 }
                 if this.pad_search_open {
                     this.close_pad_search(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.filters_open {
+                    this.filters_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.quick_launch.is_some() {
+                    this.close_quick_launch(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.what_to_play.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.tierlist.is_some() {
+                    this.dismiss_tierlist_escape(window, cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -2392,6 +2649,31 @@ impl Render for Launcher {
                     }
                     return;
                 }
+                if this.handle_quick_launch_key(key, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.handle_tierlist_key(key, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if key.modifiers.control || key.modifiers.platform {
+                    if key.key == "k" {
+                        if this.filters_open {
+                    this.filters_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.quick_launch.is_some() {
+                            this.close_quick_launch(window, cx);
+                        } else {
+                            this.open_quick_launch(window, cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if key.modifiers.control {
                     if key.key == "f" {
                         if let Some(mods) = &this.mods {
@@ -2477,7 +2759,28 @@ impl Render for Launcher {
                         cx.notify();
                         return;
                     }
-                    if this.confirm.take().is_some() {
+                    if this.filters_open {
+                    this.filters_open = false;
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.quick_launch.is_some() {
+                    this.close_quick_launch(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.what_to_play.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if this.tierlist.is_some() {
+                    this.dismiss_tierlist_escape(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.confirm.take().is_some() {
                         cx.stop_propagation();
                         cx.notify();
                         return;
@@ -2738,6 +3041,9 @@ impl Render for Launcher {
             .when(self.storage_modal.is_some(), |d| {
                 d.child(self.storage_modal_view(cx))
             })
+            .when(self.filters_open && self.details.is_none(), |d| {
+                d.child(self.filters_popover(cx))
+            })
             .when(self.downloads_open, |d| d.child(self.download_popup(cx)))
             .when(self.friends_panel.open, |d| {
                 d.child(self.render_friends_panel(window, cx))
@@ -2746,6 +3052,19 @@ impl Render for Launcher {
             .when(self.confirm.is_some(), |d| {
                 d.child(self.confirm_uninstall(cx))
             })
+            .when(self.quick_launch.is_some(), |d| {
+                d.child(self.quick_launch_modal(cx))
+            })
+            .when(self.what_to_play.is_some(), |d| {
+                d.child(self.what_to_play_modal(cx))
+            })
+            .when(self.tierlist.is_some(), |d| {
+                d.child(self.tierlist_modal(window, cx))
+            })
+            .when(
+                self.details.is_none() && !self.selected_keys.is_empty(),
+                |d| d.child(self.bulk_action_bar(cx)),
+            )
             .when_some(self.osk.clone(), |d, osk| {
                 let weak_press = cx.weak_entity();
                 let weak_cancel = cx.weak_entity();

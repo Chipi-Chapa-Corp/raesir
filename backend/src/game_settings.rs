@@ -17,7 +17,6 @@ const SETTINGS_FILE: &str = "game-settings.json";
 const COVERS_DIR: &str = "custom-covers";
 const MAX_COVER_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_API_BYTES: u64 = 4 * 1024 * 1024;
-const SGDB_BASE: &str = "https://www.steamgriddb.com/api/v2";
 const LAUNCHBOX_BASE: &str = "https://gamesdb.launchbox-app.com";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,8 +81,6 @@ impl GameOverride {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameSettingsFile {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub steamgriddb_api_key: Option<String>,
     #[serde(default)]
     pub games: BTreeMap<String, GameOverride>,
 }
@@ -91,14 +88,12 @@ pub struct GameSettingsFile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CoverSource {
-    SteamGridDb,
     LaunchBox,
 }
 
 impl CoverSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::SteamGridDb => "SteamGridDB",
             Self::LaunchBox => "LaunchBox",
         }
     }
@@ -174,12 +169,6 @@ pub fn load(data_dir: &Path) -> GameSettingsFile {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<GameSettingsFile>(&bytes).ok())
         .unwrap_or_default();
-    file.steamgriddb_api_key = file
-        .steamgriddb_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     file.games.retain(|_, entry| {
         entry.normalize();
         if let Some(cover) = &entry.cover_path
@@ -194,38 +183,11 @@ pub fn load(data_dir: &Path) -> GameSettingsFile {
 
 pub fn save(data_dir: &Path, settings: &GameSettingsFile) -> Result<(), String> {
     let mut cleaned = settings.clone();
-    cleaned.steamgriddb_api_key = cleaned
-        .steamgriddb_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     cleaned.games.retain(|_, entry| {
         entry.normalize();
         !entry.is_empty()
     });
     storage::write_json(&data_dir.join(SETTINGS_FILE), &cleaned)
-}
-
-pub fn steamgriddb_api_key(data_dir: &Path) -> Option<String> {
-    load(data_dir)
-        .steamgriddb_api_key
-        .or_else(|| {
-            std::env::var("STEAMGRIDDB_API_KEY")
-                .ok()
-                .map(|v| v.trim().to_owned())
-                .filter(|v| !v.is_empty())
-        })
-}
-
-pub fn set_steamgriddb_api_key(data_dir: &Path, key: Option<String>) -> Result<(), String> {
-    let mut file = load(data_dir);
-    file.steamgriddb_api_key = key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    save(data_dir, &file)
 }
 
 pub fn get(data_dir: &Path, game_key: &str) -> GameOverride {
@@ -406,28 +368,6 @@ fn http() -> Result<&'static Client, String> {
     crate::http::shared(&HTTP)
 }
 
-fn get_json(client: &Client, url: &str, bearer: Option<&str>) -> Result<Value, String> {
-    let mut request = client.get(url);
-    if let Some(token) = bearer {
-        request = request.header("Authorization", format!("Bearer {token}"));
-    }
-    let response = request
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| {
-            format!(
-                "Metadata service unavailable ({})",
-                e.status()
-                    .map(|s| s.as_u16().to_string())
-                    .unwrap_or_else(|| "connection error".into())
-            )
-        })?;
-    let bytes = util::read_limited(response, MAX_API_BYTES)
-        .map_err(|e| e.to_string())?
-        .ok_or("Metadata response too large")?;
-    serde_json::from_slice(&bytes).map_err(|_| "Metadata service returned invalid JSON".into())
-}
-
 fn get_html(client: &Client, url: &str) -> Result<String, String> {
     let response = client
         .get(url)
@@ -438,110 +378,6 @@ fn get_html(client: &Client, url: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?
         .ok_or("Page is too large")?;
     String::from_utf8(bytes).map_err(|_| "Page contained invalid UTF-8".into())
-}
-
-pub fn search_steamgriddb_covers(
-    api_key: &str,
-    query: &str,
-    steam_app_id: Option<u32>,
-) -> Result<Vec<CoverCandidate>, String> {
-    if crate::http::network_disabled() {
-        return Err("Networking is disabled".into());
-    }
-    search_steamgriddb_covers_at(http()?, SGDB_BASE, api_key, query, steam_app_id)
-}
-
-fn search_steamgriddb_covers_at(
-    client: &Client,
-    base: &str,
-    api_key: &str,
-    query: &str,
-    steam_app_id: Option<u32>,
-) -> Result<Vec<CoverCandidate>, String> {
-    let key = api_key.trim();
-    if key.is_empty() {
-        return Err("Enter a SteamGridDB API key to search SteamGridDB covers.".into());
-    }
-    let base = base.trim_end_matches('/');
-    let mut sgdb_game: Option<(i64, String)> = None;
-    if let Some(appid) = steam_app_id.filter(|&id| id > 0)
-        && let Ok(body) = get_json(client, &format!("{base}/games/steam/{appid}"), Some(key))
-        && body["success"].as_bool() == Some(true)
-        && let Some(id) = body.pointer("/data/id").and_then(Value::as_i64)
-    {
-        let name = body
-            .pointer("/data/name")
-            .and_then(Value::as_str)
-            .unwrap_or(query)
-            .to_owned();
-        sgdb_game = Some((id, name));
-    }
-    if sgdb_game.is_none() {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-        let body = get_json(
-            client,
-            &format!("{base}/search/autocomplete/{}", catalog::encode(trimmed)),
-            Some(key),
-        )?;
-        if body["success"].as_bool() != Some(true) {
-            return Err("SteamGridDB rejected the API key or request.".into());
-        }
-        if let Some(first) = body["data"].as_array().and_then(|a| a.first())
-            && let Some(id) = first["id"].as_i64()
-        {
-            let name = first["name"].as_str().unwrap_or(trimmed).to_owned();
-            sgdb_game = Some((id, name));
-        }
-    }
-    let Some((game_id, game_name)) = sgdb_game else {
-        return Ok(Vec::new());
-    };
-    let grids = get_json(
-        client,
-        &format!(
-            "{base}/grids/game/{game_id}?dimensions=600x900,342x482,660x930&types=static&nsfw=false"
-        ),
-        Some(key),
-    )?;
-    if grids["success"].as_bool() != Some(true) {
-        return Err("SteamGridDB grids lookup failed.".into());
-    }
-    Ok(parse_steamgriddb_grids(&grids, &game_name))
-}
-
-fn parse_steamgriddb_grids(body: &Value, game_name: &str) -> Vec<CoverCandidate> {
-    body.get("data")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| {
-            let image_url = item
-                .get("url")
-                .and_then(Value::as_str)
-                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))?
-                .to_owned();
-            let thumb_url = item
-                .get("thumb")
-                .and_then(Value::as_str)
-                .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-                .unwrap_or(&image_url)
-                .to_owned();
-            let width = item.get("width").and_then(Value::as_u64).unwrap_or(600) as u32;
-            let height = item.get("height").and_then(Value::as_u64).unwrap_or(900) as u32;
-            Some(CoverCandidate {
-                source: CoverSource::SteamGridDb,
-                title: game_name.to_owned(),
-                thumb_url,
-                image_url,
-                width,
-                height,
-            })
-        })
-        .take(24)
-        .collect()
 }
 
 pub fn parse_launchbox_search(html: &str) -> Vec<LaunchBoxMatch> {
@@ -865,57 +701,8 @@ mod tests {
     }
 
     #[test]
-    fn steamgriddb_search_uses_bearer_auth_and_returns_portrait_grids() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            for stream in listener.incoming().take(2) {
-                let mut stream = stream.unwrap();
-                let mut req = Vec::new();
-                let mut b = [0u8; 1];
-                while !req.ends_with(b"\r\n\r\n") {
-                    stream.read_exact(&mut b).unwrap();
-                    req.push(b[0]);
-                }
-                let text = String::from_utf8_lossy(&req);
-                assert!(text.contains("authorization: Bearer test-key") || text.contains("Authorization: Bearer test-key"));
-                let body = if text.starts_with("GET /games/steam/620 ") {
-                    r#"{"success":true,"data":{"id":524,"name":"Portal 2"}}"#
-                } else {
-                    r#"{"success":true,"data":[{"url":"https://cdn2.steamgriddb.com/grid/1.png","thumb":"https://cdn2.steamgriddb.com/thumb/1.jpg","width":600,"height":900}]}"#
-                };
-                let reply = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(reply.as_bytes());
-            }
-        });
-
-        let client = Client::builder().build().unwrap();
-        let covers =
-            search_steamgriddb_covers_at(&client, &base, "test-key", "Portal 2", Some(620))
-                .unwrap();
-        assert_eq!(covers.len(), 1);
-        assert_eq!(covers[0].source, CoverSource::SteamGridDb);
-        assert_eq!(covers[0].title, "Portal 2");
-        assert_eq!(covers[0].image_url, "https://cdn2.steamgriddb.com/grid/1.png");
-        assert_eq!(covers[0].width, 600);
-        assert_eq!(covers[0].height, 900);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn remote_cover_download_validates_bytes_and_api_key_persists() {
+    fn remote_cover_download_validates_bytes() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(steamgriddb_api_key(dir.path()).is_none() || std::env::var("STEAMGRIDDB_API_KEY").is_ok());
-        set_steamgriddb_api_key(dir.path(), Some("  my-sgdb-key  ".into())).unwrap();
-        assert_eq!(
-            load(dir.path()).steamgriddb_api_key.as_deref(),
-            Some("my-sgdb-key")
-        );
-        set_steamgriddb_api_key(dir.path(), None).unwrap();
-        assert!(load(dir.path()).steamgriddb_api_key.is_none());
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

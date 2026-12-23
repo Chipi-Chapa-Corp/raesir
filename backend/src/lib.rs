@@ -36,6 +36,7 @@ pub mod mount;
 pub mod moves;
 pub mod overlay;
 pub mod owned;
+pub mod pcgamingwiki;
 pub mod platform;
 pub mod player_stats;
 pub mod proton;

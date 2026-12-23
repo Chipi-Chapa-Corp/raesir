@@ -1,5 +1,8 @@
 use crate::{discovery, model::*};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 pub fn client_label(client: &str) -> &str {
     match client {
@@ -28,16 +31,18 @@ pub fn command(client: &str, program: String, args: Vec<String>) -> GameAction {
     }
 }
 pub fn encode(value: &str) -> String {
-    value
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 pub fn local(installs: &[Installation]) -> bool {
     installs
@@ -65,43 +70,57 @@ pub(crate) fn remove_host_mount_aliases(games: &mut [LibraryGame]) {
 
 /// Normalize storefront spelling without stripping sequel or edition names.
 pub fn title_key(title: &str) -> String {
-    title
-        .split_whitespace()
-        .map(|word| {
-            let word = word
-                .chars()
-                .filter(|c| c.is_alphanumeric())
-                .flat_map(char::to_lowercase)
-                .collect::<String>();
-            match word.as_str() {
-                "i" => "1".into(),
-                "ii" => "2".into(),
-                "iii" => "3".into(),
-                "iv" => "4".into(),
-                "v" => "5".into(),
-                "vi" => "6".into(),
-                "vii" => "7".into(),
-                "viii" => "8".into(),
-                "ix" => "9".into(),
-                "x" => "10".into(),
-                _ => word,
+    let mut out = String::with_capacity(title.len());
+    for word in title.split_whitespace() {
+        let start = out.len();
+        for ch in word.chars() {
+            if ch.is_alphanumeric() {
+                if ch.is_ascii() {
+                    out.push(ch.to_ascii_lowercase());
+                } else {
+                    out.extend(ch.to_lowercase());
+                }
             }
-        })
-        .collect()
+        }
+        let replacement = match &out[start..] {
+            "i" => Some("1"),
+            "ii" => Some("2"),
+            "iii" => Some("3"),
+            "iv" => Some("4"),
+            "v" => Some("5"),
+            "vi" => Some("6"),
+            "vii" => Some("7"),
+            "viii" => Some("8"),
+            "ix" => Some("9"),
+            "x" => Some("10"),
+            _ => None,
+        };
+        if let Some(digit) = replacement {
+            out.truncate(start);
+            out.push_str(digit);
+        }
+    }
+    out
 }
 
 /// Also recognize old snapshots that predate Steam's explicit demo metadata.
 pub fn demo_title(title: &str) -> bool {
-    let words: Vec<_> = title
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    words
-        .last()
-        .is_some_and(|w| matches!(w.as_str(), "demo" | "playtest" | "trial"))
-        || words.ends_with(&["demo".into(), "version".into()])
-        || words.ends_with(&["trial".into(), "version".into()])
+    let mut words = title
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty());
+    let Some(last) = words.next() else {
+        return false;
+    };
+    if last.eq_ignore_ascii_case("demo")
+        || last.eq_ignore_ascii_case("playtest")
+        || last.eq_ignore_ascii_case("trial")
+    {
+        return true;
+    }
+    last.eq_ignore_ascii_case("version")
+        && words
+            .next()
+            .is_some_and(|prev| prev.eq_ignore_ascii_case("demo") || prev.eq_ignore_ascii_case("trial"))
 }
 pub fn entry(
     store: &str,
@@ -147,9 +166,12 @@ pub fn entry(
 }
 
 pub fn from_report(report: &Report) -> Vec<LibraryGame> {
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(
+        report.games.len() + report.epic.games.len() + report.ea.games.len(),
+    );
     let native_epic = cfg!(windows) || discovery::desktop_command("epic").is_some();
     let legendary = crate::epic_online::binary();
+    let cover_index = (!report.games.is_empty()).then(|| SteamCoverIndex::new(&report.libraries));
     for game in &report.games {
         let id = game.appid.to_string();
         let mut item = entry(
@@ -165,7 +187,11 @@ pub fn from_report(report: &Report) -> Vec<LibraryGame> {
             add_os(&mut item.client_os, report.host_os);
         }
         item.client = "Steam".into();
-        item.cover = Some(steam_cover(&id, &report.libraries));
+        item.cover = Some(
+            cover_index
+                .as_ref()
+                .map_or_else(|| steam_cover_fallback(&id), |idx| idx.lookup(&id)),
+        );
         item.store_page = Some(url(
             "Steam",
             format!("https://store.steampowered.com/app/{id}/"),
@@ -175,6 +201,12 @@ pub fn from_report(report: &Report) -> Vec<LibraryGame> {
         }
         result.push(item);
     }
+    let epic_sources: HashMap<&str, &EpicSource> = report
+        .epic
+        .sources
+        .iter()
+        .map(|s| (s.path.as_str(), s))
+        .collect();
     for game in &report.epic.games {
         let mut item = entry(
             "epic",
@@ -185,11 +217,8 @@ pub fn from_report(report: &Report) -> Vec<LibraryGame> {
         );
         item.in_library = !game.library_sources.is_empty();
         for source in &game.library_sources {
-            let os = report
-                .epic
-                .sources
-                .iter()
-                .find(|s| s.path == *source)
+            let os = epic_sources
+                .get(source.as_str())
                 .map(|s| s.os)
                 .unwrap_or_else(|| source_os(source, report.host_os, &report.volumes));
             add_os(&mut item.client_os, os);
@@ -217,9 +246,8 @@ pub fn from_report(report: &Report) -> Vec<LibraryGame> {
         let native_install = native_epic
             && game.installations.iter().any(|i| {
                 local(std::slice::from_ref(i))
-                    && report.epic.sources.iter().any(|s| {
-                        s.path == i.library
-                            && s.local
+                    && epic_sources.get(i.library.as_str()).is_some_and(|s| {
+                        s.local
                             && matches!(s.kind.as_str(), "egl_manifests" | "egl_item" | "egl_dat")
                     })
             });
@@ -304,8 +332,21 @@ pub fn from_report(report: &Report) -> Vec<LibraryGame> {
     result
 }
 
-fn steam_cover(id: &str, libraries: &[Source]) -> String {
-    for name in ["library_600x900.jpg", "library_capsule.jpg"] {
+struct SteamLibraryCache {
+    dir: PathBuf,
+    flat_600x900: HashMap<String, PathBuf>,
+    flat_capsule: HashMap<String, PathBuf>,
+    id_dirs: HashSet<String>,
+}
+
+struct SteamCoverIndex {
+    caches: Vec<SteamLibraryCache>,
+}
+
+impl SteamCoverIndex {
+    fn new(libraries: &[Source]) -> Self {
+        let mut seen = HashSet::new();
+        let mut caches = Vec::new();
         for source in libraries {
             let library = Path::new(&source.path);
             let root = if library.file_name().is_some_and(|n| n == "steamapps") {
@@ -313,79 +354,164 @@ fn steam_cover(id: &str, libraries: &[Source]) -> String {
             } else {
                 library
             };
-            let cache = root.join("appcache/librarycache");
-            for path in [
-                cache.join(format!("{id}_{name}")),
-                cache.join(id).join(name),
-            ] {
-                if path.is_file() {
+            let dir = root.join("appcache/librarycache");
+            if !seen.insert(dir.clone()) {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut flat_600x900 = HashMap::new();
+            let mut flat_capsule = HashMap::new();
+            let mut id_dirs = HashSet::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if let Some(id) = name.strip_suffix("_library_600x900.jpg") {
+                    if ft.is_file() || (ft.is_symlink() && path.is_file()) {
+                        flat_600x900.insert(id.to_owned(), path);
+                    }
+                } else if let Some(id) = name.strip_suffix("_library_capsule.jpg") {
+                    if ft.is_file() || (ft.is_symlink() && path.is_file()) {
+                        flat_capsule.insert(id.to_owned(), path);
+                    }
+                } else if name.bytes().all(|b| b.is_ascii_digit())
+                    && (ft.is_dir() || (ft.is_symlink() && path.is_dir()))
+                {
+                    id_dirs.insert(name.to_owned());
+                }
+            }
+            caches.push(SteamLibraryCache {
+                dir,
+                flat_600x900,
+                flat_capsule,
+                id_dirs,
+            });
+        }
+        Self { caches }
+    }
+
+    fn lookup(&self, id: &str) -> String {
+        for (name, flat_index) in [
+            ("library_600x900.jpg", true),
+            ("library_capsule.jpg", false),
+        ] {
+            for cache in &self.caches {
+                let flat = if flat_index {
+                    &cache.flat_600x900
+                } else {
+                    &cache.flat_capsule
+                };
+                if let Some(path) = flat.get(id) {
+                    return path.to_string_lossy().into_owned();
+                }
+                if !cache.id_dirs.contains(id) {
+                    continue;
+                }
+                let id_dir = cache.dir.join(id);
+                let direct = id_dir.join(name);
+                if direct.is_file() {
+                    return direct.to_string_lossy().into_owned();
+                }
+                if let Some(path) = std::fs::read_dir(&id_dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|entry| entry.path().join(name))
+                    .filter(|path| path.is_file())
+                    .min()
+                {
                     return path.to_string_lossy().into_owned();
                 }
             }
-            if let Some(path) = std::fs::read_dir(cache.join(id))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| entry.path().join(name))
-                .filter(|path| path.is_file())
-                .min()
-            {
-                return path.to_string_lossy().into_owned();
+        }
+        steam_cover_fallback(id)
+    }
+}
+
+fn steam_cover_fallback(id: &str) -> String {
+    format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_600x900.jpg")
+}
+
+#[cfg(test)]
+fn steam_cover(id: &str, libraries: &[Source]) -> String {
+    SteamCoverIndex::new(libraries).lookup(id)
+}
+
+pub(crate) fn merge_into(existing: &mut LibraryGame, incoming: LibraryGame) {
+    for os in incoming.client_os {
+        add_os(&mut existing.client_os, os);
+    }
+    if !incoming.installations.is_empty() {
+        if existing.installations.is_empty() {
+            existing.installations = incoming.installations;
+        } else if existing.installations.len() + incoming.installations.len() <= 8 {
+            for install in incoming.installations {
+                if !existing
+                    .installations
+                    .iter()
+                    .any(|e| e.os == install.os && e.path == install.path)
+                {
+                    existing.installations.push(install);
+                }
             }
+        } else {
+            let mut seen: HashSet<_> = existing
+                .installations
+                .iter()
+                .map(|i| (i.path.clone(), i.os))
+                .collect();
+            existing
+                .installations
+                .extend(incoming.installations.into_iter().filter(|i| {
+                    seen.insert((i.path.clone(), i.os))
+                }));
         }
     }
-    format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{id}/library_600x900.jpg")
+    existing.xbox_console_only =
+        (existing.xbox_console_only || incoming.xbox_console_only) && existing.installations.is_empty();
+    existing.in_library |= incoming.in_library;
+    existing.game_pass |= incoming.game_pass;
+    existing.game_pass_only |= incoming.game_pass_only;
+    existing.is_demo |= incoming.is_demo;
+    existing.is_game = match (existing.is_game, incoming.is_game) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        _ => None,
+    };
+    if incoming.cover.is_some() {
+        existing.cover = incoming.cover;
+    }
+    if incoming.store_page.is_some() {
+        existing.store_page = incoming.store_page;
+    }
+    if incoming.launch.is_some() {
+        existing.launch = incoming.launch;
+        existing.client = incoming.client;
+    }
+    if incoming.uninstall.is_some() {
+        existing.uninstall = incoming.uninstall;
+    }
+    if incoming.install.is_some() {
+        existing.install = incoming.install;
+    }
+    if incoming.library.is_some() {
+        existing.library = incoming.library;
+    }
+    if (existing.title == existing.id || incoming.in_library) && incoming.title != incoming.id {
+        existing.title = incoming.title;
+    }
 }
 
 pub fn merge(games: &mut Vec<LibraryGame>, incoming: LibraryGame) {
     if let Some(existing) = games.iter_mut().find(|g| g.key == incoming.key) {
-        for os in incoming.client_os {
-            add_os(&mut existing.client_os, os);
-        }
-        let mut seen: std::collections::BTreeSet<_> = existing
-            .installations
-            .iter()
-            .map(|i| (i.path.clone(), format!("{:?}", i.os)))
-            .collect();
-        existing.installations.extend(
-            incoming
-                .installations
-                .into_iter()
-                .filter(|i| seen.insert((i.path.clone(), format!("{:?}", i.os)))),
-        );
-        existing.xbox_console_only = (existing.xbox_console_only || incoming.xbox_console_only)
-            && existing.installations.is_empty();
-        existing.in_library |= incoming.in_library;
-        existing.game_pass |= incoming.game_pass;
-        existing.game_pass_only |= incoming.game_pass_only;
-        existing.is_demo |= incoming.is_demo;
-        existing.is_game = match (existing.is_game, incoming.is_game) {
-            (Some(false), _) | (_, Some(false)) => Some(false),
-            (Some(true), _) | (_, Some(true)) => Some(true),
-            _ => None,
-        };
-        if incoming.cover.is_some() {
-            existing.cover = incoming.cover;
-        }
-        if incoming.store_page.is_some() {
-            existing.store_page = incoming.store_page;
-        }
-        if incoming.launch.is_some() {
-            existing.launch = incoming.launch;
-            existing.client = incoming.client;
-        }
-        if incoming.uninstall.is_some() {
-            existing.uninstall = incoming.uninstall;
-        }
-        if incoming.install.is_some() {
-            existing.install = incoming.install;
-        }
-        if incoming.library.is_some() {
-            existing.library = incoming.library;
-        }
-        if (existing.title == existing.id || incoming.in_library) && incoming.title != incoming.id {
-            existing.title = incoming.title;
-        }
+        merge_into(existing, incoming);
     } else {
         games.push(incoming);
     }
@@ -434,6 +560,10 @@ pub fn hydrate_os(report: &mut Report) {
         return;
     }
     let core = from_report(report);
+    let core_os: HashMap<&str, &[Os]> = core
+        .iter()
+        .map(|g| (g.key.as_str(), g.client_os.as_slice()))
+        .collect();
     for game in &mut report.catalog {
         if !game.client_os.is_empty() {
             continue;
@@ -441,8 +571,8 @@ pub fn hydrate_os(report: &mut Report) {
         for install in &game.installations {
             add_os(&mut game.client_os, install.os);
         }
-        if let Some(current) = core.iter().find(|g| g.key == game.key) {
-            for os in &current.client_os {
+        if let Some(systems) = core_os.get(game.key.as_str()) {
+            for os in *systems {
                 add_os(&mut game.client_os, *os);
             }
         } else if !game.source.is_empty() {
@@ -695,5 +825,19 @@ mod tests {
             games.iter().find(|g| g.store == "epic").unwrap().client_os,
             vec![Os::Windows]
         );
+    }
+
+    #[test]
+    fn title_key_demo_title_and_encode_handle_edge_cases() {
+        assert_eq!(title_key("The Witcher III: Wild Hunt"), "thewitcher3wildhunt");
+        assert_eq!(title_key("Final Fantasy X"), "finalfantasy10");
+        assert_eq!(title_key("Café II"), "café2");
+        assert!(demo_title("Half-Life 2 Demo"));
+        assert!(demo_title("Half-Life 2: Demo Version"));
+        assert!(demo_title("Game (Trial Version)"));
+        assert!(demo_title("Deadlock Playtest"));
+        assert!(!demo_title("Demo Game"));
+        assert!(!demo_title("Version"));
+        assert_eq!(encode("a-b_c.d~e f/g"), "a-b_c.d~e%20f%2Fg");
     }
 }

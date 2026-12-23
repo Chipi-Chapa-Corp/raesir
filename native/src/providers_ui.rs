@@ -46,12 +46,13 @@ impl Launcher {
         self.emulators_detecting = true;
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let detected = cx
+            let (detected, setups) = cx
                 .background_executor()
-                .spawn(async move { backend.detect_emulators() })
+                .spawn(async move { (backend.detect_emulators(), backend.inspect_emulator_setups()) })
                 .await;
             this.update(cx, |this, cx| {
                 this.detected_emulators = detected.clone();
+                this.emulator_setups = setups;
                 this.emulators_detecting = false;
                 if let Some(modal) = &mut this.sideload_modal {
                     modal.detected = detected;
@@ -76,14 +77,16 @@ impl Launcher {
                 .spawn(async move {
                     let installed = backend.install_emulator(&id_for_task)?;
                     let detected = backend.detect_emulators();
-                    Ok::<_, String>((installed, detected))
+                    let setups = backend.inspect_emulator_setups();
+                    Ok::<_, String>((installed, detected, setups))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.emulator_task = None;
                 match result {
-                    Ok((installed, detected)) => {
+                    Ok((installed, detected, setups)) => {
                         this.detected_emulators = detected.clone();
+                        this.emulator_setups = setups;
                         let installed_id = installed.definition_id.clone();
                         let installed_name = installed.name.clone();
                         if let Some(modal) = &mut this.sideload_modal {
@@ -92,7 +95,7 @@ impl Launcher {
                                 this.select_emulator_in_modal(&installed_id, cx);
                             }
                         }
-                        this.notice(format!("{installed_name} installed."), cx);
+                        this.notice(format!("{installed_name} installed & configured."), cx);
                     }
                     Err(error) => this.notice(error, cx),
                 }
@@ -117,14 +120,15 @@ impl Launcher {
                 .background_executor()
                 .spawn(async move {
                     backend.uninstall_emulator(&id_for_task)?;
-                    Ok::<_, String>(backend.detect_emulators())
+                    Ok::<_, String>((backend.detect_emulators(), backend.inspect_emulator_setups()))
                 })
                 .await;
             this.update(cx, |this, cx| {
                 this.emulator_task = None;
                 match result {
-                    Ok(detected) => {
+                    Ok((detected, setups)) => {
                         this.detected_emulators = detected.clone();
+                        this.emulator_setups = setups;
                         if let Some(modal) = &mut this.sideload_modal {
                             modal.detected = detected;
                         }
@@ -138,6 +142,212 @@ impl Launcher {
         });
         self.emulator_task = Some((def_id, ProviderAction::Uninstall, task));
         cx.notify();
+    }
+
+    pub(crate) fn pick_switch_keys(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select prod.keys / title.keys (or .zip)".into()),
+        });
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(selected))) = paths.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = backend.install_switch_keys(&selected)?;
+                    let setups = backend.inspect_emulator_setups();
+                    Ok::<_, String>((report, setups))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((report, setups)) => {
+                        this.emulator_setups = setups;
+                        this.notice(
+                            format!("Installed Switch keys: {}", report.files_installed.join(", ")),
+                            cx,
+                        );
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_switch_firmware(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select Switch Firmware (.zip or folder)".into()),
+        });
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(selected))) = paths.await else {
+                return;
+            };
+            let Some(first) = selected.into_iter().next() else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let count = backend.install_switch_firmware(&first)?;
+                    let setups = backend.inspect_emulator_setups();
+                    Ok::<_, String>((count, setups))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((count, setups)) => {
+                        this.emulator_setups = setups;
+                        this.notice(format!("Installed {count} Switch firmware files."), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_emulated_games(&mut self, def_id: String, cx: &mut Context<Self>) {
+        let name = raesir_backend::emulation::definition(&def_id)
+            .map_or(def_id.as_str(), |d| d.name);
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: true,
+            prompt: Some(format!("Add {name} game files or folders").into()),
+        });
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(selected))) = paths.await else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let (imported, report, steam_sync) =
+                        backend.import_emulated_games(&def_id, &selected)?;
+                    let setups = backend.inspect_emulator_setups();
+                    Ok::<_, String>((imported, report, steam_sync, setups))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((imported, report, steam_sync, setups)) => {
+                        this.emulator_setups = setups;
+                        this.apply_report(report, cx);
+                        let mut parts = Vec::new();
+                        if imported.roms_added > 0 {
+                            parts.push(format!("{} game(s) added", imported.roms_added));
+                        }
+                        if imported.wiiu_content_installed > 0 {
+                            parts.push(format!(
+                                "{} Wii U update/DLC installed",
+                                imported.wiiu_content_installed
+                            ));
+                        }
+                        if let Some(sync) = steam_sync
+                            && (sync.shortcuts_added > 0 || sync.covers_written > 0)
+                        {
+                            parts.push(format!(
+                                "synced to Steam ({} shortcuts, {} covers)",
+                                sync.shortcuts_added + sync.shortcuts_updated,
+                                sync.covers_written
+                            ));
+                        }
+                        if parts.is_empty() {
+                            parts.push("Emulator library refreshed".into());
+                        }
+                        this.notice(parts.join(" · "), cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn configure_emulator_now(
+        &mut self,
+        def_id: String,
+        deck_mode: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let applied = backend.configure_emulator(&def_id, deck_mode, true)?;
+                    let setups = backend.inspect_emulator_setups();
+                    Ok::<_, String>((applied, setups))
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok((applied, setups)) => {
+                        this.emulator_setups = setups;
+                        let msg = if applied.is_empty() {
+                            "Emulator configuration updated.".into()
+                        } else {
+                            applied.join(" · ")
+                        };
+                        this.notice(msg, cx);
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn sync_emulated_to_steam_now(&mut self, cx: &mut Context<Self>) {
+        if self.emulator_steam_syncing {
+            return;
+        }
+        self.emulator_steam_syncing = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.sync_emulated_to_steam() })
+                .await;
+            this.update(cx, |this, cx| {
+                this.emulator_steam_syncing = false;
+                match result {
+                    Ok(sync) => {
+                        this.notice(
+                            format!(
+                                "Steam synced: {} added, {} updated, {} cover assets. Restart Steam to see new tiles.",
+                                sync.shortcuts_added, sync.shortcuts_updated, sync.covers_written
+                            ),
+                            cx,
+                        );
+                    }
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub(crate) fn close_providers(&mut self, cx: &mut Context<Self>) {
@@ -1509,19 +1719,54 @@ impl Launcher {
             .as_ref()
             .map(|(id, action, _)| (id.as_str(), *action));
         let any_busy = active.is_some();
+        let any_roms = self.emulator_setups.values().any(|s| s.rom_count > 0);
+        let on_deck = raesir_backend::emulation::is_steam_deck();
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(rems(0.4))
-            .pt(rems(0.35))
-            .border_t_1()
-            .border_color(rgba(0xffffff16))
-            .children(specs.iter().enumerate().map(|(idx, spec)| {
+        let status_chip = |label: String, ok: bool| {
+            div()
+                .px(rems(0.5))
+                .py(rems(0.15))
+                .rounded_full()
+                .bg(if ok {
+                    rgba(0x4ade8022)
+                } else {
+                    rgba(0xfbbf2422)
+                })
+                .text_color(if ok {
+                    rgb(0x9ff4bc)
+                } else {
+                    rgb(0xf6d48b)
+                })
+                .child(label)
+        };
+
+        let installed_specs: Vec<_> = specs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                self.detected_emulators
+                    .iter()
+                    .any(|d| d.definition_id == s.id)
+            })
+            .collect();
+        let available_specs: Vec<_> = specs
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                !self
+                    .detected_emulators
+                    .iter()
+                    .any(|d| d.definition_id == s.id)
+            })
+            .collect();
+        let show_available = self.emulators_catalog_open || installed_specs.is_empty();
+
+        let render_spec = |idx: usize, spec: &raesir_backend::emulation::EmulatorInstallSpec, cx: &mut Context<Self>| {
                 let detected = self
                     .detected_emulators
                     .iter()
                     .find(|d| d.definition_id == spec.id);
+                let setup = self.emulator_setups.get(spec.id);
                 let row_action = active.and_then(|(id, act)| (id == spec.id).then_some(act));
                 let installed = detected.is_some();
                 let uninstallable = detected
@@ -1530,95 +1775,307 @@ impl Launcher {
                     Some(d) => format!("{} · {}", spec.console_label, d.source),
                     None => spec.console_label.to_owned(),
                 };
+                let is_switch = matches!(spec.id, "eden" | "ryubing" | "kenji_nx");
+                let is_cemu = spec.id == "cemu";
                 let id_install = spec.id.to_owned();
                 let id_uninstall = spec.id.to_owned();
+                let id_add_games = spec.id.to_owned();
+                let id_config = spec.id.to_owned();
+                let rom_count = setup.map_or(0, |s| s.rom_count);
+                let keys_ok = setup.and_then(|s| s.keys_installed);
+                let fw_ok = setup.and_then(|s| s.firmware_installed);
+                let audio_ok = setup.and_then(|s| s.audio_ready);
+                let ctrl_ok = setup.and_then(|s| s.controller_ready);
 
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(rems(0.6))
+                    .flex_col()
+                    .gap(rems(0.4))
                     .px(rems(0.65))
-                    .py(rems(0.45))
+                    .py(rems(0.5))
                     .rounded(rems(0.65))
                     .bg(rgba(0xffffff0a))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
                             .flex()
                             .items_center()
-                            .gap(rems(0.5))
+                            .justify_between()
+                            .gap(rems(0.6))
                             .child(
                                 div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(spec.name),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.5))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(spec.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_color(rgb(0xb4c0ba))
+                                            .child(status_text),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_color(rgb(0xb4c0ba))
-                                    .child(status_text),
+                                    .flex()
+                                    .flex_none()
+                                    .items_center()
+                                    .gap(rems(0.35))
+                                    .when(!installed, |d| {
+                                        let label = if row_action == Some(ProviderAction::Install) {
+                                            ProviderAction::Install.label()
+                                        } else {
+                                            "Install"
+                                        };
+                                        d.child(
+                                            text_button(("emu-provider-install", idx), label)
+                                                .bg(rgba(0xffffff22))
+                                                .when(!any_busy, |b| {
+                                                    b.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.install_emulator_provider(
+                                                                id_install.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                }),
+                                        )
+                                    })
+                                    .when(installed, |d| {
+                                        d.child(
+                                            text_button(("emu-add-games", idx), "Add games")
+                                                .bg(rgba(0xffffff1a))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.pick_emulated_games(
+                                                        id_add_games.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                                    .when(installed && uninstallable, |d| {
+                                        let label = if row_action == Some(ProviderAction::Uninstall)
+                                        {
+                                            ProviderAction::Uninstall.label()
+                                        } else {
+                                            "Uninstall"
+                                        };
+                                        d.child(
+                                            text_button(("emu-provider-uninstall", idx), label)
+                                                .bg(rgba(0xff6b6b33))
+                                                .text_color(rgb(0xffb4b4))
+                                                .when(!any_busy, |b| {
+                                                    b.on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.uninstall_emulator_provider(
+                                                                id_uninstall.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                }),
+                                        )
+                                    }),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(rems(0.35))
-                            .when(!installed, |d| {
-                                let label = if row_action == Some(ProviderAction::Install) {
-                                    ProviderAction::Install.label()
-                                } else {
-                                    "Install"
-                                };
-                                d.child(
-                                    text_button(("emu-provider-install", idx), label)
-                                        .bg(rgba(0xffffff22))
-                                        .when(!any_busy, |b| {
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.install_emulator_provider(
-                                                    id_install.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                        }),
-                                )
-                            })
-                            .when(installed && uninstallable, |d| {
-                                let label = if row_action == Some(ProviderAction::Uninstall) {
-                                    ProviderAction::Uninstall.label()
-                                } else {
-                                    "Uninstall"
-                                };
-                                d.child(
-                                    text_button(("emu-provider-uninstall", idx), label)
-                                        .bg(rgba(0xff6b6b33))
-                                        .text_color(rgb(0xffb4b4))
-                                        .when(!any_busy, |b| {
-                                            b.on_click(cx.listener(move |this, _, _, cx| {
-                                                this.uninstall_emulator_provider(
-                                                    id_uninstall.clone(),
-                                                    cx,
-                                                );
-                                            }))
-                                        }),
-                                )
-                            })
-                            .when(installed && !uninstallable, |d| {
-                                d.child(
+                    .when(installed && (is_switch || is_cemu || rom_count > 0), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(rems(0.45))
+                                .child(
                                     div()
-                                        .px(rems(0.6))
-                                        .py(rems(0.2))
-                                        .rounded_full()
-                                        .bg(rgba(0xffffff16))
-                                        .text_color(rgb(0xdce6e1))
-                                        .child("Detected"),
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(rems(0.35))
+                                        .when_some(keys_ok, |c, ok| {
+                                            c.child(status_chip(
+                                                if ok {
+                                                    "Keys ✓".into()
+                                                } else {
+                                                    "Keys needed".into()
+                                                },
+                                                ok,
+                                            ))
+                                        })
+                                        .when_some(fw_ok, |c, ok| {
+                                            c.child(status_chip(
+                                                if ok {
+                                                    "Firmware ✓".into()
+                                                } else {
+                                                    "No firmware".into()
+                                                },
+                                                ok,
+                                            ))
+                                        })
+                                        .when_some(audio_ok, |c, ok| {
+                                            c.child(status_chip(
+                                                if ok {
+                                                    "Audio ✓".into()
+                                                } else {
+                                                    "Audio needs setup".into()
+                                                },
+                                                ok,
+                                            ))
+                                        })
+                                        .when_some(ctrl_ok.filter(|_| on_deck || is_cemu), |c, ok| {
+                                            c.child(status_chip(
+                                                if ok {
+                                                    "Controller ✓".into()
+                                                } else {
+                                                    "Controller setup".into()
+                                                },
+                                                ok,
+                                            ))
+                                        })
+                                        .when(rom_count > 0, |c| {
+                                            c.child(
+                                                div()
+                                                    .px(rems(0.5))
+                                                    .py(rems(0.15))
+                                                    .rounded_full()
+                                                    .bg(rgba(0xffffff14))
+                                                    .text_color(rgb(0xdce6e1))
+                                                    .child(format!("{rom_count} games")),
+                                            )
+                                        }),
                                 )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(rems(0.35))
+                                        .when(is_switch, |c| {
+                                            c.child(
+                                                text_button(("emu-switch-keys", idx), "Keys")
+                                                    .bg(rgba(0xffffff16))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_switch_keys(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                text_button(("emu-switch-fw", idx), "Firmware")
+                                                    .bg(rgba(0xffffff16))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.pick_switch_firmware(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .when(spec.id == "eden" || is_cemu, |c| {
+                                            let label = if on_deck {
+                                                "Deck setup"
+                                            } else if is_cemu {
+                                                "Fix audio & Deck"
+                                            } else {
+                                                "Deck setup"
+                                            };
+                                            let use_deck = true;
+                                            c.child(
+                                                text_button(("emu-config", idx), label)
+                                                    .bg(rgba(0xffffff16))
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.configure_emulator_now(
+                                                                id_config.clone(),
+                                                                use_deck,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        )
+                    })
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(rems(0.45))
+            .pt(rems(0.35))
+            .border_t_1()
+            .border_color(rgba(0xffffff16))
+            .when(any_roms, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.6))
+                        .px(rems(0.65))
+                        .py(rems(0.45))
+                        .rounded(rems(0.65))
+                        .bg(rgba(0xffffff10))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(0xdce6e1))
+                                .child(if on_deck {
+                                    "Steam Deck · Shortcuts & covers sync to Steam"
+                                } else {
+                                    "Export emulated games & covers to Steam"
+                                }),
+                        )
+                        .child(
+                            text_button(
+                                "emu-sync-steam",
+                                if self.emulator_steam_syncing {
+                                    "Syncing…"
+                                } else {
+                                    "Sync to Steam"
+                                },
+                            )
+                            .bg(rgba(0xffffff22))
+                            .when(!self.emulator_steam_syncing, |b| {
+                                b.on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_emulated_to_steam_now(cx);
+                                }))
                             }),
-                    )
-            }))
+                        ),
+                )
+            })
+            .children(installed_specs.into_iter().map(|(idx, spec)| render_spec(idx, spec, cx)))
+            .when(!available_specs.is_empty() && !self.detected_emulators.is_empty(), |d| {
+                let toggle_label = if show_available {
+                    "Hide available emulators".to_owned()
+                } else {
+                    format!("Install more emulators ({})", available_specs.len())
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            text_button("emu-toggle-catalog", toggle_label)
+                                .bg(rgba(0xffffff12))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.emulators_catalog_open = !this.emulators_catalog_open;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when(show_available, |d| {
+                d.children(
+                    available_specs
+                        .into_iter()
+                        .map(|(idx, spec)| render_spec(idx, spec, cx)),
+                )
+            })
             .into_any_element()
     }
 }

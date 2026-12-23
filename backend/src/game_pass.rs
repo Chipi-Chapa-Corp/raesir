@@ -55,40 +55,18 @@ pub fn refresh(dir: &Path, report: &mut Report, force: bool) -> Result<bool, Str
     }
     let client = crate::http::client()?;
     let ids = product_ids(&json(client, LIST)?)?;
-    let mut games = Vec::with_capacity(ids.len());
-    let mut bundle_products = BTreeMap::new();
-    let mut unmarked_bundles = BTreeMap::new();
-    for batch in ids.chunks(50) {
-        for value in products(client, batch)? {
-            if let Some(game) = product(&value) {
-                let members = bundle_members(&value);
-                let mut primary = members.iter().filter(|(_, marked)| **marked);
-                match (primary.next(), primary.next()) {
-                    (Some((id, _)), None) => {
-                        bundle_products.insert(game.id.clone(), (*id).to_owned());
-                    }
-                    (None, None) if game.store == "xbox" && !members.is_empty() => {
-                        unmarked_bundles.insert(
-                            game.id.clone(),
-                            members.into_keys().map(str::to_owned).collect::<Vec<_>>(),
-                        );
-                    }
-                    _ => {}
-                }
-                games.push(game);
-            }
-        }
-    }
-    let received: BTreeSet<_> = games.iter().map(|g| g.id.as_str()).collect();
-    if ids.iter().any(|id| !received.contains(id.as_str())) {
-        return Err("Game Pass returned an incomplete catalog; keeping the previous list".into());
-    }
+    let CollectedCatalog {
+        games,
+        mut bundle_products,
+        unmarked_bundles,
+        received,
+    } = collect_catalog(&ids, |batch| products(client, batch))?;
     let primary_ids: Vec<_> = games
         .iter()
         .filter(|game| game.store == "xbox")
         .filter_map(|game| bundle_products.get(&game.id))
         .chain(unmarked_bundles.values().flatten())
-        .filter(|id| !received.contains(id.as_str()))
+        .filter(|id| !received.contains(&id.to_ascii_uppercase()))
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -168,10 +146,84 @@ fn product_ids(value: &Value) -> Result<Vec<String>, String> {
     Ok(ids.into_iter().collect())
 }
 
+struct CollectedCatalog {
+    games: Vec<LibraryGame>,
+    bundle_products: BTreeMap<String, String>,
+    unmarked_bundles: BTreeMap<String, Vec<String>>,
+    received: BTreeSet<String>,
+}
+
+enum CatalogProduct<'a> {
+    Game(Box<LibraryGame>),
+    NonGame(&'a str),
+}
+
+fn collect_catalog(
+    ids: &[String],
+    mut fetch_batch: impl FnMut(&[String]) -> Result<Vec<Value>, String>,
+) -> Result<CollectedCatalog, String> {
+    let mut games = Vec::with_capacity(ids.len());
+    let mut bundle_products = BTreeMap::new();
+    let mut unmarked_bundles = BTreeMap::new();
+    let mut received = BTreeSet::new();
+    for batch in ids.chunks(50) {
+        for value in fetch_batch(batch)? {
+            match parse_product(&value) {
+                Some(CatalogProduct::Game(game)) => {
+                    received.insert(game.id.to_ascii_uppercase());
+                    let members = bundle_members(&value);
+                    let mut primary = members.iter().filter(|(_, marked)| **marked);
+                    match (primary.next(), primary.next()) {
+                        (Some((id, _)), None) => {
+                            bundle_products.insert(game.id.clone(), (*id).to_owned());
+                        }
+                        (None, None) if game.store == "xbox" && !members.is_empty() => {
+                            unmarked_bundles.insert(
+                                game.id.clone(),
+                                members.into_keys().map(str::to_owned).collect::<Vec<_>>(),
+                            );
+                        }
+                        _ => {}
+                    }
+                    games.push(*game);
+                }
+                Some(CatalogProduct::NonGame(id)) => {
+                    received.insert(id.to_ascii_uppercase());
+                }
+                None => {}
+            }
+        }
+    }
+    if games.is_empty()
+        || ids
+            .iter()
+            .any(|id| !received.contains(&id.to_ascii_uppercase()))
+    {
+        return Err("Game Pass returned an incomplete catalog; keeping the previous list".into());
+    }
+    Ok(CollectedCatalog {
+        games,
+        bundle_products,
+        unmarked_bundles,
+        received,
+    })
+}
+
 fn product(value: &Value) -> Option<LibraryGame> {
+    match parse_product(value) {
+        Some(CatalogProduct::Game(game)) => Some(*game),
+        _ => None,
+    }
+}
+
+fn parse_product(value: &Value) -> Option<CatalogProduct<'_>> {
     let id = value["ProductId"].as_str().filter(|id| store_id(id))?;
-    if value["ProductKind"].as_str() != Some("Game") {
-        return None;
+    match value["ProductKind"].as_str() {
+        Some("Game") => {}
+        Some(kind) if !kind.trim().is_empty() => {
+            return Some(CatalogProduct::NonGame(id));
+        }
+        _ => return None,
     }
     let localized = value["LocalizedProperties"].as_array()?.first()?;
     let title = localized["ProductTitle"]
@@ -239,7 +291,7 @@ fn product(value: &Value) -> Option<LibraryGame> {
         format!("https://www.xbox.com/games/store/_/{id}"),
     ));
     game.library = Some(catalog::url("Xbox", "ms-xbox://".into()));
-    Some(game)
+    Some(CatalogProduct::Game(Box::new(game)))
 }
 
 fn bundle_members(value: &Value) -> BTreeMap<&str, bool> {
@@ -811,6 +863,43 @@ mod tests {
     }
 
     #[test]
+    fn catalog_collection_skips_non_game_addons_and_rejects_missing_or_malformed_products() {
+        let game = fixture();
+        let addon = json!({
+            "ProductId": "9N77PDNB7CWZ",
+            "ProductKind": "Durable",
+            "LocalizedProperties": [{"ProductTitle": "Starfield: Shattered Space"}]
+        });
+        let ids = vec!["9NP1LC5MX609".into(), "9N77PDNB7CWZ".into()];
+        let collected = collect_catalog(&["9np1lc5mx609".into(), "9N77PDNB7CWZ".into()], |_| {
+            Ok(vec![game.clone(), addon.clone()])
+        })
+        .unwrap();
+        assert_eq!(collected.games.len(), 1);
+        assert_eq!(collected.games[0].id, "9NP1LC5MX609");
+        assert!(collected.received.contains("9N77PDNB7CWZ"));
+
+        let missing = collect_catalog(&ids, |_| Ok(vec![game.clone()]));
+        assert!(missing.is_err());
+
+        let only_addons = collect_catalog(&["9N77PDNB7CWZ".into()], |_| Ok(vec![addon.clone()]));
+        assert!(only_addons.is_err());
+
+        let untitled_game = json!({
+            "ProductId": "9N77PDNB7CWZ",
+            "ProductKind": "Game",
+            "LocalizedProperties": [{"ProductTitle": "   "}]
+        });
+        assert!(collect_catalog(&ids, |_| Ok(vec![game.clone(), untitled_game.clone()])).is_err());
+
+        let missing_kind = json!({
+            "ProductId": "9N77PDNB7CWZ",
+            "LocalizedProperties": [{"ProductTitle": "Broken"}]
+        });
+        assert!(collect_catalog(&ids, |_| Ok(vec![game.clone(), missing_kind.clone()])).is_err());
+    }
+
+    #[test]
     fn refresh_merges_local_installs_and_removes_departed_catalog_entries() {
         let mut report: Report = serde_json::from_value(json!({"host_os":"linux",
             "games":[],"libraries":[],"volumes":[],"warnings":[],"owned_account":null}))
@@ -844,5 +933,17 @@ mod tests {
         );
         assert_eq!(report.catalog.len(), 1);
         assert_eq!(report.catalog[0].id, "609");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_refresh_fetches_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut report: Report = serde_json::from_value(json!({"host_os":"linux",
+            "games":[],"libraries":[],"volumes":[],"warnings":[],"owned_account":null}))
+        .unwrap();
+        assert!(refresh(dir.path(), &mut report, true).unwrap());
+        assert!(!report.catalog.is_empty());
+        assert!(dir.path().join("game-pass.json").is_file());
     }
 }

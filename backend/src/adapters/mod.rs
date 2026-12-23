@@ -9,11 +9,19 @@ use crate::{
     discovery::{self, Location},
     model::*,
 };
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::Path,
+};
 pub(crate) use ubisoft::cached_cover as ubisoft_cover;
 pub(crate) use ubisoft::hydrate_game_pass;
 pub(crate) use wargaming::steam_app as wargaming_steam_app;
 pub(crate) use wargaming::store_url as wargaming_store_url;
+
+struct UndoEntry {
+    index: usize,
+    previous: LibraryGame,
+}
 
 pub struct Scan<'a> {
     pub report: &'a Report,
@@ -23,6 +31,88 @@ pub struct Scan<'a> {
     pub games: Vec<LibraryGame>,
     pub verified: BTreeSet<String>,
     pub warnings: Vec<String>,
+    game_index: HashMap<String, usize>,
+    undo: Option<Vec<UndoEntry>>,
+    undo_base: usize,
+}
+
+impl<'a> Scan<'a> {
+    pub fn new(
+        report: &'a Report,
+        homes: Vec<Location>,
+        prefixes: Vec<Location>,
+        roots: Vec<Location>,
+        games: Vec<LibraryGame>,
+    ) -> Self {
+        let game_index = games
+            .iter()
+            .enumerate()
+            .map(|(i, g)| (g.key.clone(), i))
+            .collect();
+        Self {
+            report,
+            homes,
+            prefixes,
+            roots,
+            games,
+            verified: BTreeSet::new(),
+            warnings: vec![],
+            game_index,
+            undo: None,
+            undo_base: 0,
+        }
+    }
+
+    fn ensure_index(&mut self) {
+        if self.game_index.len() != self.games.len() {
+            self.game_index.clear();
+            self.game_index.reserve(self.games.len());
+            for (i, g) in self.games.iter().enumerate() {
+                self.game_index.insert(g.key.clone(), i);
+            }
+        }
+    }
+
+    fn record_undo(&mut self, index: usize) {
+        if index < self.undo_base
+            && let Some(undo) = self.undo.as_mut()
+            && !undo.iter().any(|u| u.index == index)
+        {
+            undo.push(UndoEntry {
+                index,
+                previous: self.games[index].clone(),
+            });
+        }
+    }
+
+    pub fn merge(&mut self, incoming: LibraryGame) {
+        self.ensure_index();
+        if let Some(&idx) = self.game_index.get(&incoming.key) {
+            self.record_undo(idx);
+            catalog::merge_into(&mut self.games[idx], incoming);
+        } else {
+            let idx = self.games.len();
+            self.game_index.insert(incoming.key.clone(), idx);
+            self.games.push(incoming);
+        }
+    }
+
+    pub(super) fn rename_game(
+        &mut self,
+        old_key: &str,
+        new_key: String,
+        edit: impl FnOnce(&mut LibraryGame),
+    ) {
+        self.ensure_index();
+        let Some(&idx) = self.game_index.get(old_key) else {
+            return;
+        };
+        self.record_undo(idx);
+        self.game_index.remove(old_key);
+        self.games[idx].key = new_key.clone();
+        edit(&mut self.games[idx]);
+        self.game_index.insert(new_key, idx);
+    }
 }
 
 pub fn scan(
@@ -31,15 +121,25 @@ pub fn scan(
     previous: Option<&Report>,
     prefixes: Vec<Location>,
 ) -> (Vec<LibraryGame>, Vec<String>) {
-    let mut scan = Scan {
+    scan_with_locations(
+        options,
         report,
-        homes: discovery::homes(report),
+        previous,
+        discovery::roots(report),
+        discovery::homes(report),
         prefixes,
-        roots: discovery::roots(report),
-        games: catalog::from_report(report),
-        verified: BTreeSet::new(),
-        warnings: vec![],
-    };
+    )
+}
+
+pub(crate) fn scan_with_locations(
+    options: &ScanOptions,
+    report: &Report,
+    previous: Option<&Report>,
+    roots: Vec<Location>,
+    homes: Vec<Location>,
+    prefixes: Vec<Location>,
+) -> (Vec<LibraryGame>, Vec<String>) {
+    let mut scan = Scan::new(report, homes, prefixes, roots, catalog::from_report(report));
     let epic_v2_path = options
         .provider_paths
         .get("epic_v2")
@@ -73,13 +173,41 @@ pub fn file(
     if !path.exists() {
         return;
     }
-    let before = scan.games.clone();
-    match read(scan) {
+    let prev_undo = scan.undo.take();
+    let prev_base = scan.undo_base;
+    let base_len = scan.games.len();
+    scan.undo_base = base_len;
+    scan.undo = Some(Vec::new());
+    let result = read(scan);
+    let undo = scan.undo.take().unwrap_or_default();
+    scan.undo = prev_undo;
+    scan.undo_base = prev_base;
+    match result {
         Ok(()) => {
+            if let Some(outer) = scan.undo.as_mut() {
+                for entry in undo {
+                    if entry.index < scan.undo_base
+                        && !outer.iter().any(|u| u.index == entry.index)
+                    {
+                        outer.push(entry);
+                    }
+                }
+            }
             scan.verified.insert(crate::epic::key(path));
         }
         Err(e) => {
-            scan.games = before;
+            for removed in scan.games.drain(base_len..) {
+                scan.game_index.remove(&removed.key);
+            }
+            for entry in undo {
+                let current_key = &scan.games[entry.index].key;
+                if current_key != &entry.previous.key {
+                    scan.game_index.remove(current_key);
+                    scan.game_index
+                        .insert(entry.previous.key.clone(), entry.index);
+                }
+                scan.games[entry.index] = entry.previous;
+            }
             scan.warnings.push(format!("{}: {e}", path.display()));
         }
     }
@@ -148,7 +276,7 @@ fn retain(scan: &mut Scan<'_>, previous: &Report) {
         game.library = None;
         game.install = None;
         game.uninstall = None;
-        catalog::merge(&mut scan.games, game);
+        scan.merge(game);
     }
 }
 
@@ -168,21 +296,19 @@ mod tests {
         )
     }
     fn fixture<'a>(report: &'a Report, path: &Path) -> Scan<'a> {
-        Scan {
+        Scan::new(
             report,
-            homes: vec![Location {
+            vec![Location {
                 path: path.into(),
                 os: Os::Linux,
                 local: true,
                 client: String::new(),
                 drive_c: None,
             }],
-            prefixes: vec![],
-            roots: vec![],
-            games: vec![],
-            verified: BTreeSet::new(),
-            warnings: vec![],
-        }
+            vec![],
+            vec![],
+            vec![],
+        )
     }
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -468,5 +594,34 @@ mod tests {
         assert_eq!(scan.games.len(), 2);
         assert!(scan.games.iter().any(|g| g.key == "ubisoft:42"));
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn file_rollback_restores_modified_renamed_and_appended_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = dir.path().join("meta.json");
+        write(&meta, "{}");
+        let report = report();
+        let mut existing = catalog::entry("ubisoft", "10", "Original", vec![], "src");
+        existing.in_library = false;
+        let mut scan = Scan::new(&report, vec![], vec![], vec![], vec![existing]);
+        file(&mut scan, &meta, |scan| {
+            scan.rename_game("ubisoft:10", "ubisoft:20".into(), |g| g.id = "20".into());
+            let mut merged = catalog::entry("ubisoft", "20", "Mutated", vec![], "src");
+            merged.in_library = true;
+            scan.merge(merged);
+            scan.merge(catalog::entry("ubisoft", "99", "Added", vec![], "src"));
+            Err("simulated parse error".into())
+        });
+        assert_eq!(scan.warnings.len(), 1);
+        assert_eq!(scan.games.len(), 1);
+        assert_eq!(scan.games[0].key, "ubisoft:10");
+        assert_eq!(scan.games[0].title, "Original");
+        assert!(!scan.games[0].in_library);
+        let mut follow_up = catalog::entry("ubisoft", "10", "Original", vec![], "src");
+        follow_up.in_library = true;
+        scan.merge(follow_up);
+        assert_eq!(scan.games.len(), 1);
+        assert!(scan.games[0].in_library);
     }
 }

@@ -18,6 +18,7 @@ pub enum HeaderTarget {
     Verification(CompatibilityBadge),
     Os(u8),
     Filters,
+    ClearFilters,
     Friends,
     Statistics,
     Refresh,
@@ -300,6 +301,7 @@ pub fn header_targets(
     show_verification: bool,
     has_downloads: bool,
     filters_open: bool,
+    has_active_filters: bool,
 ) -> Vec<HeaderTarget> {
     let mut out = Vec::new();
     for i in 0..5u8 {
@@ -312,6 +314,9 @@ pub fn header_targets(
     out.push(HeaderTarget::Friends);
     out.push(HeaderTarget::Statistics);
     out.push(HeaderTarget::Filters);
+    if has_active_filters {
+        out.push(HeaderTarget::ClearFilters);
+    }
     out.push(HeaderTarget::Refresh);
     out.push(HeaderTarget::Settings);
     if filters_open {
@@ -345,6 +350,7 @@ impl Launcher {
             self.header_state.show_verification,
             self.header_state.downloads.is_some(),
             self.header_state.filters_open,
+            !self.header_state.active_extra_filters().is_empty(),
         );
         targets.get(idx).copied()
     }
@@ -622,6 +628,7 @@ impl Launcher {
             self.header_state.show_verification,
             self.header_state.downloads.is_some(),
             self.header_state.filters_open,
+            !self.header_state.active_extra_filters().is_empty(),
         );
         let banner_actions = self.banner_actions();
 
@@ -804,6 +811,7 @@ impl Launcher {
                 self.filter(cx);
             }
             HeaderTarget::Filters => self.toggle_filters(cx),
+            HeaderTarget::ClearFilters => self.reset_extra_filters(cx),
             HeaderTarget::Friends => self.toggle_friends(cx),
             HeaderTarget::Statistics => {
                 if self.stats_modal.is_some() {
@@ -871,15 +879,20 @@ mod tests {
 
     #[test]
     fn header_targets_include_all_visible_controls() {
-        let collapsed = header_targets(&[0, 1], true, true, false);
+        let collapsed = header_targets(&[0, 1], true, true, false, false);
         assert!(collapsed.contains(&HeaderTarget::Filters));
+        assert!(!collapsed.contains(&HeaderTarget::ClearFilters));
         assert!(!collapsed.contains(&HeaderTarget::AllStores));
         assert!(collapsed.contains(&HeaderTarget::Search));
         assert!(collapsed.contains(&HeaderTarget::Downloads));
         assert!(collapsed.contains(&HeaderTarget::Refresh));
         assert!(collapsed.contains(&HeaderTarget::Settings));
 
-        let expanded = header_targets(&[0, 1], true, true, true);
+        let with_active = header_targets(&[0, 1], true, true, false, true);
+        let filter_pos = with_active.iter().position(|t| *t == HeaderTarget::Filters).unwrap();
+        assert_eq!(with_active[filter_pos + 1], HeaderTarget::ClearFilters);
+
+        let expanded = header_targets(&[0, 1], true, true, true, true);
         assert!(expanded.contains(&HeaderTarget::AllStores));
         assert!(expanded.contains(&HeaderTarget::Store(0)));
         assert!(expanded.contains(&HeaderTarget::Store(1)));
@@ -892,7 +905,7 @@ mod tests {
         assert_eq!(DesktopPadState::step_linear(4, 5, 1), 0);
         assert_eq!(DesktopPadState::step_linear(0, 0, 1), 0);
 
-        let single_store = header_targets(&[0], true, false, true);
+        let single_store = header_targets(&[0], true, false, true, false);
         assert!(!single_store.contains(&HeaderTarget::AllStores));
         assert!(!single_store.contains(&HeaderTarget::Downloads));
         assert!(single_store.contains(&HeaderTarget::AllVerification));

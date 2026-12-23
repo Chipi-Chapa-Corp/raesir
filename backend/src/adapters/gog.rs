@@ -264,7 +264,7 @@ fn scan_heroic_gog(scan: &mut Scan<'_>) {
                             format!("heroic://launch/gog/{}", catalog::encode(&id)),
                         ));
                     }
-                    catalog::merge(&mut scan.games, game);
+                    scan.merge(game);
                 }
             }
         }
@@ -339,15 +339,7 @@ mod tests {
             vec![],
             vec![],
         );
-        let mut scan_ctx = Scan {
-            report: &report,
-            homes: vec![],
-            prefixes: vec![],
-            roots: vec![],
-            games: vec![],
-            verified: BTreeSet::new(),
-            warnings: vec![],
-        };
+        let mut scan_ctx = Scan::new(&report, vec![], vec![], vec![], vec![]);
         scan(&mut scan_ctx, Some(&data), Some(&fake_gogdl));
         assert_eq!(scan_ctx.games.len(), 2);
         let witcher = scan_ctx

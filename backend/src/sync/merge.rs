@@ -1,6 +1,6 @@
 use super::format::{
-    DeviceFile, DeviceInfo, FORMAT, Field, GameState, PlaySession, Playtime, Stamp, Stamped,
-    TAG_PREFIX, tag_of,
+    CustomTierlist, DeviceFile, DeviceInfo, FORMAT, Field, GameState, PlaySession, Playtime,
+    Stamp, Stamped, TAG_PREFIX, tag_of,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,6 +23,8 @@ pub struct PersonalGame {
     pub rating: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub tags: BTreeSet<String>,
 }
@@ -59,6 +61,12 @@ impl PersonalGame {
                 .filter(|s| !s.is_empty())
                 .map(|s| Value::String(s.to_owned()))
                 .unwrap_or(Value::Null),
+            Field::Tier => self
+                .tier
+                .as_deref()
+                .filter(|s| matches!(*s, "S" | "A" | "B" | "C" | "D"))
+                .map(|s| Value::String(s.to_owned()))
+                .unwrap_or(Value::Null),
         }
     }
 
@@ -88,6 +96,12 @@ impl PersonalGame {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
             }
+            Field::Tier => {
+                self.tier = value
+                    .as_str()
+                    .filter(|s| matches!(*s, "S" | "A" | "B" | "C" | "D"))
+                    .map(str::to_owned);
+            }
         }
     }
 }
@@ -108,6 +122,7 @@ pub struct LocalGameSessions {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalState {
     pub games: BTreeMap<String, LocalGame>,
+    pub tierlists: BTreeMap<String, CustomTierlist>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -124,6 +139,8 @@ pub struct SyncLedger {
     pub clock: u64,
     #[serde(default)]
     pub games: BTreeMap<String, LedgerGame>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tierlists: BTreeMap<String, Stamped>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -197,6 +214,15 @@ pub fn merge(
     let mut remote_playtimes: BTreeMap<&str, Vec<&Playtime>> = BTreeMap::new();
 
     for remote in &valid_remotes {
+        for (id, theirs) in &remote.tierlists {
+            if ledger
+                .tierlists
+                .get(id)
+                .is_none_or(|mine| theirs.stamp > mine.stamp)
+            {
+                ledger.tierlists.insert(id.clone(), theirs.clone());
+            }
+        }
         for (key, rg) in &remote.games {
             let Some(local_game) = updated_local.games.get_mut(key) else {
                 waiting.insert(key.as_str());
@@ -262,6 +288,20 @@ pub fn merge(
         merged_playtimes.insert(key.clone(), merged);
     }
 
+    for (id, stamped) in &ledger.tierlists {
+        if stamped.value.is_null() {
+            if updated_local.tierlists.remove(id).is_some() {
+                summary.fields_changed += 1;
+            }
+        } else if let Ok(mut list) = serde_json::from_value::<CustomTierlist>(stamped.value.clone()) {
+            list.id.clone_from(id);
+            if updated_local.tierlists.get(id) != Some(&list) {
+                updated_local.tierlists.insert(id.clone(), list);
+                summary.fields_changed += 1;
+            }
+        }
+    }
+
     ledger.games.retain(|_, g| !g.is_empty());
     let own_file = build_own_file(&updated_local, &ledger, &merged_playtimes, me, now);
 
@@ -274,7 +314,45 @@ pub fn merge(
 }
 
 fn stamp_local_changes(local: &LocalState, ledger: &mut SyncLedger, me: &DeviceInfo, now: &str) {
-    let SyncLedger { clock, games } = ledger;
+    let SyncLedger {
+        clock,
+        games,
+        tierlists,
+    } = ledger;
+    let tierlist_ids: BTreeSet<String> = local
+        .tierlists
+        .keys()
+        .chain(tierlists.keys())
+        .cloned()
+        .collect();
+    for id in tierlist_ids {
+        let val = local
+            .tierlists
+            .get(&id)
+            .and_then(|list| serde_json::to_value(list).ok())
+            .unwrap_or(Value::Null);
+        let stamp = match tierlists.get(&id) {
+            Some(prev) if prev.value == val => continue,
+            Some(_) => {
+                *clock += 1;
+                Stamp {
+                    clock: *clock,
+                    at: now.to_owned(),
+                    device: me.id.clone(),
+                }
+            }
+            None if val.is_null() => continue,
+            None => {
+                *clock += 1;
+                Stamp {
+                    clock: *clock,
+                    at: now.to_owned(),
+                    device: me.id.clone(),
+                }
+            }
+        };
+        tierlists.insert(id, Stamped { value: val, stamp });
+    }
     for (key, game) in &local.games {
         let lg = games.entry(key.clone()).or_default();
         lg.store.clone_from(&game.personal.store);
@@ -501,6 +579,7 @@ fn build_own_file(
         written_at: now.to_owned(),
         clock: ledger.clock,
         games,
+        tierlists: ledger.tierlists.clone(),
     }
 }
 
@@ -691,5 +770,67 @@ mod tests {
         );
         assert_eq!(b1.summary.waiting_games, 1);
         assert!(b1.updated_local.games.is_empty());
+    }
+
+    #[test]
+    fn custom_tierlists_sync_and_propagate_deletions() {
+        let mut local_a = LocalState::default();
+        let mut list = CustomTierlist {
+            id: "coop".into(),
+            name: "Co-op".into(),
+            played_only: false,
+            created_at: 100,
+            entries: BTreeMap::from([("steam:42".into(), "S".into())]),
+        };
+        local_a.tierlists.insert(list.id.clone(), list.clone());
+
+        let a1 = merge(&local_a, SyncLedger::default(), &[], &device("a"), "2026-12-08T10:00:00Z");
+        let b1 = merge(
+            &LocalState::default(),
+            SyncLedger::default(),
+            std::slice::from_ref(&a1.own_file),
+            &device("b"),
+            "2026-12-08T10:01:00Z",
+        );
+        assert_eq!(b1.updated_local.tierlists.get("coop"), Some(&list));
+
+        let mut local_b2 = b1.updated_local;
+        list.name = "Best Co-op".into();
+        list.entries.insert("steam:99".into(), "A".into());
+        local_b2.tierlists.insert("coop".into(), list.clone());
+        let b2 = merge(
+            &local_b2,
+            b1.ledger,
+            std::slice::from_ref(&a1.own_file),
+            &device("b"),
+            "2026-12-08T10:02:00Z",
+        );
+
+        let a2 = merge(
+            &a1.updated_local,
+            a1.ledger,
+            std::slice::from_ref(&b2.own_file),
+            &device("a"),
+            "2026-12-08T10:03:00Z",
+        );
+        assert_eq!(a2.updated_local.tierlists.get("coop"), Some(&list));
+
+        let mut local_a3 = a2.updated_local;
+        local_a3.tierlists.remove("coop");
+        let a3 = merge(
+            &local_a3,
+            a2.ledger,
+            std::slice::from_ref(&b2.own_file),
+            &device("a"),
+            "2026-12-08T10:04:00Z",
+        );
+        let b3 = merge(
+            &b2.updated_local,
+            b2.ledger,
+            std::slice::from_ref(&a3.own_file),
+            &device("b"),
+            "2026-12-08T10:05:00Z",
+        );
+        assert!(b3.updated_local.tierlists.is_empty());
     }
 }

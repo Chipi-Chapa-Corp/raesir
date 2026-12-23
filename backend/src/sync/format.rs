@@ -7,6 +7,20 @@ pub const FORMAT: u32 = 1;
 pub const STATE_FILE: &str = "state.json";
 pub const DEVICES_DIR: &str = "devices";
 pub const TAG_PREFIX: &str = "tag:";
+pub const DEFAULT_TIERLIST_ID: &str = "played";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomTierlist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub played_only: bool,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entries: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -74,15 +88,17 @@ pub enum Field {
     Hidden,
     Rating,
     Notes,
+    Tier,
 }
 
 impl Field {
-    pub const ALL: [Field; 5] = [
+    pub const ALL: [Field; 6] = [
         Field::Status,
         Field::Favourite,
         Field::Hidden,
         Field::Rating,
         Field::Notes,
+        Field::Tier,
     ];
 
     pub fn key(self) -> &'static str {
@@ -92,6 +108,7 @@ impl Field {
             Field::Hidden => "hidden",
             Field::Rating => "rating",
             Field::Notes => "notes",
+            Field::Tier => "tier",
         }
     }
 
@@ -129,6 +146,8 @@ pub struct DeviceFile {
     pub clock: u64,
     #[serde(default)]
     pub games: BTreeMap<String, GameState>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tierlists: BTreeMap<String, Stamped>,
 }
 
 impl DeviceFile {
@@ -176,6 +195,7 @@ mod tests {
             written_at: "2026-12-08T00:00:00Z".into(),
             clock: 2,
             games: BTreeMap::new(),
+            tierlists: BTreeMap::new(),
         };
         assert!(DeviceFile::parse(&f.to_bytes()).is_some());
         f.format = FORMAT + 1;
