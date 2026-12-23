@@ -376,10 +376,22 @@ pub fn rename_tierlist(
         return Err("Tierlist name cannot be empty.".into());
     }
     let mut tierlists = load_tierlists(data_dir);
-    let Some(list) = tierlists.get_mut(id) else {
+    if let Some(list) = tierlists.get_mut(id) {
+        list.name = trimmed.to_owned();
+    } else if id == DEFAULT_TIERLIST_ID {
+        tierlists.insert(
+            id.to_owned(),
+            CustomTierlist {
+                id: id.to_owned(),
+                name: trimmed.to_owned(),
+                played_only: true,
+                created_at: 0,
+                entries: BTreeMap::new(),
+            },
+        );
+    } else {
         return Err("Tierlist not found.".into());
-    };
-    list.name = trimmed.to_owned();
+    }
     save_tierlists(data_dir, &tierlists)?;
     Ok(tierlists)
 }

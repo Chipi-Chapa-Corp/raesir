@@ -707,14 +707,19 @@ impl Launcher {
                     }))
                     .child(
                         div()
-                            .w(rems(3.1))
-                            .h(rems(4.3))
+                            .w(rems(4.4))
+                            .h(rems(6.6))
                             .flex_none()
-                            .rounded(rems(0.5))
+                            .rounded(rems(0.65))
                             .overflow_hidden()
                             .bg(rgba(theme::INK_SUBTLE))
                             .when_some(cover.clone(), |d, poster| {
-                                d.child(img(poster).size_full().object_fit(ObjectFit::Cover))
+                                d.child(
+                                    img(poster)
+                                        .size_full()
+                                        .rounded(rems(0.65))
+                                        .object_fit(ObjectFit::Cover),
+                                )
                             })
                             .when(cover.is_none(), |d| {
                                 d.flex()

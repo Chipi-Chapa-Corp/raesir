@@ -266,7 +266,12 @@ pub(super) fn poster_art(
             },
         ])
         .when_some(image, |d, img_data| {
-            d.child(img(img_data).size_full().object_fit(ObjectFit::Cover))
+            d.child(
+                img(img_data)
+                    .size_full()
+                    .rounded(rems(radius_rems))
+                    .object_fit(ObjectFit::Cover),
+            )
         })
         .when_some(glare_id, |d, id| {
             d.child(

@@ -1,13 +1,297 @@
 //! Experimental read-only client IPC. Called only in a disposable helper process.
 //! The client ABI is versioned but not a general-purpose launcher API contract.
 use crate::model::{OwnedGame, OwnedLibrary};
-use std::{fs, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+const APPINFO_V42_MAGIC: u32 = 0x0756442a;
+const APPINFO_V42_HEADER_LEN: usize = 44;
+const MAX_APPINFO_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SHARD_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+
+enum BinValue<'a> {
+    Str(Cow<'a, str>),
+    Int32(i32),
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let slice = bytes
+        .get(offset..offset + 4)
+        .ok_or("Truncated Steam appinfo cache")?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn walk_bin_vdf<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    strings: &[&'a str],
+    path: &mut Vec<&'a str>,
+    depth: usize,
+    on_leaf: &mut impl FnMut(&[&'a str], &'a str, BinValue<'a>),
+) -> Result<(), String> {
+    if depth > 32 {
+        return Err("Steam appinfo cache nesting too deep".into());
+    }
+    while *pos < buf.len() {
+        let tag = buf[*pos];
+        *pos += 1;
+        if tag == 0x08 {
+            return Ok(());
+        }
+        let key_idx = read_u32_le(buf, *pos)? as usize;
+        *pos += 4;
+        let key = *strings
+            .get(key_idx)
+            .ok_or("Invalid key index in Steam appinfo cache")?;
+        match tag {
+            0x00 => {
+                path.push(key);
+                walk_bin_vdf(buf, pos, strings, path, depth + 1, on_leaf)?;
+                path.pop();
+            }
+            0x01 => {
+                let rel = buf[*pos..]
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or("Unterminated string in Steam appinfo cache")?;
+                let val = String::from_utf8_lossy(&buf[*pos..*pos + rel]);
+                *pos += rel + 1;
+                on_leaf(path, key, BinValue::Str(val));
+            }
+            0x02 => {
+                let val = read_u32_le(buf, *pos)? as i32;
+                *pos += 4;
+                on_leaf(path, key, BinValue::Int32(val));
+            }
+            0x03 | 0x04 | 0x06 => {
+                if *pos + 4 > buf.len() {
+                    return Err("Truncated value in Steam appinfo cache".into());
+                }
+                *pos += 4;
+            }
+            0x05 => {
+                let mut found = false;
+                while *pos + 2 <= buf.len() {
+                    let is_nul = buf[*pos] == 0 && buf[*pos + 1] == 0;
+                    *pos += 2;
+                    if is_nul {
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err("Unterminated wide string in Steam appinfo cache".into());
+                }
+            }
+            0x07 | 0x0a => {
+                if *pos + 8 > buf.len() {
+                    return Err("Truncated 64-bit value in Steam appinfo cache".into());
+                }
+                *pos += 8;
+            }
+            _ => {
+                return Err(format!(
+                    "Unsupported tag {tag:#x} in Steam appinfo cache"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_v42_shard(
+    bytes: &[u8],
+    mut on_app: impl FnMut(u32, &[u8], &[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    if bytes.len() < APPINFO_V42_HEADER_LEN {
+        return Err("Truncated Steam appinfo v42 header".into());
+    }
+    let magic = read_u32_le(bytes, 0)?;
+    if magic != APPINFO_V42_MAGIC {
+        return Err("Unexpected Steam appinfo shard magic".into());
+    }
+    let app_count = read_u32_le(bytes, 16)? as usize;
+    let entries_len = read_u32_le(bytes, 20)? as usize;
+    let str_count = read_u32_le(bytes, 24)? as usize;
+    let str_len = read_u32_le(bytes, 28)? as usize;
+    let kv_len = read_u32_le(bytes, 32)? as usize;
+
+    let str_start = APPINFO_V42_HEADER_LEN
+        .checked_add(entries_len)
+        .ok_or("Overflow in Steam appinfo header")?;
+    let kv_start = str_start
+        .checked_add(str_len)
+        .ok_or("Overflow in Steam appinfo header")?;
+    let end = kv_start
+        .checked_add(kv_len)
+        .ok_or("Overflow in Steam appinfo header")?;
+    if end > bytes.len() {
+        return Err("Truncated Steam appinfo v42 shard".into());
+    }
+    if app_count == 0 {
+        return Ok(());
+    }
+    if entries_len % app_count != 0 {
+        return Err("Invalid entry table size in Steam appinfo shard".into());
+    }
+    let entry_size = entries_len / app_count;
+    if entry_size < 12 {
+        return Err("Invalid entry stride in Steam appinfo shard".into());
+    }
+
+    let mut strings = Vec::with_capacity(str_count);
+    let mut pos = str_start;
+    for _ in 0..str_count {
+        let rel = bytes[pos..kv_start]
+            .iter()
+            .position(|&b| b == 0)
+            .ok_or("Truncated string table in Steam appinfo shard")?;
+        let text = std::str::from_utf8(&bytes[pos..pos + rel])
+            .map_err(|_| "Invalid UTF-8 in Steam appinfo string table")?;
+        strings.push(text);
+        pos += rel + 1;
+    }
+
+    for i in 0..app_count {
+        let base = APPINFO_V42_HEADER_LEN + i * entry_size;
+        let appid = read_u32_le(bytes, base)?;
+        let kv_off = read_u32_le(bytes, base + 4)? as usize;
+        let kv_size = read_u32_le(bytes, base + 8)? as usize;
+        if kv_size <= 20 {
+            continue;
+        }
+        let record_start = kv_start
+            .checked_add(kv_off)
+            .ok_or("Overflow in Steam appinfo record offset")?;
+        let record_end = record_start
+            .checked_add(kv_size)
+            .ok_or("Overflow in Steam appinfo record length")?;
+        if record_end > end {
+            return Err("Out-of-bounds record in Steam appinfo shard".into());
+        }
+        on_app(appid, &bytes[record_start + 20..record_end], &strings)?;
+    }
+    Ok(())
+}
+
+fn collect_games_from_v42_shard(bytes: &[u8], games: &mut Vec<OwnedGame>) -> Result<(), String> {
+    parse_v42_shard(bytes, |appid, kv, strings| {
+        let mut name: Option<String> = None;
+        let mut kind: Option<String> = None;
+        let mut pos = 0usize;
+        let mut path = Vec::with_capacity(8);
+        walk_bin_vdf(kv, &mut pos, strings, &mut path, 0, &mut |path, key, val| {
+            let in_common = matches!(path, ["appinfo", "common"] | ["common"]);
+            if !in_common {
+                return;
+            }
+            if let BinValue::Str(text) = val {
+                if key == "name" {
+                    name = Some(text.into_owned());
+                } else if key == "type" {
+                    kind = Some(text.into_owned());
+                }
+            }
+        })?;
+        let Some(title) = name else {
+            return Ok(());
+        };
+        let kind = kind.unwrap_or_default();
+        if !["game", "demo", "mod"]
+            .iter()
+            .any(|k| kind.eq_ignore_ascii_case(k))
+        {
+            return Ok(());
+        }
+        games.push(OwnedGame {
+            appid,
+            name: title,
+            is_demo: kind.eq_ignore_ascii_case("demo"),
+        });
+        Ok(())
+    })
+}
+
+fn v42_shard_paths(dir: &Path) -> Option<Vec<PathBuf>> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut shards: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("appinfo_") && n.ends_with(".vdf"))
+        })
+        .collect();
+    if shards.is_empty() {
+        return None;
+    }
+    shards.sort();
+    Some(shards)
+}
+
+fn catalog_from_v42_shards(shards: &[PathBuf]) -> Result<Vec<OwnedGame>, String> {
+    let mut games = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut parsed_any = false;
+    for shard in shards {
+        let file = fs::File::open(shard).map_err(|_| "Cannot read Steam's appinfo cache")?;
+        let bytes = crate::util::read_limited(file, MAX_APPINFO_BYTES)
+            .map_err(|_| "Cannot read Steam's appinfo cache")?
+            .ok_or("Steam appinfo cache is too large")?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_SHARD_TOTAL_BYTES {
+            return Err("Steam appinfo cache is too large".into());
+        }
+        collect_games_from_v42_shard(&bytes, &mut games).map_err(|_| {
+            "Cannot parse Steam's appinfo cache; wait for Steam to finish loading its library and retry"
+        })?;
+        parsed_any = true;
+    }
+    if !parsed_any || games.is_empty() {
+        return Err(
+            "Steam's catalog has no game metadata yet. Open the Steam library and retry.".into(),
+        );
+    }
+    Ok(games)
+}
+
+pub fn catalog_for_root(root: &Path) -> Result<Vec<OwnedGame>, String> {
+    let shard_dir = root.join("appcache/appinfo");
+    if let Some(shards) = v42_shard_paths(&shard_dir) {
+        return catalog_from_v42_shards(&shards);
+    }
+    catalog(&root.join("appcache/appinfo.vdf"))
+}
 
 pub fn catalog(path: &Path) -> Result<Vec<OwnedGame>, String> {
+    if path.is_dir() {
+        let shards =
+            v42_shard_paths(path).ok_or("Steam's appinfo cache is not available yet")?;
+        return catalog_from_v42_shards(&shards);
+    }
     let file = fs::File::open(path).map_err(|_| "Steam's appinfo cache is not available yet")?;
-    let mut bytes = crate::util::read_limited(file, 64 * 1024 * 1024)
+    let mut bytes = crate::util::read_limited(file, MAX_APPINFO_BYTES)
         .map_err(|_| "Cannot read Steam's appinfo cache")?
         .ok_or("Steam appinfo cache is too large")?;
+    if bytes.len() >= 4 && read_u32_le(&bytes, 0).ok() == Some(APPINFO_V42_MAGIC) {
+        let mut games = Vec::new();
+        collect_games_from_v42_shard(&bytes, &mut games).map_err(|_| {
+            "Cannot parse Steam's appinfo cache; wait for Steam to finish loading its library and retry"
+        })?;
+        if games.is_empty() {
+            return Err(
+                "Steam's catalog has no game metadata yet. Open the Steam library and retry."
+                    .into(),
+            );
+        }
+        return Ok(games);
+    }
     // The parser expects an entry-sized lookahead even at the four-byte EOF
     // marker. Padding our private snapshot handles short catalogs/v40 safely.
     bytes.resize(bytes.len() + 68, 0);
@@ -43,6 +327,95 @@ pub fn catalog(path: &Path) -> Result<Vec<OwnedGame>, String> {
         );
     }
     Ok(games)
+}
+
+pub(crate) fn official_tool_id(apps: &steam_vdf_parser::Obj<'_>, name: &str) -> Option<u32> {
+    let entries = apps
+        .iter()
+        .filter_map(|(_, value)| {
+            value
+                .get("appinfo")
+                .unwrap_or(value)
+                .get("extended")?
+                .get("compat_tools")?
+                .as_obj()
+        })
+        .flat_map(|tools| tools.iter())
+        .collect::<Vec<_>>();
+    if let Some((_, entry)) = entries.iter().find(|(key, _)| key.as_ref() == name) {
+        return entry.get_str(&["appid"])?.parse().ok();
+    }
+    let ids = entries
+        .iter()
+        .filter(|(_, tool)| {
+            tool.get_str(&["aliases"])
+                .is_some_and(|s| s.split(',').any(|alias| alias.trim() == name))
+        })
+        .filter_map(|(_, tool)| tool.get_str(&["appid"])?.parse::<u32>().ok())
+        .collect::<HashSet<_>>();
+    (ids.len() == 1).then(|| *ids.iter().next().unwrap())
+}
+
+pub(crate) fn compat_tool_appid(root: &Path, name: &str) -> Option<u32> {
+    let shard_dir = root.join("appcache/appinfo");
+    if let Some(shards) = v42_shard_paths(&shard_dir) {
+        let mut tools: HashMap<String, (Option<u32>, Vec<String>)> = HashMap::new();
+        let mut total_bytes = 0usize;
+        for shard in shards {
+            let Ok(file) = fs::File::open(shard) else {
+                continue;
+            };
+            let Ok(Some(bytes)) = crate::util::read_limited(file, MAX_APPINFO_BYTES) else {
+                continue;
+            };
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_SHARD_TOTAL_BYTES {
+                break;
+            }
+            let _ = parse_v42_shard(&bytes, |_appid, kv, strings| {
+                let mut pos = 0usize;
+                let mut path = Vec::with_capacity(8);
+                walk_bin_vdf(kv, &mut pos, strings, &mut path, 0, &mut |path, key, val| {
+                    let tool_name = match path {
+                        ["appinfo", "extended", "compat_tools", tool]
+                        | ["extended", "compat_tools", tool] => *tool,
+                        _ => return,
+                    };
+                    let entry = tools.entry(tool_name.to_owned()).or_default();
+                    if key == "appid" {
+                        match val {
+                            BinValue::Int32(id) if id > 0 => entry.0 = Some(id as u32),
+                            BinValue::Str(s) => {
+                                if let Ok(id) = s.parse::<u32>() {
+                                    entry.0 = Some(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    } else if key == "aliases"
+                        && let BinValue::Str(s) = val
+                    {
+                        entry.1 = s.split(',').map(|a| a.trim().to_owned()).collect();
+                    }
+                })
+            });
+        }
+        if let Some((Some(id), _)) = tools.get(name) {
+            return Some(*id);
+        }
+        let ids: HashSet<u32> = tools
+            .values()
+            .filter(|(_, aliases)| aliases.iter().any(|a| a == name))
+            .filter_map(|(id, _)| *id)
+            .collect();
+        return (ids.len() == 1).then(|| *ids.iter().next().unwrap());
+    }
+
+    let file = fs::File::open(root.join("appcache/appinfo.vdf")).ok()?;
+    let mut bytes = crate::util::read_limited(file, MAX_APPINFO_BYTES).ok()??;
+    bytes.resize(bytes.len() + 68, 0);
+    let parsed = steam_vdf_parser::parse_appinfo(&bytes).ok()?;
+    official_tool_id(parsed.as_obj()?, name)
 }
 
 pub const fn supported() -> bool {
@@ -154,7 +527,7 @@ pub fn probe(root: &Path) -> Result<OwnedLibrary, String> {
             }
         }
     }
-    let candidates = catalog(&root.join("appcache/appinfo.vdf"))?;
+    let candidates = catalog_for_root(root)?;
     // No credentials/tokens are read, copied, or passed to the helper.
     unsafe {
         let library = client_library(root)?;
@@ -334,5 +707,129 @@ mod tests {
         assert_eq!(owned.games[0].appid, 42);
         // Fixture refuses a new pipe if the previous pipe/user were not released.
         assert!(probe(dir.path()).is_ok());
+    }
+
+    fn build_v42_shard(shard_idx: u32, apps: &[(u32, &str, &str)], compat: Option<(&str, i32, &str)>) -> Vec<u8> {
+        let mut strings: Vec<String> = vec![
+            "appinfo".into(),
+            "common".into(),
+            "name".into(),
+            "type".into(),
+            "extended".into(),
+            "compat_tools".into(),
+            "appid".into(),
+            "aliases".into(),
+        ];
+        if let Some((tool_name, _, _)) = compat {
+            strings.push(tool_name.into());
+        }
+        let mut str_bytes = Vec::new();
+        for s in &strings {
+            str_bytes.extend_from_slice(s.as_bytes());
+            str_bytes.push(0);
+        }
+
+        let mut entries = Vec::new();
+        let mut kv_blob = Vec::new();
+        for &(id, name, kind) in apps {
+            let mut kv = vec![0u8; 20];
+            kv.push(0);
+            kv.extend(0u32.to_le_bytes()); // appinfo
+            kv.push(0);
+            kv.extend(1u32.to_le_bytes()); // common
+            kv.push(1);
+            kv.extend(2u32.to_le_bytes()); // name
+            kv.extend_from_slice(name.as_bytes());
+            kv.push(0);
+            kv.push(1);
+            kv.extend(3u32.to_le_bytes()); // type
+            kv.extend_from_slice(kind.as_bytes());
+            kv.push(0);
+            kv.push(8); // end common
+            if let Some((_, tool_appid, aliases)) = compat {
+                kv.push(0);
+                kv.extend(4u32.to_le_bytes()); // extended
+                kv.push(0);
+                kv.extend(5u32.to_le_bytes()); // compat_tools
+                kv.push(0);
+                kv.extend(8u32.to_le_bytes()); // tool_name
+                kv.push(2);
+                kv.extend(6u32.to_le_bytes()); // appid (i32)
+                kv.extend(tool_appid.to_le_bytes());
+                kv.push(1);
+                kv.extend(7u32.to_le_bytes()); // aliases
+                kv.extend_from_slice(aliases.as_bytes());
+                kv.push(0);
+                kv.extend([8, 8, 8]); // end tool, compat_tools, extended
+            }
+            kv.extend([8, 8]); // end appinfo, root
+
+            let kv_off = kv_blob.len() as u32;
+            let kv_size = kv.len() as u32;
+            kv_blob.extend_from_slice(&kv);
+
+            entries.extend(id.to_le_bytes());
+            entries.extend(kv_off.to_le_bytes());
+            entries.extend(kv_size.to_le_bytes());
+            entries.extend([0u8; 68]); // 80-byte entry stride matching Steam v42
+        }
+
+        let app_count = apps.len() as u32;
+        let str_count = if app_count == 0 {
+            str_bytes.clear();
+            0u32
+        } else {
+            strings.len() as u32
+        };
+        let mut out = Vec::new();
+        out.extend(APPINFO_V42_MAGIC.to_le_bytes());
+        out.extend(1u32.to_le_bytes()); // universe
+        out.extend(shard_idx.to_le_bytes());
+        out.extend(256u32.to_le_bytes());
+        out.extend(app_count.to_le_bytes());
+        out.extend((entries.len() as u32).to_le_bytes());
+        out.extend(str_count.to_le_bytes());
+        out.extend((str_bytes.len() as u32).to_le_bytes());
+        out.extend((kv_blob.len() as u32).to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(0u32.to_le_bytes());
+        out.extend(entries);
+        out.extend(str_bytes);
+        out.extend(kv_blob);
+        out
+    }
+
+    #[test]
+    fn parses_sharded_v42_appinfo_catalog_and_compat_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard_dir = dir.path().join("appcache/appinfo");
+        fs::create_dir_all(&shard_dir).unwrap();
+        // Empty 44-byte shard alongside populated shards
+        fs::write(shard_dir.join("appinfo_00.vdf"), build_v42_shard(0, &[], None)).unwrap();
+        fs::write(
+            shard_dir.join("appinfo_01.vdf"),
+            build_v42_shard(
+                1,
+                &[
+                    (881100, "Noita", "Game"),
+                    (999001, "Steamworks Redist", "Tool"),
+                ],
+                Some(("proton_experimental", 1493710, "proton-experimental,proton-11")),
+            ),
+        )
+        .unwrap();
+        fs::write(
+            shard_dir.join("appinfo_ff.vdf"),
+            build_v42_shard(255, &[(44, "Demo Game", "Demo")], None),
+        )
+        .unwrap();
+
+        let games = catalog_for_root(dir.path()).unwrap();
+        assert_eq!(games.len(), 2);
+        assert!(games.iter().any(|g| g.appid == 881100 && g.name == "Noita" && !g.is_demo));
+        assert!(games.iter().any(|g| g.appid == 44 && g.name == "Demo Game" && g.is_demo));
+        assert_eq!(compat_tool_appid(dir.path(), "proton_experimental"), Some(1493710));
+        assert_eq!(compat_tool_appid(dir.path(), "proton-experimental"), Some(1493710));
+        assert_eq!(compat_tool_appid(dir.path(), "missing_tool"), None);
     }
 }

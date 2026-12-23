@@ -254,14 +254,30 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
     let end = ((row + rows + if up { 2 } else { 8 }) * this.columns).min(this.visible.len());
     this.artwork_cache.viewport = Some((first, after));
     let store_mode = this.in_store_mode();
-    let tierlist_indices = this.tierlist_artwork_indices(cx);
+    let mut overlay_indices = if store_mode {
+        Vec::new()
+    } else {
+        this.tierlist_artwork_indices(cx)
+    };
+    if !store_mode {
+        for idx in this.stats_artwork_indices() {
+            if !overlay_indices.contains(&idx) {
+                overlay_indices.push(idx);
+            }
+        }
+        if let Some(idx) = this.what_to_play_artwork_index()
+            && !overlay_indices.contains(&idx)
+        {
+            overlay_indices.push(idx);
+        }
+    }
     let active_games = this.active_games();
     let mut foreground: HashSet<String> = this.visible[first..after]
         .iter()
         .filter_map(|i| active_games.get(*i).map(|g| job_key(store_mode, &g.source.key)))
         .collect();
     foreground.extend(this.downloads_visible.iter().cloned());
-    for &idx in &tierlist_indices {
+    for &idx in &overlay_indices {
         if let Some(g) = this.games.get(idx) {
             foreground.insert(job_key(false, &g.source.key));
         }
@@ -279,7 +295,7 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
                 keep.insert(index);
             }
         }
-        keep.extend(tierlist_indices.iter().copied());
+        keep.extend(overlay_indices.iter().copied());
     }
     let mut wanted: HashMap<String, usize> = this
         .visible
@@ -296,7 +312,7 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
     for key in &this.downloads_visible {
         wanted.entry(key.clone()).or_insert(first);
     }
-    for &idx in &tierlist_indices {
+    for &idx in &overlay_indices {
         if let Some(g) = this.games.get(idx) {
             wanted.entry(job_key(false, &g.source.key)).or_insert(0);
         }
@@ -391,7 +407,7 @@ pub fn maintain(this: &mut Launcher, window: &mut Window, cx: &mut Context<Launc
         );
     }
     let foreground_len = after.saturating_sub(first);
-    for index in tierlist_indices {
+    for index in overlay_indices {
         request_prioritized(this, index, true, true, cx);
     }
     for (pos, index) in indices.into_iter().enumerate() {

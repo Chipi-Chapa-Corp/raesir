@@ -331,6 +331,10 @@ pub fn yearly_achievements_summary(cache_root: &Path, year: i32) -> (u32, u32) {
     (total, rare)
 }
 
+pub fn refresh_xbox_play_history(cache_root: &Path, force: bool) -> usize {
+    xbox::refresh_play_history(cache_root, force).len()
+}
+
 pub fn library_playtime_snapshots(
     report: &Report,
     cache_root: &Path,
@@ -450,6 +454,7 @@ pub fn library_playtime_snapshots(
     }
 
     let shortcut_map = crate::steam::userdata::shortcut_playtimes(report);
+    let xbox_history = xbox::cached_play_history(cache_root);
     let mut out = Vec::new();
     for game in &report.catalog {
         let mut secs = 0u64;
@@ -460,6 +465,13 @@ pub fn library_playtime_snapshots(
                 secs = secs.max(m.saturating_mul(60));
             }
             last = last.max(hist.last_played.filter(|&t| t > 0));
+        }
+
+        if game.store == "xbox"
+            && let Some(entry) = xbox::match_play_history(game, &xbox_history)
+        {
+            secs = secs.max(entry.minutes_played.saturating_mul(60));
+            last = last.max(entry.last_played);
         }
 
         if let Some(shortcut_id) = crate::steam::userdata::steam_shortcut_appid(game)
@@ -495,7 +507,7 @@ pub fn library_playtime_snapshots(
             last = last.max(c_last);
         }
 
-        if secs > 0 {
+        if secs > 0 || last.is_some() {
             out.push(StorePlaytimeSnapshot {
                 game_key: game.key.clone(),
                 title: game.title.clone(),
@@ -562,7 +574,17 @@ pub fn cached_with_data(
             .unwrap_or_default(),
         "ubisoft" => ubisoft::cached(game, report, root),
         "ea" => local::ea(game, report),
-        "xbox" => xbox::cached(game),
+        "xbox" => {
+            let mut stats = xbox::cached(game);
+            let history = xbox::cached_play_history(root);
+            if let Some(entry) = xbox::match_play_history(game, &history) {
+                if entry.minutes_played > 0 {
+                    stats.playtime_seconds = Some(entry.minutes_played.saturating_mul(60));
+                }
+                stats.last_played = entry.last_played;
+            }
+            stats
+        }
         _ => trophies::load_for_game(game, root).unwrap_or_default(),
     };
     if stats.achievements.is_empty()
@@ -690,7 +712,7 @@ pub fn refresh_with_data(
         "steam" => steam::refresh(game, &mut stats),
         "epic" | "epic_v2" => epic::refresh(game, report, &mut stats),
         "gog" => data_dir.is_some_and(|d| gog::refresh(game, d, &mut stats)),
-        "xbox" => xbox::refresh(game, &mut stats),
+        "xbox" => xbox::refresh(game, &mut stats, root),
         _ => data_dir.is_some_and(|d| retro::refresh(game, d, root, &mut stats)),
     };
     if refreshed && !stats.account.is_empty() {

@@ -4121,13 +4121,44 @@ impl Backend {
         raesir_backend::sync::delete_tierlist(&self.data, id)
     }
 
-    pub fn played_seconds_by_game(&self) -> HashMap<String, u64> {
+    pub fn played_history_by_game(&self) -> (HashMap<String, u64>, HashMap<String, u64>) {
         let now = raesir_backend::util::unix_now();
-        let mut by_game: HashMap<String, u64> = HashMap::new();
-        for session in self.all_time_sessions(now) {
-            *by_game.entry(session.game_key).or_default() += session.duration_seconds;
+        let mut playtimes: HashMap<String, u64> = HashMap::new();
+        let mut last_played: HashMap<String, u64> = HashMap::new();
+        for session in lock(&self.sessions).all_sessions_including_active(now) {
+            *playtimes.entry(session.game_key.clone()).or_default() += session.duration_seconds;
+            if session.ended_at > 0 {
+                let slot = last_played.entry(session.game_key).or_default();
+                *slot = (*slot).max(session.ended_at);
+            }
         }
-        by_game
+        if let Some(report) = self.latest_report() {
+            let snapshots = raesir_backend::player_stats::library_playtime_snapshots(
+                &report,
+                &self.cache.join("player-stats"),
+            );
+            for snap in snapshots {
+                if snap.playtime_seconds > 0 {
+                    let slot = playtimes.entry(snap.game_key.clone()).or_default();
+                    *slot = (*slot).max(snap.playtime_seconds);
+                }
+                if let Some(ts) = snap.last_played.filter(|&t| t > 0) {
+                    let slot = last_played.entry(snap.game_key).or_default();
+                    *slot = (*slot).max(ts);
+                }
+            }
+        }
+        (playtimes, last_played)
+    }
+
+    pub fn refresh_xbox_play_history(&self) -> usize {
+        if self.fixture.is_some() {
+            return 0;
+        }
+        raesir_backend::player_stats::refresh_xbox_play_history(
+            &self.cache.join("player-stats"),
+            false,
+        )
     }
 
     pub fn update_personal_game(

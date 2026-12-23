@@ -478,6 +478,9 @@ impl Launcher {
                                         .map(Vec::len)
                                         .unwrap_or(0);
                                     this.social = snap;
+                                    if this.social.connected {
+                                        this.friends_panel.starting_steam_until = None;
+                                    }
                                     let next_count = this
                                         .friends_panel
                                         .selected_friend
@@ -1632,7 +1635,6 @@ impl Launcher {
             .then(|| self.personal_games.get(g.source.key.as_str()))
             .flatten();
         let is_fav = pg_card.is_some_and(|p| p.favourite);
-        let card_tier = pg_card.and_then(|p| p.tier.clone());
         let alt_store_icons: Vec<&'static str> = if store_listing.is_none() {
             self.duplicate_alts
                 .get(&i)
@@ -1799,21 +1801,6 @@ impl Launcher {
                                     .justify_center()
                                     .bg(rgba(0x101010b3))
                                     .child(icon("star").size(rems(1.2)).text_color(rgb(0xf6d48b))),
-                            )
-                        })
-                        .when_some(card_tier, |d, t| {
-                            d.child(
-                                div()
-                                    .h(rems(1.9))
-                                    .px(rems(0.5))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(rgba(0x101010cc))
-                                    .text_color(rgb(0xfef08a))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(t),
                             )
                         })
                         .when_some(compatibility_icon, |d, (badge, reason)| {

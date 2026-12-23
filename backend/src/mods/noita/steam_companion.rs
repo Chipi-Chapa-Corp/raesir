@@ -66,34 +66,6 @@ fn mapping(root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn official_tool_id(apps: &steam_vdf_parser::Obj<'_>, name: &str) -> Option<u32> {
-    let entries = apps
-        .iter()
-        .filter_map(|(_, value)| {
-            value
-                .get("appinfo")
-                .unwrap_or(value)
-                .get("extended")?
-                .get("compat_tools")?
-                .as_obj()
-        })
-        .flat_map(|tools| tools.iter())
-        .collect::<Vec<_>>();
-    // Exact names win over aliases, which can overlap across architectures.
-    if let Some((_, entry)) = entries.iter().find(|(key, _)| key.as_ref() == name) {
-        return entry.get_str(&["appid"])?.parse().ok();
-    }
-    let ids = entries
-        .iter()
-        .filter(|(_, tool)| {
-            tool.get_str(&["aliases"])
-                .is_some_and(|s| s.split(',').any(|alias| alias.trim() == name))
-        })
-        .filter_map(|(_, tool)| tool.get_str(&["appid"])?.parse::<u32>().ok())
-        .collect::<std::collections::HashSet<_>>();
-    (ids.len() == 1).then(|| *ids.iter().next().unwrap())
-}
-
 fn proton(root: &Path, compat_data: &Path) -> Result<PathBuf, String> {
     // Honor an explicit per-game override ahead of the previously used prefix.
     if let Some(name) = mapping(root) {
@@ -135,20 +107,10 @@ fn proton(root: &Path, compat_data: &Path) -> Result<PathBuf, String> {
         }
         // Steam's official tools need not ship compatibilitytool.vdf. Read the
         // installed appinfo's internal tool name, never guess a folder/version.
-        let cache = root.join("appcache/appinfo.vdf");
-        if let Ok(file) = fs::File::open(cache)
-            && let Some(mut bytes) =
-                crate::util::read_limited(file, 64 * 1024 * 1024).map_err(|e| e.to_string())?
-        {
-            bytes.resize(bytes.len() + 68, 0);
-            if let Ok(apps) = steam_vdf_parser::parse_appinfo(&bytes)
-                && let Some(apps) = apps.as_obj()
-                && let Some(id) = official_tool_id(apps, &name)
-            {
-                let path = app_dir(root, id)?;
-                if path.join("proton").is_file() {
-                    return Ok(path);
-                }
+        if let Some(id) = crate::steam_ipc::compat_tool_appid(root, &name) {
+            let path = app_dir(root, id)?;
+            if path.join("proton").is_file() {
+                return Ok(path);
             }
         }
         return Err(format!(

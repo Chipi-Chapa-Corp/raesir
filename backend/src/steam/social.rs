@@ -1041,6 +1041,7 @@ fn supervisor_loop(
     avatar_dir: PathBuf,
     shutdown: Arc<AtomicBool>,
 ) {
+    let mut auto_started = false;
     while !shutdown.load(Ordering::SeqCst) {
         let clients = client_control::clients();
         let steam_available = !clients.is_empty();
@@ -1056,8 +1057,7 @@ fn supervisor_loop(
             continue;
         };
         let root = PathBuf::from(&client.root);
-        let appinfo = root.join("appcache/appinfo.vdf");
-        if let Ok(games) = crate::steam_ipc::catalog(&appinfo) {
+        if let Ok(games) = crate::steam_ipc::catalog_for_root(&root) {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             for g in games {
                 guard.app_names.entry(g.appid).or_insert(g.name);
@@ -1105,7 +1105,25 @@ fn supervisor_loop(
                 continue;
             }
             if let Ok(event) = serde_json::from_str::<SocialEvent>(trimmed) {
+                let steam_not_running = matches!(
+                    &event,
+                    SocialEvent::Disconnected { reason } if reason == "Steam is not running"
+                );
                 apply_event(&state, event);
+                if steam_not_running
+                    && !auto_started
+                    && std::env::var_os("RAESIR_DISABLE_STEAM_IPC").is_none()
+                    && std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none()
+                {
+                    auto_started = true;
+                    if client_control::start_background(&root).is_ok() {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.snapshot.connected {
+                            guard.snapshot.error = Some("Starting Steam in background…".into());
+                            guard.bump();
+                        }
+                    }
+                }
             }
         }
 

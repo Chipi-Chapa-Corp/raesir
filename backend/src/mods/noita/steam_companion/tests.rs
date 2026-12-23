@@ -324,7 +324,7 @@ fn official_mapping_uses_entry_appid_and_exact_names_ahead_of_ambiguous_aliases(
     )
     .unwrap();
     let apps = value.as_obj().unwrap();
-    assert_eq!(official_tool_id(apps, "chosen"), Some(100));
-    assert_eq!(official_tool_id(apps, "alias"), Some(100));
-    assert_eq!(official_tool_id(apps, "shared"), None);
+    assert_eq!(crate::steam_ipc::official_tool_id(apps, "chosen"), Some(100));
+    assert_eq!(crate::steam_ipc::official_tool_id(apps, "alias"), Some(100));
+    assert_eq!(crate::steam_ipc::official_tool_id(apps, "shared"), None);
 }

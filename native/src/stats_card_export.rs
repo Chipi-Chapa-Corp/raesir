@@ -293,8 +293,8 @@ fn draw_soft_shadow(
         let alpha = (strength * frac * frac * 54.).clamp(2., 90.) as u8;
         let sx = x.saturating_sub(pad);
         let sy = y.saturating_sub(pad / 2);
-        let sw = (w + pad * 2).min(CARD_WIDTH.saturating_sub(sx));
-        let sh = (h + pad * 2).min(CARD_HEIGHT.saturating_sub(sy));
+        let sw = (w + pad * 2).min(canvas.width().saturating_sub(sx));
+        let sh = (h + pad * 2).min(canvas.height().saturating_sub(sy));
         fill_rounded_rect(canvas, sx, sy, sw, sh, radius + pad / 2, Rgba([0, 0, 0, alpha]));
     }
 }
@@ -703,7 +703,7 @@ fn composite_svg(canvas: &mut RgbaImage, svg: &str) {
     let Ok(tree) = usvg::Tree::from_str(svg, &options) else {
         return;
     };
-    let Some(mut pixmap) = tiny_skia::Pixmap::new(CARD_WIDTH, CARD_HEIGHT) else {
+    let Some(mut pixmap) = tiny_skia::Pixmap::new(canvas.width(), canvas.height()) else {
         return;
     };
     resvg::render(&tree, tiny_skia::Transform::identity(), &mut pixmap.as_mut());
@@ -853,6 +853,227 @@ fn blit_rounded_alpha(
             }
         }
     }
+}
+
+pub(crate) struct TierlistExportItem {
+    pub title: String,
+    pub cover: Option<RgbaImage>,
+}
+
+pub(crate) struct TierlistExportLane {
+    pub grade: String,
+    pub accent_hex: &'static str,
+    pub items: Vec<TierlistExportItem>,
+}
+
+pub(crate) struct TierlistExportInput {
+    pub name: String,
+    pub lanes: Vec<TierlistExportLane>,
+}
+
+pub(crate) fn render_tierlist_png(input: &TierlistExportInput) -> RgbaImage {
+    const WIDTH: u32 = 1920;
+    const PAD_X: u32 = 64;
+    const HEADER_H: u32 = 132;
+    const FOOTER_H: u32 = 52;
+    const RAIL_W: u32 = 104;
+    const POSTER_W: u32 = 148;
+    const POSTER_H: u32 = 222;
+    const GAP: u32 = 16;
+    const RADIUS: u32 = 14;
+    const LANE_PAD_Y: u32 = 24;
+    const EMPTY_LANE_H: u32 = 96;
+
+    let content_w = WIDTH - PAD_X * 2 - RAIL_W;
+    let cols = ((content_w + GAP) / (POSTER_W + GAP)).max(1) as usize;
+
+    let lanes: Vec<&TierlistExportLane> = if input.lanes.iter().any(|l| !l.items.is_empty()) {
+        input.lanes.iter().filter(|l| !l.items.is_empty()).collect()
+    } else {
+        input.lanes.iter().collect()
+    };
+
+    let lane_heights: Vec<u32> = lanes
+        .iter()
+        .map(|lane| {
+            if lane.items.is_empty() {
+                EMPTY_LANE_H
+            } else {
+                let rows = lane.items.len().div_ceil(cols) as u32;
+                LANE_PAD_Y * 2 + rows * POSTER_H + (rows - 1) * GAP
+            }
+        })
+        .collect();
+
+    let total_games: usize = lanes.iter().map(|l| l.items.len()).sum();
+    let height = (HEADER_H + lane_heights.iter().sum::<u32>() + FOOTER_H).max(680);
+
+    let hero_cover = lanes
+        .iter()
+        .flat_map(|l| l.items.iter())
+        .find_map(|item| item.cover.as_ref());
+
+    let ink = [10f32, 12f32, 13f32];
+    let accent = [216f32, 136f32, 118f32];
+    let mut canvas = if let Some(cover) = hero_cover {
+        let small = DynamicImage::ImageRgba8(cover.clone())
+            .resize_to_fill(160, ((160 * height) / WIDTH).max(60), imageops::FilterType::Triangle)
+            .into_rgba8();
+        let blurred = imageops::fast_blur(&small, 14.);
+        DynamicImage::ImageRgba8(blurred)
+            .resize_exact(WIDTH, height, imageops::FilterType::CatmullRom)
+            .into_rgba8()
+    } else {
+        RgbaImage::from_pixel(WIDTH, height, Rgba([10, 12, 13, 255]))
+    };
+
+    for y in 0..height {
+        let fy = y as f32 / height as f32;
+        for x in 0..WIDTH {
+            let fx = x as f32 / WIDTH as f32;
+            let scrim = (0.76 + 0.16 * fy).clamp(0.74, 0.94);
+            let dx = (fx - 0.16) * 1.4;
+            let dy = (fy - 0.08) * 1.4;
+            let halo = (1. - (dx * dx + dy * dy).sqrt() * 1.6).max(0.).powi(2) * 0.09;
+            let hash = x.wrapping_mul(374_761_393) ^ y.wrapping_mul(668_265_263);
+            let hash = (hash ^ (hash >> 13)).wrapping_mul(1_274_126_177);
+            let grain = (((hash >> 24) & 7) as f32 - 3.5) * 0.65;
+
+            let p = canvas.get_pixel_mut(x, y);
+            for c in 0..3 {
+                let base = p.0[c] as f32 * (1. - scrim) + ink[c] * scrim;
+                let lit = base * (1. - halo) + accent[c] * halo + grain;
+                p.0[c] = lit.clamp(0., 255.) as u8;
+            }
+            p.0[3] = 255;
+        }
+    }
+
+    let mut svg = String::with_capacity(8192);
+    let _ = write!(
+        svg,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{height}" viewBox="0 0 {WIDTH} {height}">
+  <defs>
+    <linearGradient id="brand-coral" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#eaa68a"/>
+      <stop offset="55%" stop-color="#d77f6b"/>
+      <stop offset="100%" stop-color="#b75b57"/>
+    </linearGradient>
+  </defs>
+  <text x="{PAD_X}" y="78" font-family="{FONT_STACK}" font-size="44" font-weight="800" fill="#f3f5f7">{title}</text>
+  <text x="{PAD_X}" y="110" font-family="{FONT_STACK}" font-size="22" font-weight="500" fill="#9ca6ad">{count_label}</text>
+  <g transform="translate({brand_x}, 48) scale(0.145)">
+    <path d="{RAESIR_ICON_PATH}" fill="url(#brand-coral)"/>
+  </g>
+  <text x="{brand_text_x}" y="76" text-anchor="end" font-family="{FONT_STACK}" font-size="24" font-weight="700" fill="#e6eaed">Raesir</text>
+  <line x1="{PAD_X}" y1="{HEADER_H}" x2="{line_end}" y2="{HEADER_H}" stroke="#ffffff" stroke-opacity="0.10" stroke-width="1.5"/>
+"##,
+        title = escape_xml(&truncate_chars(&input.name, 48)),
+        count_label = if total_games == 1 {
+            "1 game".to_owned()
+        } else {
+            format!("{total_games} games")
+        },
+        brand_x = WIDTH - PAD_X - 122,
+        brand_text_x = WIDTH - PAD_X,
+        line_end = WIDTH - PAD_X,
+    );
+
+    let mut fallback_labels: Vec<(u32, u32, String)> = Vec::new();
+    let mut y_cursor = HEADER_H;
+    for (lane_idx, lane) in lanes.iter().enumerate() {
+        let lh = lane_heights[lane_idx];
+        let bar_h = if lane.items.is_empty() { 44 } else { 68 };
+        let bar_y = y_cursor + (lh - bar_h) / 2;
+        let letter_y = y_cursor + lh / 2 + 16;
+        let _ = write!(
+            svg,
+            r##"  <rect x="{PAD_X}" y="{bar_y}" width="5" height="{bar_h}" rx="2.5" fill="{accent}"/>
+  <text x="{lx}" y="{letter_y}" font-family="{FONT_STACK}" font-size="46" font-weight="800" fill="#f2f4f7">{grade}</text>
+"##,
+            accent = lane.accent_hex,
+            lx = PAD_X + 26,
+            grade = escape_xml(&lane.grade),
+        );
+
+        let grid_x = PAD_X + RAIL_W;
+        let grid_y = y_cursor + LANE_PAD_Y;
+        for (i, item) in lane.items.iter().enumerate() {
+            let col = (i % cols) as u32;
+            let row = (i / cols) as u32;
+            let px = grid_x + col * (POSTER_W + GAP);
+            let py = grid_y + row * (POSTER_H + GAP);
+            draw_soft_shadow(&mut canvas, px, py + 8, POSTER_W, POSTER_H, RADIUS, 18, 0.55);
+            if let Some(cover) = &item.cover {
+                let resized = DynamicImage::ImageRgba8(cover.clone())
+                    .resize_to_fill(POSTER_W, POSTER_H, imageops::FilterType::Lanczos3)
+                    .into_rgba8();
+                blit_rounded_alpha(&mut canvas, &resized, px, py, RADIUS, 1.0);
+                stroke_rounded_rect(
+                    &mut canvas,
+                    px,
+                    py,
+                    POSTER_W,
+                    POSTER_H,
+                    RADIUS,
+                    Rgba([255, 255, 255, 34]),
+                );
+            } else {
+                fill_rounded_rect(
+                    &mut canvas,
+                    px,
+                    py,
+                    POSTER_W,
+                    POSTER_H,
+                    RADIUS,
+                    Rgba([26, 29, 32, 245]),
+                );
+                stroke_rounded_rect(
+                    &mut canvas,
+                    px,
+                    py,
+                    POSTER_W,
+                    POSTER_H,
+                    RADIUS,
+                    Rgba([255, 255, 255, 28]),
+                );
+                fallback_labels.push((px + POSTER_W / 2, py + POSTER_H / 2 + 6, item.title.clone()));
+            }
+        }
+
+        y_cursor += lh;
+        if lane_idx + 1 < lanes.len() {
+            let _ = write!(
+                svg,
+                r##"  <line x1="{PAD_X}" y1="{y_cursor}" x2="{line_end}" y2="{y_cursor}" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1"/>
+"##,
+                line_end = WIDTH - PAD_X,
+            );
+        }
+    }
+
+    for (cx, cy, title) in fallback_labels {
+        let _ = write!(
+            svg,
+            r##"  <text x="{cx}" y="{cy}" text-anchor="middle" font-family="{FONT_STACK}" font-size="16" font-weight="600" fill="#d0d6dc">{label}</text>
+"##,
+            label = escape_xml(&truncate_chars(&title, 18)),
+        );
+    }
+
+    svg.push_str("</svg>");
+    composite_svg(&mut canvas, &svg);
+    canvas
+}
+
+pub(crate) fn save_tierlist_png(path: &Path, input: &TierlistExportInput) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let image = render_tierlist_png(input);
+    image
+        .save_with_format(path, ImageFormat::Png)
+        .map_err(|e| format!("Could not save tierlist PNG: {e}"))
 }
 
 #[cfg(test)]
@@ -1034,5 +1255,42 @@ mod tests {
             donut_slices: &[],
         });
         assert_eq!(steam_card.dimensions(), (CARD_WIDTH, CARD_HEIGHT));
+    }
+
+    #[test]
+    fn tierlist_export_renders_valid_png_with_and_without_covers() {
+        let cover = RgbaImage::from_fn(200, 300, |x, y| {
+            Rgba([(x % 255) as u8, (y % 255) as u8, 140, 255])
+        });
+        let input = TierlistExportInput {
+            name: "Main".into(),
+            lanes: vec![
+                TierlistExportLane {
+                    grade: "S".into(),
+                    accent_hex: "#f87171",
+                    items: vec![
+                        TierlistExportItem {
+                            title: "Noita".into(),
+                            cover: Some(cover),
+                        },
+                        TierlistExportItem {
+                            title: "Spacewar".into(),
+                            cover: None,
+                        },
+                    ],
+                },
+                TierlistExportLane {
+                    grade: "A".into(),
+                    accent_hex: "#fb923c",
+                    items: vec![],
+                },
+            ],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tierlist.png");
+        save_tierlist_png(&path, &input).unwrap();
+        let decoded = image_codec::open(&path).unwrap();
+        assert_eq!(decoded.width(), 1920);
+        assert!(decoded.height() >= 680);
     }
 }

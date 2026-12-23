@@ -30,6 +30,7 @@ pub(crate) struct FriendsPanelState {
     pub friends_scroll: ScrollHandle,
     pub chat_scroll: ScrollHandle,
     pub busy: bool,
+    pub starting_steam_until: Option<std::time::Instant>,
     pub error: Option<String>,
 }
 
@@ -45,6 +46,7 @@ impl FriendsPanelState {
             friends_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
             busy: false,
+            starting_steam_until: None,
             error: None,
         }
     }
@@ -202,7 +204,12 @@ fn game_art_thumb(cover: Option<Arc<RenderImage>>, width: f32, height: f32) -> D
         .overflow_hidden()
         .bg(rgba(0x00000044))
         .when_some(cover.clone(), |d, poster| {
-            d.child(img(poster).size_full().object_fit(ObjectFit::Cover))
+            d.child(
+                img(poster)
+                    .size_full()
+                    .rounded(rems(0.55))
+                    .object_fit(ObjectFit::Cover),
+            )
         })
         .when(cover.is_none(), |d| {
             d.flex()
@@ -232,6 +239,16 @@ impl Launcher {
         self.backend.social_set_active_chat(active);
     }
 
+    fn is_starting_steam(&self) -> bool {
+        !self.social.connected
+            && (self.friends_panel.busy
+                || self
+                    .friends_panel
+                    .starting_steam_until
+                    .is_some_and(|until| std::time::Instant::now() < until)
+                || self.social.error.as_deref() == Some("Starting Steam in background…"))
+    }
+
     pub(crate) fn toggle_friends(&mut self, cx: &mut Context<Self>) {
         self.friends_panel.open = !self.friends_panel.open;
         if self.friends_panel.open {
@@ -240,6 +257,9 @@ impl Launcher {
             self.game_menu = None;
             self.friends_panel.error = None;
             self.backend.social_refresh();
+            if !self.social.connected && self.social.steam_available && !self.is_starting_steam() {
+                self.start_steam_silent(cx);
+            }
         } else {
             self.friends_panel.status_menu_open = false;
         }
@@ -430,8 +450,13 @@ impl Launcher {
     }
 
     pub(crate) fn start_steam_silent(&mut self, cx: &mut Context<Self>) {
+        if self.social.connected || self.is_starting_steam() {
+            return;
+        }
         let backend = self.backend.clone();
         self.friends_panel.busy = true;
+        self.friends_panel.starting_steam_until =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(40));
         self.friends_panel.error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -443,7 +468,10 @@ impl Launcher {
                 this.friends_panel.busy = false;
                 match res {
                     Ok(()) => this.notice("Starting Steam in background…".into(), cx),
-                    Err(err) => this.friends_panel.error = Some(err),
+                    Err(err) => {
+                        this.friends_panel.starting_steam_until = None;
+                        this.friends_panel.error = Some(err);
+                    }
                 }
                 cx.notify();
             })
@@ -752,6 +780,7 @@ impl Launcher {
             });
 
         if !snap.connected {
+            let starting = self.is_starting_steam();
             return col.child(
                 div()
                     .flex_1()
@@ -767,34 +796,35 @@ impl Launcher {
                             .text_size(rems(TEXT_TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme::TEXT_HI))
-                            .child("Steam Friends offline"),
+                            .child(if starting {
+                                "Connecting to Steam…"
+                            } else {
+                                "Steam Friends offline"
+                            }),
                     )
                     .child(
                         div()
                             .text_size(rems(TEXT_BODY))
                             .text_color(rgb(theme::TEXT_DIM))
                             .text_center()
-                            .child(snap.error.clone().unwrap_or_else(|| {
-                                "Start Steam silently in the background to chat and join games."
-                                    .into()
-                            })),
+                            .child(if starting {
+                                "Starting Steam silently in the background…".to_owned()
+                            } else {
+                                snap.error.clone().unwrap_or_else(|| {
+                                    "Start Steam silently in the background to chat and join games."
+                                        .into()
+                                })
+                            }),
                     )
-                    .when(snap.steam_available, |d| {
+                    .when(snap.steam_available && !starting, |d| {
                         d.child(
-                            primary_join_button(
-                                "friends-start-steam-btn",
-                                if self.friends_panel.busy {
-                                    "Starting Steam…"
-                                } else {
-                                    "Start Steam"
-                                },
-                            )
-                            .mt(rems(0.35))
-                            .h(rems(2.35))
-                            .px(rems(1.1))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_steam_silent(cx);
-                            })),
+                            primary_join_button("friends-start-steam-btn", "Start Steam")
+                                .mt(rems(0.35))
+                                .h(rems(2.35))
+                                .px(rems(1.1))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_steam_silent(cx);
+                                })),
                         )
                     }),
             );

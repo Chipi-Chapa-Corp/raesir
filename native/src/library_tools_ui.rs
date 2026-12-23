@@ -1,8 +1,12 @@
 use crate::{
-    CARD_TITLE_FONT_SIZE, Launcher, STORE_NAMES, STORES, UninstallTarget,
+    CARD_TITLE_FONT_SIZE, Launcher, STORE_NAMES, STORES, UninstallTarget, artwork,
     header::{self, button as icon_button, button_tooltip},
     icons::icon,
     library::{LibrarySort, LibraryViewMode, fuzzy_match_score},
+    stats_card_export::{
+        TierlistExportInput, TierlistExportItem, TierlistExportLane, extract_rgba,
+        save_tierlist_png,
+    },
     theme,
     views::{choice_chip, input_container, modal, text_button},
 };
@@ -58,10 +62,69 @@ pub(crate) struct TierlistState {
     pub _search_sub: Subscription,
     pub name_editor: Option<TierlistNameEditor>,
     pub confirm_delete: bool,
+    pub exporting: bool,
+    pub loading_history: bool,
     pub playtimes: HashMap<String, u64>,
+    pub last_played: HashMap<String, u64>,
     pub backdrop_source: Option<(String, usize)>,
     pub backdrop_blur: Option<Arc<RenderImage>>,
     pub scroll: ScrollHandle,
+}
+
+const TEST_BRANCH_SUFFIXES: &[&str] = &[
+    "(game preview)",
+    "game preview",
+    "public test server",
+    "public testing",
+    "public test",
+    "test server",
+    "test branch",
+    "unstable",
+    "pts",
+];
+
+fn strip_test_branch_suffix(title: &str) -> (&str, bool) {
+    let mut current = title.trim();
+    let mut stripped_any = false;
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut next_val = None;
+        for &suffix in TEST_BRANCH_SUFFIXES {
+            if let Some(prefix) = lower.strip_suffix(suffix) {
+                let boundary = prefix.is_empty()
+                    || prefix
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !c.is_alphanumeric());
+                if boundary {
+                    let candidate = current[..prefix.len()].trim_end_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | '·' | '|' | '/')
+                    });
+                    if !candidate.is_empty() {
+                        next_val = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        match next_val {
+            Some(next) if next.len() < current.len() => {
+                current = next;
+                stripped_any = true;
+            }
+            _ => return (current, stripped_any),
+        }
+    }
+}
+
+fn tierlist_group_key(game: &raesir_backend::model::LibraryGame) -> String {
+    let (clean_title, changed) = strip_test_branch_suffix(&game.title);
+    if !changed {
+        return raesir_backend::store_search::store_group_key(game);
+    }
+    let mut normalized = game.clone();
+    normalized.title = clean_title.to_owned();
+    raesir_backend::store_search::store_group_key(&normalized)
 }
 
 #[derive(Clone)]
@@ -79,9 +142,9 @@ struct TierDragPreview {
 impl Render for TierDragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(rems(5.0))
-            .h(rems(7.5))
-            .rounded(rems(0.75))
+            .w(rems(8.5))
+            .h(rems(12.75))
+            .rounded(rems(0.8))
             .overflow_hidden()
             .bg(rgb(0x141414))
             .shadow(theme::floating_shadow())
@@ -90,7 +153,7 @@ impl Render for TierDragPreview {
                 Some(image) => img(image.clone())
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .rounded(rems(0.75))
+                    .rounded(rems(0.8))
                     .into_any_element(),
                 None => div()
                     .size_full()
@@ -897,6 +960,11 @@ impl Launcher {
         .into_any_element()
     }
 
+    pub(crate) fn what_to_play_artwork_index(&self) -> Option<usize> {
+        let key = self.what_to_play.as_ref()?.picked_key.as_deref()?;
+        self.games.iter().position(|g| g.source.key == key)
+    }
+
     pub(crate) fn open_tierlist(&mut self, cx: &mut Context<Self>) {
         self.menu = false;
         self.filters_open = false;
@@ -910,20 +978,42 @@ impl Launcher {
             _search_sub: search_sub,
             name_editor: None,
             confirm_delete: false,
+            exporting: false,
+            loading_history: true,
             playtimes: HashMap::new(),
+            last_played: HashMap::new(),
             backdrop_source: None,
             backdrop_blur: None,
             scroll: ScrollHandle::new(),
         });
         let backend = self.backend.clone();
         cx.spawn(async move |this, cx| {
-            let playtimes = cx
+            let b1 = backend.clone();
+            let (playtimes, last_played) = cx
                 .background_executor()
-                .spawn(async move { backend.played_seconds_by_game() })
+                .spawn(async move { b1.played_history_by_game() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let Some(state) = &mut this.tierlist {
                     state.playtimes = playtimes;
+                    state.last_played = last_played;
+                    cx.notify();
+                }
+            });
+            let refreshed = cx
+                .background_executor()
+                .spawn(async move {
+                    let count = backend.refresh_xbox_play_history();
+                    (count > 0).then(|| backend.played_history_by_game())
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(state) = &mut this.tierlist {
+                    state.loading_history = false;
+                    if let Some((playtimes, last_played)) = refreshed {
+                        state.playtimes = playtimes;
+                        state.last_played = last_played;
+                    }
                     cx.notify();
                 }
             });
@@ -1146,7 +1236,30 @@ impl Launcher {
             s.selected_key = None;
             s.confirm_delete = false;
         }
+        let target_group = self
+            .games
+            .iter()
+            .find(|g| g.source.key == game_key)
+            .map(|g| tierlist_group_key(&g.source))
+            .filter(|k| !k.is_empty() && k != game_key);
+        let duplicate_ranked_keys: Vec<String> = target_group
+            .map(|gkey| {
+                self.games
+                    .iter()
+                    .filter(|g| {
+                        g.source.key != game_key
+                            && tierlist_group_key(&g.source) == gkey
+                            && self.active_tier_for(&active_id, &g.source.key).is_some()
+                    })
+                    .map(|g| g.source.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         if active_id == DEFAULT_TIERLIST_ID {
+            for dup_key in duplicate_ranked_keys {
+                self.mutate_personal_game(&dup_key, |pg| pg.tier = None, cx);
+            }
             self.mutate_personal_game(
                 game_key,
                 move |pg| pg.tier = grade.map(str::to_owned),
@@ -1155,6 +1268,9 @@ impl Launcher {
             return;
         }
         if let Some(list) = self.custom_tierlists.get_mut(&active_id) {
+            for dup_key in &duplicate_ranked_keys {
+                list.entries.remove(dup_key);
+            }
             match grade {
                 Some(g) => {
                     list.entries.insert(game_key.to_owned(), g.to_owned());
@@ -1170,7 +1286,12 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { backend.set_tierlist_entry(&active_id, &key_owned, grade) })
+                .spawn(async move {
+                    for dup_key in duplicate_ranked_keys {
+                        let _ = backend.set_tierlist_entry(&active_id, &dup_key, None);
+                    }
+                    backend.set_tierlist_entry(&active_id, &key_owned, grade)
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
@@ -1207,7 +1328,12 @@ impl Launcher {
         steam_secs.max(tracked)
     }
 
-    fn game_is_played(&self, g: &crate::Game, playtimes: &HashMap<String, u64>) -> bool {
+    fn game_is_played(
+        &self,
+        g: &crate::Game,
+        playtimes: &HashMap<String, u64>,
+        last_played: &HashMap<String, u64>,
+    ) -> bool {
         if self.game_playtime_seconds(g, playtimes) > 0 {
             return true;
         }
@@ -1218,6 +1344,12 @@ impl Launcher {
         {
             return true;
         }
+        if last_played
+            .get(g.source.key.as_str())
+            .is_some_and(|&ts| ts > 0)
+        {
+            return true;
+        }
         self.personal_games.get(g.source.key.as_str()).is_some_and(|p| {
             p.tier.is_some()
                 || matches!(
@@ -1225,6 +1357,167 @@ impl Launcher {
                     Some("playing" | "completed" | "dropped")
                 )
         })
+    }
+
+    fn tierlist_display_name(&self, id: &str) -> String {
+        if let Some(list) = self.custom_tierlists.get(id)
+            && !list.name.trim().is_empty()
+        {
+            return list.name.clone();
+        }
+        if id == DEFAULT_TIERLIST_ID {
+            "Played".into()
+        } else {
+            "Tierlist".into()
+        }
+    }
+
+    fn export_tierlist_png(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.tierlist.as_ref().filter(|s| !s.exporting) else {
+            return;
+        };
+        let active_id = state.active_id.clone();
+        let raw_name = self.tierlist_display_name(&active_id);
+        let name = if raw_name.to_ascii_lowercase().ends_with("tierlist") {
+            raw_name.clone()
+        } else {
+            format!("{raw_name} Tierlist")
+        };
+        let (by_tier, _) = self.tierlist_buckets(state, "");
+        let total_ranked: usize = by_tier.iter().map(|(_, list)| list.len()).sum();
+        if total_ranked == 0 {
+            self.notice("Rank at least one game before exporting".into(), cx);
+            return;
+        }
+
+        let lane_specs: Vec<(
+            String,
+            &'static str,
+            Vec<(String, Option<Arc<RenderImage>>, raesir_backend::model::LibraryGame)>,
+        )> = by_tier
+            .into_iter()
+            .map(|(grade, indices)| {
+                let accent = match grade {
+                    "S" => "#f87171",
+                    "A" => "#fb923c",
+                    "B" => "#facc15",
+                    "C" => "#4ade80",
+                    _ => "#60a5fa",
+                };
+                let items = indices
+                    .into_iter()
+                    .filter_map(|idx| {
+                        let g = self.games.get(idx)?;
+                        let img = g.poster.clone().or_else(|| g.card_poster.clone());
+                        Some((g.title.clone(), img, g.source.clone()))
+                    })
+                    .collect();
+                (grade.to_owned(), accent, items)
+            })
+            .collect();
+
+        let slug: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = slug.trim_matches('-');
+        let filename = if slug.is_empty() {
+            "raesir-tierlist.png".to_owned()
+        } else {
+            format!("raesir-{slug}.png")
+        };
+        let directory = dirs::picture_dir()
+            .or_else(dirs::download_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| self.backend.data.clone());
+
+        if let Some(state) = self.tierlist.as_mut() {
+            state.exporting = true;
+        }
+        cx.notify();
+
+        let backend = self.backend.clone();
+        let prompt = cx.prompt_for_new_path(&directory, Some(&filename));
+        cx.spawn(async move |this, cx| {
+            let chosen = prompt.await;
+            let path = match chosen {
+                Ok(Ok(Some(path))) => Some(path),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(s) = this.tierlist.as_mut() {
+                            s.exporting = false;
+                        }
+                        this.notice(error.to_string(), cx);
+                    });
+                    return;
+                }
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(s) = this.tierlist.as_mut() {
+                            s.exporting = false;
+                        }
+                        this.notice(error.to_string(), cx);
+                    });
+                    return;
+                }
+            };
+            let Some(mut path) = path else {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(s) = this.tierlist.as_mut() {
+                        s.exporting = false;
+                    }
+                    cx.notify();
+                });
+                return;
+            };
+            if path.extension().is_none() {
+                path.set_extension("png");
+            }
+            let save_path = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let lanes = lane_specs
+                        .into_iter()
+                        .map(|(grade, accent_hex, items)| {
+                            let items = items
+                                .into_iter()
+                                .map(|(title, cached_img, source)| {
+                                    let render_img = cached_img
+                                        .or_else(|| artwork::load_poster(&backend.cache, &source));
+                                    let cover = render_img.as_deref().and_then(extract_rgba);
+                                    TierlistExportItem { title, cover }
+                                })
+                                .collect();
+                            TierlistExportLane {
+                                grade,
+                                accent_hex,
+                                items,
+                            }
+                        })
+                        .collect();
+                    save_tierlist_png(&save_path, &TierlistExportInput { name, lanes })
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(s) = this.tierlist.as_mut() {
+                    s.exporting = false;
+                }
+                match result {
+                    Ok(()) => this.notice(format!("Saved tierlist to {}", path.display()), cx),
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn tierlist_buckets(
@@ -1249,7 +1542,7 @@ impl Launcher {
                 if searching {
                     return fuzzy_match_score(g, &q, pg).is_some();
                 }
-                if !ranked && !self.game_is_played(g, &state.playtimes) {
+                if !ranked && !self.game_is_played(g, &state.playtimes, &state.last_played) {
                     return false;
                 }
                 true
@@ -1262,13 +1555,19 @@ impl Launcher {
             let gb = &self.games[b];
             let ra = self.active_tier_for(active_id, &ga.source.key).is_some();
             let rb = self.active_tier_for(active_id, &gb.source.key).is_some();
+            let ta = strip_test_branch_suffix(&ga.title).1;
+            let tb = strip_test_branch_suffix(&gb.title).1;
             let pa = self.game_playtime_seconds(ga, &state.playtimes);
             let pb = self.game_playtime_seconds(gb, &state.playtimes);
             let ia = ga.installed(1, self.host) == 1;
             let ib = gb.installed(1, self.host) == 1;
+            let oa = ga.source.in_library && !ga.source.game_pass;
+            let ob = gb.source.in_library && !gb.source.game_pass;
             rb.cmp(&ra)
+                .then_with(|| ta.cmp(&tb))
                 .then_with(|| pb.cmp(&pa))
                 .then_with(|| ib.cmp(&ia))
+                .then_with(|| ob.cmp(&oa))
                 .then_with(|| ga.title.cmp(&gb.title))
         });
 
@@ -1280,8 +1579,8 @@ impl Launcher {
         for idx in candidates {
             let g = &self.games[idx];
             let tier = self.active_tier_for(active_id, &g.source.key);
-            let gkey = raesir_backend::store_search::store_group_key(&g.source);
-            if !gkey.is_empty() && gkey != g.source.key && !seen_groups.insert(gkey) && tier.is_none() {
+            let gkey = tierlist_group_key(&g.source);
+            if !gkey.is_empty() && gkey != g.source.key && !seen_groups.insert(gkey) {
                 continue;
             }
             if let Some(slot) = tier.and_then(|t| by_tier.iter_mut().find(|(k, _)| *k == t)) {
@@ -1299,11 +1598,36 @@ impl Launcher {
         };
         let query = state.search.read(cx).as_str().to_owned();
         let (by_tier, unranked) = self.tierlist_buckets(state, &query);
+        let zoom = self.zoom.max(1.);
+        let content_w = (self.header_state.viewport - zoom * 4.6).max(zoom * 16.);
+        let cols = ((content_w / (zoom * 9.6)).floor() as usize).max(1);
+        let row_px = zoom * 13.85;
+        let tiers_px: f32 = by_tier
+            .iter()
+            .map(|(_, list)| {
+                if list.is_empty() {
+                    zoom * 7.2
+                } else {
+                    let r = list.len().div_ceil(cols.saturating_sub(1).max(1));
+                    zoom * (1.8 + r as f32 * 13.85)
+                }
+            })
+            .sum::<f32>()
+            + zoom * 7.5;
+        let scroll_y = (-f32::from(state.scroll.offset().y)).max(0.);
+        let unranked_scroll = (scroll_y - tiers_px).max(0.);
+        let first_row = (unranked_scroll / row_px).floor() as usize;
+        let visible_rows = (self.viewport_height / row_px).ceil() as usize + 2;
+        let start = first_row.saturating_sub(3) * cols;
+        let end = ((first_row + visible_rows + 5) * cols).min(unranked.len());
+
         let mut indices = Vec::new();
         for (_, list) in by_tier {
             indices.extend(list);
         }
-        indices.extend(unranked.into_iter().take(200));
+        if start < end {
+            indices.extend_from_slice(&unranked[start..end]);
+        }
         indices
     }
 
@@ -1352,6 +1676,8 @@ impl Launcher {
         let is_custom = active_id != DEFAULT_TIERLIST_ID;
         let selected_key = state.selected_key.clone();
         let confirm_delete = state.confirm_delete;
+        let exporting = state.exporting;
+        let loading_history = state.loading_history;
         let blurred_backdrop = state.backdrop_blur.clone();
         let scroll = state.scroll.clone();
         let playtimes = state.playtimes.clone();
@@ -1359,18 +1685,13 @@ impl Launcher {
         let mut custom_tabs: Vec<(String, String, u64)> = self
             .custom_tierlists
             .values()
+            .filter(|l| l.id != DEFAULT_TIERLIST_ID)
             .map(|l| (l.id.clone(), l.name.clone(), l.created_at))
             .collect();
         custom_tabs.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.1.cmp(&b.1)));
 
-        let active_name = if is_custom {
-            self.custom_tierlists
-                .get(&active_id)
-                .map(|l| l.name.clone())
-                .unwrap_or_default()
-        } else {
-            "Played".into()
-        };
+        let default_name = self.tierlist_display_name(DEFAULT_TIERLIST_ID);
+        let active_name = self.tierlist_display_name(&active_id);
 
         let back_pill = header::pill()
             .id("tier-back-library")
@@ -1474,7 +1795,7 @@ impl Launcher {
                 .child(
                     pill_tab(
                         "tier-tab-played".into(),
-                        "Played".into(),
+                        default_name,
                         active_id == DEFAULT_TIERLIST_ID,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1513,19 +1834,19 @@ impl Launcher {
                             );
                         })),
                 )
+                .child(
+                    button_tooltip(icon_button("tier-rename", "edit", false), "Rename tierlist")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_tierlist_name_editor(
+                                TierlistNameMode::Rename(rename_id.clone()),
+                                &rename_initial,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
                 .when(is_custom, |d| {
-                    d.child(
-                        button_tooltip(icon_button("tier-rename", "edit", false), "Rename")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.start_tierlist_name_editor(
-                                    TierlistNameMode::Rename(rename_id.clone()),
-                                    &rename_initial,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    )
-                    .child(if confirm_delete {
+                    d.child(if confirm_delete {
                         div()
                             .id("tier-delete-confirm")
                             .px(rems(0.85))
@@ -1565,6 +1886,27 @@ impl Launcher {
         )
         .w(rems(19.));
 
+        let export_pill = header::pill()
+            .id("tier-export-png")
+            .px(rems(1.0))
+            .h(rems(header::BAR_HEIGHT))
+            .gap(rems(0.45))
+            .when(exporting, |d| d.opacity(0.6).cursor_default())
+            .when(!exporting, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.export_tierlist_png(cx);
+                    }))
+            })
+            .child(icon("install").size(rems(1.1)))
+            .child(
+                div()
+                    .text_size(rems(CARD_TITLE_FONT_SIZE))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(if exporting { "Exporting…" } else { "Export PNG" }),
+            );
+
         let top_bar = div()
             .absolute()
             .top(rems(0.7))
@@ -1590,6 +1932,7 @@ impl Launcher {
                     .items_center()
                     .gap(rems(0.6))
                     .child(search_pill)
+                    .child(export_pill)
                     .when(crate::client_titlebar(window), |d| {
                         d.child(header::window_controls(
                             cx.weak_entity(),
@@ -1600,7 +1943,10 @@ impl Launcher {
 
         let searching = !query.trim().is_empty();
         let unranked_count = unranked.len();
-        let show_unranked = searching || unranked_count > 0 || by_tier.iter().any(|(_, l)| !l.is_empty());
+        let show_unranked = searching
+            || loading_history
+            || unranked_count > 0
+            || by_tier.iter().any(|(_, l)| !l.is_empty());
 
         let selected_dock = selected_key.clone().map(|sel_key| {
             let game = self.games.iter().find(|g| g.source.key == sel_key);
@@ -1733,19 +2079,18 @@ impl Launcher {
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&scroll)
-                    .pt(rems(4.4))
-                    .pb(rems(5.0))
-                    .px(rems(2.6))
+                    .pt(rems(4.5))
+                    .pb(rems(5.5))
+                    .px(rems(1.8))
                     .child(
                         div()
                             .w_full()
-                            .max_w(rems(108.))
-                            .mx_auto()
                             .flex()
                             .flex_col()
                             .children(by_tier.into_iter().enumerate().map(|(t_idx, (grade, list))| {
                                 let pal = tier_palette(grade);
                                 let sel_for_row = selected_key.clone();
+                                let populated = !list.is_empty();
                                 div()
                                     .flex()
                                     .flex_col()
@@ -1755,10 +2100,10 @@ impl Launcher {
                                             .id(("tier-row", t_idx))
                                             .flex()
                                             .items_center()
-                                            .gap(rems(1.4))
-                                            .py(rems(0.55))
-                                            .px(rems(0.5))
-                                            .rounded(rems(0.85))
+                                            .gap(rems(1.8))
+                                            .py(rems(if populated { 0.9 } else { 0.55 }))
+                                            .px(rems(0.6))
+                                            .rounded(rems(0.9))
                                             .on_drag_over::<TierDrag>(move |style, _, _, _| {
                                                 style.bg(linear_gradient(
                                                     90.,
@@ -1789,22 +2134,22 @@ impl Launcher {
                                             })
                                             .child(
                                                 div()
-                                                    .w(rems(3.8))
-                                                    .min_h(rems(6.4))
+                                                    .w(rems(5.0))
+                                                    .min_h(rems(if populated { 12.75 } else { 5.8 }))
                                                     .flex_none()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(rems(0.9))
+                                                    .gap(rems(1.1))
                                                     .child(
                                                         div()
-                                                            .w(px(3.))
-                                                            .h(rems(2.5))
+                                                            .w(px(4.))
+                                                            .h(rems(if populated { 4.2 } else { 2.8 }))
                                                             .rounded_full()
                                                             .bg(rgb(pal.accent)),
                                                     )
                                                     .child(
                                                         div()
-                                                            .text_size(rems(2.15))
+                                                            .text_size(rems(2.75))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(rgb(pal.fg))
                                                             .child(grade),
@@ -1814,11 +2159,11 @@ impl Launcher {
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .min_h(rems(6.4))
+                                                    .min_h(rems(if populated { 12.75 } else { 5.8 }))
                                                     .flex()
                                                     .flex_wrap()
                                                     .items_center()
-                                                    .gap(rems(0.75))
+                                                    .gap(rems(1.1))
                                                     .children(list.into_iter().map(|g_idx| {
                                                         self.tier_game_tile(
                                                             g_idx,
@@ -1836,12 +2181,12 @@ impl Launcher {
                                         .id("tier-unranked-zone")
                                         .flex()
                                         .flex_col()
-                                        .gap(rems(0.9))
-                                        .mt(rems(0.6))
-                                        .pt(rems(0.9))
-                                        .px(rems(0.5))
-                                        .pb(rems(1.))
-                                        .rounded(rems(0.85))
+                                        .gap(rems(1.15))
+                                        .mt(rems(0.8))
+                                        .pt(rems(1.1))
+                                        .px(rems(0.6))
+                                        .pb(rems(1.5))
+                                        .rounded(rems(0.9))
                                         .on_drag_over::<TierDrag>(|style, _, _, _| {
                                             style.bg(rgba(0xffffff0c))
                                         })
@@ -1857,10 +2202,10 @@ impl Launcher {
                                             div()
                                                 .flex()
                                                 .items_baseline()
-                                                .gap(rems(0.6))
+                                                .gap(rems(0.75))
                                                 .child(
                                                     div()
-                                                        .text_size(rems(1.3))
+                                                        .text_size(rems(1.5))
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .text_color(rgb(theme::TEXT_HI))
                                                         .child(if searching {
@@ -1871,6 +2216,7 @@ impl Launcher {
                                                 )
                                                 .child(
                                                     div()
+                                                        .text_size(rems(1.2))
                                                         .text_color(rgb(theme::TEXT_DIM))
                                                         .child(unranked_count.to_string()),
                                                 ),
@@ -1879,7 +2225,7 @@ impl Launcher {
                                             div()
                                                 .flex()
                                                 .flex_wrap()
-                                                .gap(rems(0.75))
+                                                .gap(rems(1.1))
                                                 .children(unranked.into_iter().map(|g_idx| {
                                                     self.tier_game_tile(
                                                         g_idx,
@@ -1887,7 +2233,40 @@ impl Launcher {
                                                         &playtimes,
                                                         cx,
                                                     )
-                                                })),
+                                                }))
+                                                .when(loading_history && !searching, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w(rems(8.5))
+                                                            .h(rems(12.75))
+                                                            .rounded(rems(0.8))
+                                                            .bg(rgba(0xffffff08))
+                                                            .border_1()
+                                                            .border_color(rgba(0xffffff16))
+                                                            .px(rems(0.9))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .gap(rems(0.65))
+                                                            .text_center()
+                                                            .child(
+                                                                icon("refresh")
+                                                                    .size(rems(1.6))
+                                                                    .text_color(rgb(theme::TEXT_DIM)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(rems(
+                                                                        CARD_TITLE_FONT_SIZE,
+                                                                    ))
+                                                                    .text_color(rgb(
+                                                                        theme::TEXT_DIM,
+                                                                    ))
+                                                                    .child("Syncing Xbox…"),
+                                                            ),
+                                                    )
+                                                }),
                                         ),
                                 )
                             }),
@@ -1924,10 +2303,10 @@ impl Launcher {
         let tile = div()
             .id(("tier-game", g_idx))
             .relative()
-            .w(rems(4.8))
-            .h(rems(7.2))
+            .w(rems(8.5))
+            .h(rems(12.75))
             .flex_none()
-            .rounded(rems(0.75))
+            .rounded(rems(0.8))
             .overflow_hidden()
             .cursor_grab()
             .bg(rgb(0x16181a))
@@ -1960,7 +2339,7 @@ impl Launcher {
                 Some(img_arc) => img(img_arc)
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .rounded(rems(0.75))
+                    .rounded(rems(0.8))
                     .into_any_element(),
                 None => div()
                     .size_full()
@@ -2718,5 +3097,27 @@ impl Launcher {
             )
             .child(panel)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{strip_test_branch_suffix, tierlist_group_key};
+
+    #[test]
+    fn tierlist_group_key_collapses_unstable_and_test_branches() {
+        let mk = |store, id, title| {
+            raesir_backend::catalog::entry(store, id, title, vec![], "fixture")
+        };
+        assert_eq!(
+            tierlist_group_key(&mk("steam", "367540", "Starbound - Unstable")),
+            tierlist_group_key(&mk("steam", "211820", "Starbound"))
+        );
+        assert_eq!(
+            tierlist_group_key(&mk("epic_v2", "2", "Chivalry 2 - Public Testing")),
+            tierlist_group_key(&mk("epic_v2", "1", "Chivalry 2"))
+        );
+        assert!(strip_test_branch_suffix("Starbound - Unstable").1);
+        assert!(!strip_test_branch_suffix("Starbound").1);
     }
 }

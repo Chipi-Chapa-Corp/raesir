@@ -133,15 +133,10 @@ fn run_steam_ipc(
     // Serialize startup requests so a second Play can reuse the same client.
     static LAUNCH: Mutex<()> = Mutex::new(());
     let _launch = LAUNCH.lock().unwrap_or_else(|e| e.into_inner());
-    let root_text = root.to_string_lossy();
     launch_through_ipc(
         action,
         || {
-            if snapshot()
-                .processes()
-                .values()
-                .any(|process| belongs_to(process, &root_text))
-            {
+            if client_running(root) {
                 return Ok(());
             }
             crate::actions::dispatch_background(start_target)
@@ -152,7 +147,7 @@ fn run_steam_ipc(
     )
 }
 
-pub fn start_background(root: &Path) -> Result<(), String> {
+fn client_running(root: &Path) -> bool {
     let root_text = root
         .canonicalize()
         .unwrap_or_else(|_| root.to_path_buf())
@@ -163,13 +158,45 @@ pub fn start_background(root: &Path) -> Result<(), String> {
         .values()
         .any(|process| belongs_to(process, &root_text))
     {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if root_text.contains("com.valvesoftware.Steam")
+        && let Some(flatpak) = find_program("flatpak")
+        && let Ok(output) = Command::new(flatpak)
+            .args(["ps", "--columns=application"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        && output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .any(|line| line.trim() == "com.valvesoftware.Steam")
+    {
+        return true;
+    }
+    false
+}
+
+pub fn start_background(root: &Path) -> Result<(), String> {
+    if env::var_os("RAESIR_DISABLE_STEAM_IPC").is_some() {
+        return Err("Steam IPC is disabled for isolated diagnostics".into());
+    }
+    static LAST_START: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut last = LAST_START.lock().unwrap_or_else(|e| e.into_inner());
+    if client_running(root) {
+        return Ok(());
+    }
+    if last.is_some_and(|started| started.elapsed() < Duration::from_secs(45)) {
         return Ok(());
     }
     let (program, mut argv) =
         steam_launcher(root).ok_or("Could not find a local Steam client to start")?;
     argv.extend(STEAM_BACKGROUND_FLAGS.map(str::to_owned));
     let target = crate::catalog::command("Steam", program.to_string_lossy().into_owned(), argv);
-    crate::actions::dispatch_background(&target.target)
+    crate::actions::dispatch_background(&target.target)?;
+    *last = Some(Instant::now());
+    Ok(())
 }
 
 pub(crate) fn launch_app(

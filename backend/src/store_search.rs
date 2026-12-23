@@ -515,8 +515,55 @@ fn append_matching_owned_entries(
     }
 }
 
+fn strip_group_title_suffixes(title: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "(pc)",
+        "(windows)",
+        "(windows 10)",
+        "(win10)",
+        "digital standard edition",
+        "standard edition",
+        "windows 10 edition",
+        "windows edition",
+        "pc edition",
+        "for windows 10",
+        "for windows",
+        "base game",
+        "windows 10",
+        "windows",
+        "pc",
+    ];
+    let mut current = title.trim();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let mut stripped = None;
+        for &suffix in SUFFIXES {
+            if let Some(prefix) = lower.strip_suffix(suffix) {
+                let boundary = prefix.is_empty()
+                    || prefix
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !c.is_alphanumeric());
+                if boundary {
+                    let candidate = current[..prefix.len()].trim_end_matches(|c: char| {
+                        c.is_whitespace() || matches!(c, '-' | '–' | '—' | ':' | '·' | '|' | '/')
+                    });
+                    if !candidate.is_empty() {
+                        stripped = Some(candidate);
+                        break;
+                    }
+                }
+            }
+        }
+        match stripped {
+            Some(next) if next.len() < current.len() => current = next,
+            _ => return current,
+        }
+    }
+}
+
 pub fn store_group_key(game: &LibraryGame) -> String {
-    let mut key = catalog::title_key(&game.title);
+    let mut key = catalog::title_key(strip_group_title_suffixes(&game.title));
     for suffix in ["standardedition", "forwindows", "windowsedition", "pcedition"] {
         if let Some(stripped) = key.strip_suffix(suffix)
             && !stripped.is_empty()
@@ -2905,6 +2952,36 @@ mod tests {
         assert_eq!(
             deduplicate_store_targets(&["epic".into()]),
             vec!["epic".to_string()]
+        );
+    }
+
+    #[test]
+    fn store_group_key_strips_stacked_platform_and_standard_edition_suffixes() {
+        let mk = |store, id, title| catalog::entry(store, id, title, vec![], "fixture");
+        assert_eq!(
+            store_group_key(&mk("xbox", "1", "DOOM Eternal Standard Edition (PC)")),
+            store_group_key(&mk("steam", "782330", "DOOM Eternal"))
+        );
+        assert_eq!(
+            store_group_key(&mk("xbox", "2", "Dead by Daylight Windows")),
+            store_group_key(&mk("steam", "381210", "Dead by Daylight"))
+        );
+        assert_eq!(
+            store_group_key(&mk(
+                "xbox",
+                "3",
+                "Call of Duty®: Black Ops 6 - Standard Edition (Windows)"
+            )),
+            store_group_key(&mk("steam", "4", "Call of Duty: Black Ops 6"))
+        );
+        assert_eq!(
+            store_group_key(&mk("xbox", "5", "Cities: Skylines - Windows 10 Edition")),
+            store_group_key(&mk("steam", "6", "Cities: Skylines"))
+        );
+        assert_eq!(store_group_key(&mk("steam", "7", "NPC")), "npc");
+        assert_ne!(
+            store_group_key(&mk("xbox", "8", "DOOM Eternal: The Ancient Gods - Part One (PC)")),
+            store_group_key(&mk("steam", "782330", "DOOM Eternal"))
         );
     }
 

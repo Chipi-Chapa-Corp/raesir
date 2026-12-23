@@ -309,6 +309,63 @@ pub(crate) fn player_achievement_page(
     query(command, timeout, "Xbox achievements could not be loaded").ok()
 }
 
+pub(crate) fn player_title_history(
+    client: &Path,
+    profile: &str,
+    timeout: Duration,
+) -> Option<Value> {
+    let mut command = host_command(client);
+    command.args([
+        "--profile",
+        profile,
+        "collections",
+        "https://titlehub.xboxlive.com/users/xuid({XUID})/titles/titlehistory/decoration/stats,achievement",
+        "--relying-party",
+        "http://xboxlive.com",
+        "--header",
+        "x-xbl-contract-version:2",
+        "--header",
+        "Accept-Language:en-US",
+    ]);
+    query(command, timeout, "Xbox title history could not be loaded").ok()
+}
+
+pub(crate) fn player_minutes_played_batch(
+    client: &Path,
+    profile: &str,
+    xuid: &str,
+    title_ids: &[&str],
+    timeout: Duration,
+) -> Option<Value> {
+    if title_ids.is_empty() {
+        return None;
+    }
+    let stats: Vec<Value> = title_ids
+        .iter()
+        .map(|tid| json!({ "name": "MinutesPlayed", "titleid": tid }))
+        .collect();
+    let body = json!({
+        "arrangebyfield": "xuid",
+        "xuids": [xuid],
+        "stats": stats,
+    })
+    .to_string();
+    let mut command = host_command(client);
+    command.args([
+        "--profile",
+        profile,
+        "collections",
+        "https://userstats.xboxlive.com/batch",
+        "--relying-party",
+        "http://xboxlive.com",
+        "--header",
+        "x-xbl-contract-version:2",
+        "--body",
+        &body,
+    ]);
+    query(command, timeout, "Xbox playtime stats could not be loaded").ok()
+}
+
 fn achievements_url(title_id: u32, continuation: Option<&str>) -> String {
     let mut url = format!(
         "https://achievements.xboxlive.com/users/xuid({{XUID}})/achievements?titleId={title_id}&types=Persistent&maxItems=100"

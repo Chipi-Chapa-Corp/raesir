@@ -52,6 +52,7 @@ pub(crate) struct StatsModalState {
     pub goal_picker_open: bool,
     pub exporting: bool,
     pub blur_cache: HashMap<String, Arc<RenderImage>>,
+    pub recap_keys: Vec<String>,
 }
 
 impl StatsModalState {
@@ -126,16 +127,16 @@ impl Launcher {
                 }
             }
         }
-        let top_keys: Vec<String> = stats
-            .top_games
-            .iter()
-            .take(5)
-            .map(|g| g.game_key.clone())
-            .collect();
-        for key in top_keys {
-            if let Some(index) = self.games.iter().position(|g| g.source.key == key) {
-                artwork::request(self, index, cx);
+        let current_year = date_year(today);
+        let mut recap_keys = Vec::new();
+        if let Some(sr) = self.backend.any_cached_steam_replay(current_year) {
+            for g in sr.top_games.iter().take(3) {
+                recap_keys.push(format!("steam:{}", g.appid));
             }
+        }
+        let current_review = self.backend.year_in_review(current_year, &titles);
+        for g in current_review.top_games.iter().take(3) {
+            recap_keys.push(g.game_key.clone());
         }
         let available_years = self.backend.available_stat_years();
         self.stats_modal = Some(StatsModalState {
@@ -155,7 +156,11 @@ impl Launcher {
             goal_picker_open: false,
             exporting: false,
             blur_cache: HashMap::new(),
+            recap_keys,
         });
+        for index in self.stats_artwork_indices() {
+            artwork::request_library(self, index, cx);
+        }
         cx.notify();
     }
 
@@ -187,10 +192,22 @@ impl Launcher {
         }
         let titles = self.game_title_map();
         let available_years = self.backend.available_stat_years();
+        let current_year = date_year(today_utc());
+        let mut recap_keys = Vec::new();
+        if let Some(sr) = self.backend.any_cached_steam_replay(current_year) {
+            for g in sr.top_games.iter().take(3) {
+                recap_keys.push(format!("steam:{}", g.appid));
+            }
+        }
+        let current_review = self.backend.year_in_review(current_year, &titles);
+        for g in current_review.top_games.iter().take(3) {
+            recap_keys.push(g.game_key.clone());
+        }
         let Some(state) = self.stats_modal.as_mut() else {
             return;
         };
         state.available_years = available_years;
+        state.recap_keys = recap_keys;
         state.stats = self.backend.period_stats(state.period, state.anchor, &titles);
         if let StatsView::YearInReview { year, .. } = state.view {
             state.review = Some(self.backend.year_in_review(year, &titles));
@@ -366,6 +383,39 @@ impl Launcher {
     fn game_cover_image(&self, game_key: &str) -> Option<Arc<RenderImage>> {
         let game = self.games.iter().find(|g| g.source.key == game_key)?;
         game.poster.clone().or_else(|| game.card_poster.clone())
+    }
+
+    pub(crate) fn stats_artwork_indices(&self) -> Vec<usize> {
+        let Some(state) = &self.stats_modal else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = Vec::new();
+        for g in state.stats.top_games.iter().take(12) {
+            keys.push(g.game_key.clone());
+        }
+        keys.extend(state.recap_keys.iter().cloned());
+        if let Some(review) = &state.review {
+            for g in review.top_games.iter().take(12) {
+                keys.push(g.game_key.clone());
+            }
+            if let Some(top) = &review.top_game {
+                keys.push(top.game_key.clone());
+            }
+        }
+        if let SteamReplayState::Ready(replay) = &state.steam_replay {
+            for g in replay.top_games.iter().take(12) {
+                keys.push(format!("steam:{}", g.appid));
+            }
+        }
+        let mut out = Vec::new();
+        for key in keys {
+            if let Some(idx) = self.games.iter().position(|g| g.source.key == key)
+                && !out.contains(&idx)
+            {
+                out.push(idx);
+            }
+        }
+        out
     }
 
     fn blurred_cover_for_game(&mut self, game_key: &str) -> Option<Arc<RenderImage>> {
