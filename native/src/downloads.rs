@@ -681,9 +681,7 @@ impl Launcher {
                 )
             })
             .when(focused, |d| {
-                d.border_1()
-                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                d.bg(rgba(theme::FOCUSED))
             })
             .flex()
             .items_center()

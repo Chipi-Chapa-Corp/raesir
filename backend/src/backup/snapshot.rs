@@ -430,7 +430,15 @@ pub(crate) mod tests {
         assert_eq!(first.summary.sessions, 1);
         assert_eq!(first.summary.new_bytes, first.summary.bytes);
 
-        fs::write(data.join("ui.json"), r#"{"zoom":18}"#).unwrap();
+        let edited = data.join("ui.json");
+        let backed_up = fs::metadata(&edited).unwrap().modified().unwrap();
+        fs::write(&edited, r#"{"zoom":18}"#).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&edited)
+            .unwrap()
+            .set_modified(backed_up + std::time::Duration::from_secs(1))
+            .unwrap();
         let second = create(&data, &backups, &Part::ALL, Reason::Scheduled, at(11, 0)).unwrap();
         assert_eq!(second.summary.new_bytes, r#"{"zoom":18}"#.len() as u64);
 

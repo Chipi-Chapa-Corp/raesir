@@ -2180,9 +2180,7 @@ impl ModBrowser {
                                 .gap(rems(0.45))
                                 .cursor_pointer()
                                 .when(self.filters_open || has_mod_filters, |d| {
-                                    d.bg(rgba(crate::theme::ACCENT_SOFT))
-                                        .border_1()
-                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                    d.bg(rgba(crate::theme::SELECTED))
                                 })
                                 .hover(|s| s.bg(rgba(crate::theme::BAR_BG_ACTIVE)))
                                 .child(icon("filters").size(rems(1.2)).when(has_mod_filters, |i| {
@@ -2715,11 +2713,7 @@ impl ModBrowser {
         let items = self.mods_filter_items();
         let focused_item = items.get(self.filters_focus).copied();
         let ring = |d: Stateful<Div>, item: ModFilterItem| {
-            d.when(focused_item == Some(item), |d| {
-                d.border_1()
-                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
-            })
+            d.when(focused_item == Some(item), crate::theme::focus_ring)
         };
         let section = |label: &'static str, content: Div| {
             div()

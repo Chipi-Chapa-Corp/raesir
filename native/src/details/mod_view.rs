@@ -378,7 +378,7 @@ impl DetailsPage {
                         )
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
-                            open_comment_link(&link_url, cx);
+                            open_link(&link_url, cx);
                         }),
                     );
                     Some(action_el)
@@ -497,7 +497,7 @@ impl DetailsPage {
                         });
                     } else if let Some(url) = url {
                         card = card.role(Role::Link).on_click(move |_, _, cx| {
-                            open_comment_link(&url, cx);
+                            open_link(&url, cx);
                         });
                     }
                 } else {
@@ -525,7 +525,7 @@ impl DetailsPage {
                                 .whitespace_normal()
                                 .line_clamp(2)
                                 .text_ellipsis()
-                                .child(wrap_review_text(&item.notes))
+                                .child(wrap_long_words(&item.notes))
                                 .tooltip(move |_, cx| {
                                     cx.new(|_| Tooltip(note_tip.clone())).into()
                                 }),
@@ -737,16 +737,16 @@ pub(super) fn comment_paragraph(preview: &str, links: impl Iterator<Item = Comme
     let mut wrapped_links = Vec::new();
     let mut offset = 0;
     for link in links {
-        text.push_str(&wrap_review_text(&preview[offset..link.range.start]));
+        text.push_str(&wrap_long_words(&preview[offset..link.range.start]));
         let start = text.len();
-        text.push_str(&wrap_review_text(&preview[link.range.clone()]));
+        text.push_str(&wrap_long_words(&preview[link.range.clone()]));
         wrapped_links.push(CommentLink {
             range: start..text.len(),
             url: link.url,
         });
         offset = link.range.end;
     }
-    text.push_str(&wrap_review_text(&preview[offset..]));
+    text.push_str(&wrap_long_words(&preview[offset..]));
     if wrapped_links.is_empty() {
         return paragraph(text);
     }
@@ -793,13 +793,13 @@ pub(super) fn comment_paragraph(preview: &str, links: impl Iterator<Item = Comme
                         .iter()
                         .find(|link| link.range.contains(&start) && link.range.contains(&end))
                     {
-                        open_comment_link(&link.url, cx);
+                        open_link(&link.url, cx);
                     }
                 }),
         )
 }
 
-fn open_comment_link(url: &str, cx: &mut App) {
+pub(crate) fn open_link(url: &str, cx: &mut App) {
     if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_some() {
         return;
     }

@@ -521,9 +521,7 @@ impl DetailsPage {
                             .flex_none()
                             .justify_between()
                             .when(focused_filter == Some(kind), |d| {
-                                d.border_1()
-                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                                d.bg(rgba(theme::FOCUSED))
                             })
                             .child(icon("expand"))
                             .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
@@ -1034,27 +1032,15 @@ impl DetailsPage {
             .filter(|o| o.read(cx).console_mode)
             .map(|o| o.read(cx).gamepad_family);
         let active = self.active_lower_tab(data);
-        pill()
-            .self_start()
-            .px(rems(0.55))
-            .py(rems(0.3))
-            .gap(rems(0.4))
-            .when_some(pad_family, |d, fam| {
-                d.child(crate::console::glyphs::glyph_badge(
-                    fam,
-                    crate::gamepad::Pad::LB,
-                ))
-            })
-            .children(tabs.into_iter().enumerate().map(|(idx, (tab, label))| {
+        segmented_with_bumpers(
+            pad_family,
+            tabs.into_iter().enumerate().map(|(idx, (tab, label))| {
                 let selected = tab == active;
-                text_button(("details-lower-tab", idx), label)
-                    .rounded_full()
-                    .font_weight(FontWeight::SEMIBOLD)
+                segment(("details-lower-tab", idx), label, selected)
                     .role(Role::Button)
                     .tab_index(0)
                     .focus_visible(|button| button.bg(rgba(0xffffff30)))
                     .aria_toggled(Toggled::from(selected))
-                    .when(selected, |button| button.bg(rgba(0xffffff26)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if this.extras.tab != tab {
                             this.extras.tab = tab;
@@ -1068,13 +1054,9 @@ impl DetailsPage {
                             cx.notify();
                         }
                     }))
-            }))
-            .when_some(pad_family, |d, fam| {
-                d.child(crate::console::glyphs::glyph_badge(
-                    fam,
-                    crate::gamepad::Pad::RB,
-                ))
-            })
+            }),
+        )
+        .self_start()
     }
 
     fn steam_column<'a>(&'a self, page: &'a Page, recent: bool) -> ReviewColumn<'a> {

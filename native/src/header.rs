@@ -463,11 +463,7 @@ impl Header {
     }
 
     fn ring(&self, target: crate::desktop_pad::HeaderTarget, d: Stateful<Div>) -> Stateful<Div> {
-        d.when(self.state.focused == Some(target), |d| {
-            d.bg(rgba(crate::console::glyphs::FOCUS_BG))
-                .border_1()
-                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-        })
+        d.when(self.state.focused == Some(target), theme::focus_ring)
     }
 
     fn filter_toggle_button(&self, width: f32) -> Stateful<Div> {

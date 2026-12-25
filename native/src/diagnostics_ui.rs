@@ -1,6 +1,9 @@
 use crate::{
     Launcher,
-    views::{action_banner, banner_button, dialog_actions, modal, text_button, wrap_warning_paths},
+    views::{
+        action_banner, banner_button, dialog_actions, modal, primary_button, text_button,
+        wrap_warning_paths,
+    },
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, TextChanged, text_area};
@@ -283,9 +286,7 @@ impl Launcher {
                         })
                         .when_some(primary_fix, |d, fix| {
                             d.child(
-                                text_button("diagnostic-modal-fix", fix.label())
-                                    .bg(rgba(0xffffff24))
-                                    .text_color(rgb(0xf0f8f3))
+                                primary_button("diagnostic-modal-fix", fix.label())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.apply_diagnostic_fix_and_retry(
                                             report_for_fix.clone(),

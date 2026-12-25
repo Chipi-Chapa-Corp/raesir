@@ -6,6 +6,8 @@ use raesir_backend::{
     player_stats::{Achievement, PlayerStats},
 };
 
+const PREVIEWED_ACHIEVEMENTS: usize = 14;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum AchievementRow {
     SectionHeader {
@@ -84,26 +86,9 @@ fn build_achievement_rows(stats: &PlayerStats, hidden_expanded: bool) -> Vec<Ach
     rows
 }
 
-fn hours(seconds: u64) -> String {
-    if seconds < 3600 {
-        return format!("Played {}", format_duration(seconds));
-    }
-    let n = seconds as f64 / 3600.;
-    if n.fract() < 0.05 {
-        format!("Played {n:.0} hours")
-    } else {
-        format!("Played {n:.1} hours")
-    }
-}
 /// Mirrors the achievements panel row for row so loading does not change its height.
 fn stats_skeleton() -> Div {
-    let playtime = div()
-        .rounded(rems(0.35))
-        .bg(rgba(0xffffff20))
-        .text_color(gpui::transparent_black())
-        .child(hours(36_000));
     stats_panel()
-        .child(div().w_full().flex().whitespace_nowrap().child(playtime))
         .child(
             div()
                 .flex()
@@ -128,18 +113,16 @@ fn stats_skeleton() -> Div {
                 .flex()
                 .gap(rems(0.4))
                 .overflow_hidden()
-                .children((0..8).map(|_| skeleton_block(2.7, 2.7).flex_none())),
+                .children((0..PREVIEWED_ACHIEVEMENTS).map(|_| skeleton_block(2.7, 2.7).flex_none())),
         )
 }
 fn stats_panel() -> Div {
     panel()
-        .flex_1()
-        .min_w(rems(15.))
-        .max_w(rems(26.))
+        .w_full()
+        .flex_row()
+        .items_center()
         .p(rems(0.75))
-        .gap(rems(0.5))
-        .items_stretch()
-        .justify_between()
+        .gap(rems(1.5))
 }
 fn status(a: &Achievement) -> String {
     let mut parts = Vec::new();
@@ -459,6 +442,17 @@ impl DetailsPage {
         cx.notify();
     }
 
+    pub(super) fn open_achievements(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_menu = None;
+        self.achievements_open = true;
+        self.achievement_wheel.reset(-f32::from(
+            self.achievement_rows.scroll_px_offset_for_scrollbar().y,
+        ) as f64);
+        self.wheel.reset(-f32::from(self.scroll.offset().y) as f64);
+        window.focus(&self.achievement_focus, cx);
+        cx.notify();
+    }
+
     pub(super) fn close_achievements(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.achievements_open = false;
         self.achievement_wheel.reset(0.);
@@ -466,82 +460,15 @@ impl DetailsPage {
         cx.notify();
     }
     pub(super) fn stats_block(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let local_seconds = self.backend.local_playtime_seconds(&self.game.key);
-        if self.stats_loading {
-            // Most Steam games show an achievements panel; other stores rarely
-            // have stats, so reserving space there would collapse on load.
-            if self.game.store != "steam" && self.stats.is_none() {
-                return (local_seconds > 0).then(|| self.playtime_bubble(local_seconds, cx));
-            }
+        if self.stats_loading && (self.game.store == "steam" || self.stats.is_some()) {
             return Some(stats_skeleton().into_any_element());
         }
-        let stats = self.stats.clone();
-        let playtime = stats
-            .as_ref()
-            .and_then(|s| s.playtime_seconds)
-            .map(|s| s.max(local_seconds))
-            .or((local_seconds > 0).then_some(local_seconds));
-        let Some(stats) = stats else {
-            return playtime.map(|seconds| self.playtime_bubble(seconds, cx));
-        };
-        if stats.achievements.is_empty() {
-            if let Some(seconds) = playtime {
-                return Some(self.playtime_bubble(seconds, cx));
-            }
-            if let Some(last) = stats.last_played {
-                let label = super::extras::format_last_played(last);
-                if !label.is_empty() {
-                    return Some(bubble().self_start().child(label).into_any_element());
-                }
-            }
-            return None;
-        }
+        let stats = self
+            .stats
+            .clone()
+            .filter(|stats| !stats.achievements.is_empty())?;
         let achievements_focused = self.pad_focus == Some(super::DetailsPadFocus::Achievements);
-        let mut block = stats_panel().when(achievements_focused, |d| {
-            d.border_1()
-                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-        });
-        if playtime.is_some() || stats.last_played.is_some() {
-            let last_label = stats
-                .last_played
-                .map(super::extras::format_last_played)
-                .filter(|s| !s.is_empty());
-            block = block.child(
-                div()
-                    .id("playtime-panel-trigger")
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(rems(0.5))
-                    .rounded(rems(0.5))
-                    .px(rems(0.4))
-                    .py(rems(0.15))
-                    .mx(rems(-0.4))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xffffff18)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_baseline()
-                            .gap(rems(0.5))
-                            .when_some(playtime, |d, seconds| {
-                                d.child(div().whitespace_nowrap().child(hours(seconds)))
-                            })
-                            .when_some(last_label, |d, label| {
-                                d.child(muted(label))
-                            }),
-                    )
-                    .when(!self.playtime_open, |d| {
-                        d.tooltip(|_, cx| cx.new(|_| Tooltip("Session history".into())).into())
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_playtime(window, cx);
-                    })),
-            );
-        }
+        let mut block = super::section_outline(stats_panel(), achievements_focused);
         let featured = stats.featured();
         if let Some(featured) = featured {
             let a = &stats.achievements[featured];
@@ -586,13 +513,14 @@ impl DetailsPage {
             .highlights()
             .into_iter()
             .filter(|&i| Some(i) != featured)
-            .take(7)
+            .take(PREVIEWED_ACHIEVEMENTS)
         {
             icons = icons.child(
                 self.preview_achievement(&stats.achievements[index], "tile", cx)
                     .flex_none(),
             );
         }
+        let (unlocked, total) = stats.progress();
         let tiles = div()
             .id("achievement-preview-row")
             .w_full()
@@ -603,32 +531,15 @@ impl DetailsPage {
             .gap(rems(0.4))
             .child(icons)
             .child(
-                div()
-                    .id("more-achievements")
-                    .size(rems(2.7))
+                text_button("more-achievements", format!("{unlocked} / {total}"))
                     .flex_none()
-                    .rounded(rems(0.6))
-                    .bg(rgba(0xffffff12))
-                    .cursor_pointer()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .hover(|s| s.bg(rgba(0xffffff25)))
-                    .child(icon("achievement-more").size(rems(1.35)))
+                    .child(icon("next"))
                     .when(!self.achievements_open, |d| {
                         d.tooltip(|_, cx| cx.new(|_| Tooltip("All achievements".into())).into())
                     })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.filter_menu = None;
-                        this.achievements_open = true;
-                        this.achievement_wheel.reset(-f32::from(
-                            this.achievement_rows.scroll_px_offset_for_scrollbar().y,
-                        ) as f64);
-                        this.wheel.reset(-f32::from(this.scroll.offset().y) as f64);
-                        window.focus(&this.achievement_focus, cx);
-                        cx.notify();
-                    })),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_achievements(window, cx)),
+                    ),
             );
         Some(block.child(tiles).into_any_element())
     }
@@ -844,11 +755,7 @@ impl DetailsPage {
             return div().into_any_element();
         };
         let owner = cx.weak_entity();
-        let total = stats.total.unwrap_or(stats.achievements.len());
-        let unlocked = stats
-            .unlocked_count
-            .unwrap_or_else(|| stats.achievements.iter().filter(|a| a.unlocked).count())
-            .min(total);
+        let (unlocked, total) = stats.progress();
         let rows = list(self.achievement_rows.clone(), move |row, _, cx| {
             owner
                 .update(cx, |this, cx| this.achievement_row(row, cx))
@@ -956,20 +863,24 @@ impl DetailsPage {
         .into_any_element()
     }
 
-    fn playtime_bubble(&self, seconds: u64, cx: &mut Context<Self>) -> AnyElement {
-        bubble()
-            .id("playtime-bubble")
-            .self_start()
-            .cursor_pointer()
-            .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
-            .child(hours(seconds))
-            .when(!self.playtime_open, |d| {
-                d.tooltip(|_, cx| cx.new(|_| Tooltip("Session history".into())).into())
-            })
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.open_playtime(window, cx);
-            }))
-            .into_any_element()
+    pub(super) fn playtime_seconds(&self) -> Option<u64> {
+        let tracked = self.stats.as_ref().and_then(|stats| stats.playtime_seconds);
+        let steam = self
+            .game
+            .steam_play_history
+            .and_then(|history| history.minutes_played)
+            .map(|minutes| minutes * 60);
+        let local = self.backend.local_playtime_seconds(&self.game.key);
+        tracked.max(steam).max(Some(local)).filter(|&seconds| seconds > 0)
+    }
+
+    pub(super) fn last_played(&self) -> Option<u64> {
+        let tracked = self.stats.as_ref().and_then(|stats| stats.last_played);
+        let steam = self
+            .game
+            .steam_play_history
+            .and_then(|history| history.last_played);
+        tracked.max(steam).filter(|&timestamp| timestamp > 0)
     }
 
     pub(super) fn playtime_popup(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -980,8 +891,10 @@ impl DetailsPage {
             .playtime_history
             .clone()
             .unwrap_or_else(|| self.backend.game_session_history(&self.game.key, 30));
-        let store_seconds = self.stats.as_ref().and_then(|s| s.playtime_seconds);
-        let effective_total = store_seconds.unwrap_or(0).max(history.total_seconds);
+        let effective_total = self
+            .playtime_seconds()
+            .unwrap_or_default()
+            .max(history.total_seconds);
         let year = raesir_backend::game_sessions::date_year(today_utc());
         let beaten = self.backend.is_beaten(year, &self.game.key);
         let sparkline = playtime_sparkline(&history);

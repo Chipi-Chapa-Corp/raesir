@@ -1,7 +1,7 @@
 use crate::{
     Launcher,
     header::{button, button_tooltip, spinner},
-    views::{choice_chip, dialog_actions, modal, text_button},
+    views::{secondary_button, primary_button, choice_chip, dialog_actions, modal, text_button},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -838,8 +838,7 @@ impl Launcher {
                                             cx,
                                         ))
                                         .child(
-                                            text_button("browse-sideload-target", "Browse")
-                                                .bg(rgba(0xffffff14))
+                                            secondary_button("browse-sideload-target", "Browse")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.browse_sideload_path(
                                                         "target",
@@ -902,8 +901,7 @@ impl Launcher {
                                             cx,
                                         ))
                                         .child(
-                                            text_button("browse-sideload-cwd", "Browse")
-                                                .bg(rgba(0xffffff14))
+                                            secondary_button("browse-sideload-cwd", "Browse")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.browse_sideload_path(
                                                         "working_dir",
@@ -936,8 +934,7 @@ impl Launcher {
                                             cx,
                                         ))
                                         .child(
-                                            text_button("browse-sideload-cover", "Browse")
-                                                .bg(rgba(0xffffff14))
+                                            secondary_button("browse-sideload-cover", "Browse")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.browse_sideload_path(
                                                         "cover",
@@ -1029,8 +1026,7 @@ impl Launcher {
                                             cx,
                                         ))
                                         .child(
-                                            text_button("browse-emu-cover", "Browse")
-                                                .bg(rgba(0xffffff14))
+                                            secondary_button("browse-emu-cover", "Browse")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.browse_sideload_path(
                                                         "cover",
@@ -1219,7 +1215,7 @@ impl Launcher {
                                                 .child(format!("{emu_name} is not installed yet")),
                                         )
                                         .child(
-                                            text_button(
+                                            secondary_button(
                                                 "install-selected-emu",
                                                 if installing {
                                                     "Installing…"
@@ -1227,7 +1223,6 @@ impl Launcher {
                                                     "Install"
                                                 },
                                             )
-                                            .bg(rgba(0xffffff22))
                                             .when(!busy_any, |b| {
                                                 b.on_click(cx.listener(move |this, _, _, cx| {
                                                     this.install_emulator_provider(
@@ -1265,7 +1260,7 @@ impl Launcher {
                                             .child(format!("Detected ({}) · {info}", det.source)),
                                     )
                                     .child(
-                                        text_button(
+                                        secondary_button(
                                             "toggle-emu-customize",
                                             if state.customize_emulator {
                                                 "Hide command"
@@ -1273,7 +1268,6 @@ impl Launcher {
                                                 "Customize"
                                             },
                                         )
-                                        .bg(rgba(0xffffff14))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             if let Some(m) = &mut this.sideload_modal {
                                                 m.customize_emulator = !m.customize_emulator;
@@ -1303,8 +1297,7 @@ impl Launcher {
                                             cx,
                                         ))
                                         .child(
-                                            text_button("browse-rom-dir", "Browse")
-                                                .bg(rgba(0xffffff14))
+                                            secondary_button("browse-rom-dir", "Browse")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.browse_sideload_path(
                                                         "rom_dir",
@@ -1355,8 +1348,7 @@ impl Launcher {
                                                 cx,
                                             ))
                                             .child(
-                                                text_button("browse-emu-exe", "Browse")
-                                                    .bg(rgba(0xffffff14))
+                                                secondary_button("browse-emu-exe", "Browse")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.browse_sideload_path(
                                                             "emu_executable",
@@ -1481,8 +1473,7 @@ impl Launcher {
                         .gap(rems(0.5))
                         .pt(rems(0.25))
                         .child(if show_srm {
-                            text_button("import-srm", "Import from SRM")
-                                .bg(rgba(0xffffff12))
+                            secondary_button("import-srm", "Import from SRM")
                                 .when(!state.busy, |b| {
                                     b.on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_srm_import(cx);
@@ -1505,10 +1496,7 @@ impl Launcher {
                                     ),
                                 )
                                 .child(
-                                    text_button("submit-sideload", submit_label)
-                                        .bg(rgba(0xffffff24))
-                                        .text_color(rgb(0xf0f8f3))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                    primary_button("submit-sideload", submit_label)
                                         .when(state.busy, |b| {
                                             b.child(spinner("sideload-submit-spin", 1.1))
                                         })

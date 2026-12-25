@@ -9,11 +9,24 @@ use raesir_backend::model::{Os, Volume};
 use gpui::{prelude::*, *};
 
 mod card;
+mod controls;
 mod tilt;
 pub(crate) use card::{ArtworkCard, CardGrid};
+pub(crate) use controls::{
+    choice_chip, danger_button, favorite_icon, popover_layer, primary_button, secondary_button,
+    segment, segment_base, segment_row, segmented, segmented_with_bumpers, text_button,
+    text_button_base,
+};
 pub(crate) use tilt::CardTilt;
 
 const BANNER_GAP: f32 = 1.;
+
+pub(crate) struct GameMenuItem {
+    section: u8,
+    pub kind: &'static str,
+    label: &'static str,
+    icon: &'static str,
+}
 
 pub(crate) fn empty_state(
     title: &'static str,
@@ -52,29 +65,6 @@ pub(crate) fn empty_state(
     )
 }
 
-pub(crate) fn text_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-) -> Stateful<Div> {
-    text_button_base(id, label)
-        .rounded(rems(0.7))
-        .text_color(rgb(theme::TEXT_PRIMARY))
-        .hover(|s| s.bg(rgba(theme::HOVER_WASH)).text_color(rgb(theme::TEXT_HI)))
-}
-
-pub(crate) fn text_button_base(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .min_h(rems(2.65))
-        .flex()
-        .items_center()
-        .gap(rems(0.5))
-        .px(rems(1.))
-        .py(rems(0.55))
-        .cursor_pointer()
-        .child(label.into())
-}
-
 pub(crate) fn input_container() -> Div {
     div()
         .min_h(rems(2.65))
@@ -86,39 +76,6 @@ pub(crate) fn input_container() -> Div {
         .bg(rgba(0x00000044))
         .border_b_1()
         .border_color(rgba(theme::INPUT_UNDERLINE))
-}
-
-pub(crate) fn choice_chip(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(rems(0.85))
-        .py(rems(0.38))
-        .rounded_full()
-        .cursor_pointer()
-        .bg(if selected {
-            rgba(0xffffff28)
-        } else {
-            rgba(theme::INK_ELEVATED)
-        })
-        .text_color(if selected {
-            rgb(theme::TEXT_HI)
-        } else {
-            rgb(theme::TEXT_MID)
-        })
-        .when(selected, |d| d.font_weight(FontWeight::MEDIUM))
-        .hover(move |s| {
-            s.bg(if selected {
-                rgba(0xffffff34)
-            } else {
-                rgba(0xffffff22)
-            })
-            .text_color(rgb(theme::TEXT_HI))
-        })
-        .child(label.into())
 }
 
 pub(crate) fn pill_button(
@@ -157,10 +114,10 @@ pub(crate) fn banner_button(
 ) -> Stateful<Div> {
     text_button_base(id, label)
         .rounded_full()
-        .bg(rgba(theme::ACCENT_SOFT))
-        .text_color(rgb(theme::ACCENT))
+        .bg(rgba(theme::INK_SUBTLE))
+        .text_color(rgb(theme::TEXT_HI))
         .font_weight(FontWeight::MEDIUM)
-        .hover(|s| s.bg(rgba(theme::ACCENT_HOVER)).text_color(rgb(theme::ACCENT_HI)))
+        .hover(|s| s.bg(rgba(theme::SELECTED_HOVER)))
         .flex_none()
 }
 
@@ -317,9 +274,7 @@ impl Launcher {
         };
         let ring = |d: Stateful<Div>, hit: bool| {
             d.when(hit, |d| {
-                d.border_1()
-                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                d.bg(rgba(theme::FOCUSED))
             })
         };
         div()
@@ -569,18 +524,14 @@ impl Launcher {
             .gap(rems(0.45))
             .when(busy, |d| d.opacity(0.55))
             .child(remember.when(focused[0], |d| {
-                d.border_1()
-                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                d.bg(rgba(theme::FOCUSED))
             }))
             .child(
                 text_button(format!("ignore-{device}"), "Dismiss")
                     .role(Role::Button)
                     .aria_disabled(busy)
                     .when(focused[1], |d| {
-                        d.border_1()
-                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                            .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                        d.bg(rgba(theme::FOCUSED))
                     })
                     .when(busy, |d| d.cursor_default())
                     .when(!busy, |d| {
@@ -597,9 +548,7 @@ impl Launcher {
                         .role(Role::Button)
                         .aria_label("Mount read-only")
                         .when(focused[2], |d| {
-                            d.border_1()
-                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                                .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                            d.bg(rgba(theme::FOCUSED))
                         })
                         .tooltip(|_, cx| {
                             cx.new(|_| crate::header::Tooltip("Mount read-only".into()))
@@ -618,10 +567,22 @@ impl Launcher {
             })
     }
 
-    pub(crate) fn game_menu_actions(&self, key: &str) -> Vec<(&'static str, &'static str)> {
-        let Some(game) = self.games.iter().find(|g| g.source.key == key) else {
+    pub(crate) fn open_game_menu(
+        &mut self,
+        key: String,
+        origin: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.game_menu = Some((key, origin));
+        cx.notify();
+    }
+
+    pub(crate) fn game_menu_actions(&self, key: &str, cx: &App) -> Vec<GameMenuItem> {
+        let Some(game) = self.active_games().iter().find(|g| g.source.key == key) else {
             return Vec::new();
         };
+        let page = self.details_page(key, cx);
+        let owned = !self.in_store_mode();
         let busy = self
             .download_operations
             .get(key)
@@ -633,174 +594,260 @@ impl Launcher {
         let play = self.play_button(key);
         let local = play.is_none() && game.installed(self.library_scope(), self.host) == 1;
         let is_custom = matches!(game.source.store.as_str(), "sideload" | "emulated");
-        let items = [
-            (
+        let personal = self.personal_games.get(key);
+        let favourite = personal.is_some_and(|p| p.favourite);
+        let hidden = personal.is_some_and(|p| p.hidden);
+        let item = |section, kind, label, icon, enabled: bool| {
+            enabled.then_some(GameMenuItem {
+                section,
+                kind,
+                label,
+                icon,
+            })
+        };
+        [
+            item(
+                0,
                 "quit",
                 "Quit game",
-                play.is_some_and(crate::game_activity::PlayButton::can_quit)
+                "stop",
+                page.is_none()
+                    && play.is_some_and(crate::game_activity::PlayButton::can_quit)
                     && self.library_scope() != 2,
             ),
-            (
+            item(
+                0,
                 "install",
                 "Install",
-                !busy
+                "install",
+                owned
+                    && page.is_none()
+                    && !busy
                     && self.library_scope() != 2
                     && raesir_backend::actions::can_install(&game.source),
             ),
+            item(
+                0,
+                "mods",
+                "Mods",
+                "mods",
+                owned
+                    && page.is_none()
+                    && raesir_backend::mods::can_browse_mods(&game.source),
+            ),
+            item(
+                0,
+                "saves",
+                "Saves…",
+                "save",
+                page.is_none()
+                    && self.backend.save_settings().enabled
+                    && self.library_scope() != 2
+                    && (local || game.source.in_library),
+            ),
+            item(0, "settings", "Settings…", "menu", owned && page.is_none()),
+            item(0, "edit", "Edit", "edit", is_custom),
+            item(
+                0,
+                "store",
+                "Store page",
+                "store",
+                page.is_none() && game.source.store_page.is_some(),
+            ),
+            item(
+                1,
+                "favourite",
+                if favourite {
+                    "Remove from favorites"
+                } else {
+                    "Add to favorites"
+                },
+                if favourite { "star" } else { "star-empty" },
+                owned,
+            ),
+            item(1, "personal", "Tier and collections…", "tag-add-symbolic", page.is_some()),
+            item(
+                1,
+                "note",
+                "Add note",
+                "note",
+                page.is_some_and(|page| !page.show_notes_and_captures()),
+            ),
+            item(
+                1,
+                "hide",
+                if hidden {
+                    "Show in library"
+                } else {
+                    "Hide from library"
+                },
+                if hidden { "eye" } else { "eye-off" },
+                owned,
+            ),
+            item(
+                1,
+                "remove",
+                "Remove from library",
+                "trash",
+                is_custom && play.is_none(),
+            ),
+            item(
+                1,
+                "uninstall",
+                "Uninstall",
+                "trash",
+                page.is_none() && local && !transferring && game.source.uninstall.is_some(),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    pub(crate) fn install_tools(&self, key: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+        let Some(game) = self.games.iter().find(|g| g.source.key == key) else {
+            return Vec::new();
+        };
+        let local = self.play_button(key).is_none()
+            && game.installed(self.library_scope(), self.host) == 1;
+        let busy = self
+            .download_operations
+            .get(key)
+            .is_some_and(|p| p.phase != raesir_backend::steam_control::Phase::Failed);
+        [
             (
                 "shortcut",
+                "external",
                 "Create shortcut",
                 local && game.source.launch.is_some(),
             ),
             (
-                "saves",
-                "Saves…",
-                self.backend.save_settings().enabled
-                    && self.library_scope() != 2
-                    && (local || game.source.in_library),
-            ),
-            (
                 "move",
+                "other",
                 "Move install…",
                 local && !busy && raesir_backend::moves::can_move(&game.source),
             ),
             (
                 "verify",
+                "check",
                 "Verify files",
                 local && !busy && raesir_backend::moves::can_verify(&game.source),
             ),
-            ("store", "View in store", game.source.store_page.is_some()),
-            ("settings", "Settings…", true),
-            ("edit", "Edit", is_custom),
-            (
-                "remove",
-                "Remove from library",
-                is_custom && play.is_none(),
-            ),
-            (
-                "uninstall",
-                "Uninstall",
-                local && !transferring && game.source.uninstall.is_some(),
-            ),
-        ];
-        items
-            .into_iter()
-            .filter_map(|(kind, label, enabled)| enabled.then_some((kind, label)))
-            .collect()
+        ]
+        .into_iter()
+        .filter_map(|(kind, icon, label, enabled)| enabled.then_some((kind, icon, label)))
+        .collect()
     }
 
-    pub fn game_actions(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some((key, position)) = &self.game_menu else {
-            return div().into_any_element();
-        };
-        let actions = self.game_menu_actions(key);
-        if actions.is_empty() {
-            return div().into_any_element();
-        }
-        let focused = self.desktop_pad.focused_game_menu();
-        let menu_w = 17.5;
-        let x = f32::from(position.x)
-            .min(self.header_state.viewport - self.zoom * menu_w)
-            .max(self.zoom * 0.6);
-        let y = f32::from(position.y)
-            .min(self.viewport_height - self.zoom * 16.)
-            .max(self.zoom * 3.8);
-
-        let action_icon = |kind: &str| -> &'static str {
-            match kind {
-                "quit" => "stop",
-                "install" => "install",
-                "shortcut" => "external",
-                "saves" => "cloud",
-                "move" => "other",
-                "verify" => "check",
-                "store" => "shopping-cart-symbolic",
-                "settings" => "cogged-wheel-system-symbolic",
-                "edit" => "edit",
-                "remove" | "uninstall" => "trash",
-                _ => "more",
+    pub(crate) fn run_game_menu_action(
+        &mut self,
+        key: String,
+        kind: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.game_menu = None;
+        cx.notify();
+        match kind {
+            "settings" => self.open_game_settings(&key, window, cx),
+            "edit" => self.open_edit_modal(key, window, cx),
+            "mods" => self.open_mods(&key, window, cx),
+            "favourite" => {
+                self.mutate_personal_game(&key, |game| game.favourite = !game.favourite, cx)
             }
-        };
+            "personal" => {
+                if let Some(page) = self.details.clone() {
+                    page.update(cx, |page, cx| page.open_personal(cx));
+                }
+            }
+            "note" => {
+                if let Some(page) = self.details.clone() {
+                    page.update(cx, |page, cx| page.edit_note(cx));
+                }
+            }
+            "hide" => self.mutate_personal_game(&key, |game| game.hidden = !game.hidden, cx),
+            "store" => match self
+                .details_page(&key, cx)
+                .and_then(|page| page.store_url())
+                .map(str::to_owned)
+            {
+                Some(url) => crate::details::open_link(&url, cx),
+                None => self.action(key, kind, cx),
+            },
+            "folder" => {
+                if let Some(path) = self
+                    .details_page(&key, cx)
+                    .and_then(|page| page.install_folder())
+                {
+                    cx.reveal_path(path);
+                }
+            }
+            _ => self.action(key, kind, cx),
+        }
+    }
 
-        div()
-            .absolute()
-            .inset_0()
-            .child(div().absolute().inset_0().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.game_menu = None;
-                    cx.notify();
-                }),
-            ))
-            .child(
-                theme::ink_popover()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(rems(menu_w))
-                    .rounded(rems(1.1))
-                    .p(rems(0.5))
+    pub fn game_actions(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let (key, origin) = self.game_menu.as_ref()?;
+        let actions = self.game_menu_actions(key, cx);
+        let focused = self.desktop_pad.focused_game_menu();
+        let mut section = actions.first()?.section;
+        let mut menu = theme::ink_popover()
+            .w(rems(17.5))
+            .rounded(rems(1.1))
+            .p(rems(0.5))
+            .flex()
+            .flex_col()
+            .gap(rems(0.15));
+        for (idx, item) in actions.into_iter().enumerate() {
+            if item.section != section {
+                section = item.section;
+                menu = menu.child(theme::hairline().my(rems(0.3)));
+            }
+            let kind = item.kind;
+            let destructive = matches!(kind, "remove" | "uninstall" | "quit");
+            let (text, glyph, wash) = if destructive {
+                (theme::DANGER, theme::DANGER, theme::DANGER_SOFT)
+            } else {
+                (theme::TEXT_PRIMARY, theme::TEXT_MID, theme::HOVER_WASH)
+            };
+            let key = key.clone();
+            menu = menu.child(
+                div()
+                    .id(kind)
+                    .min_h(rems(2.65))
                     .flex()
-                    .flex_col()
-                    .gap(rems(0.15))
-                    .children(actions.into_iter().enumerate().map(|(idx, (kind, label))| {
-                        let key = key.clone();
-                        let destructive = matches!(kind, "remove" | "uninstall" | "quit");
-                        div()
-                            .id(kind)
-                            .w_full()
-                            .min_h(rems(2.65))
-                            .px(rems(0.85))
-                            .py(rems(0.45))
-                            .rounded(rems(0.75))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .gap(rems(0.65))
-                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                            .when(destructive, |d| {
-                                d.text_color(rgb(theme::DANGER))
-                                    .hover(|s| {
-                                        s.bg(rgba(theme::DANGER_SOFT))
-                                            .text_color(rgb(theme::TEXT_HI))
-                                    })
-                                    .child(
-                                        crate::icons::icon(action_icon(kind))
-                                            .size(rems(1.05))
-                                            .text_color(rgb(theme::DANGER)),
-                                    )
-                                    .child(label)
-                            })
-                            .when(!destructive, |d| {
-                                d.text_color(rgb(theme::TEXT_PRIMARY))
-                                    .hover(|s| {
-                                        s.bg(rgba(theme::HOVER_WASH))
-                                            .text_color(rgb(theme::TEXT_HI))
-                                    })
-                                    .child(
-                                        crate::icons::icon(action_icon(kind))
-                                            .size(rems(1.05))
-                                            .text_color(rgb(theme::TEXT_MID)),
-                                    )
-                                    .child(label)
-                            })
-                            .when(focused == Some(idx), |d| {
-                                d.border_1()
-                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if kind == "settings" {
-                                    this.open_game_settings(&key, window, cx);
-                                } else if kind == "edit" {
-                                    this.open_edit_modal(key.clone(), window, cx);
-                                } else {
-                                    this.action(key.clone(), kind, cx);
-                                }
-                            }))
+                    .items_center()
+                    .gap(rems(0.65))
+                    .cursor_pointer()
+                    .w_full()
+                    .px(rems(0.85))
+                    .py(rems(0.45))
+                    .rounded(rems(0.75))
+                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                    .text_color(rgb(text))
+                    .hover(move |s| s.bg(rgba(wash)).text_color(rgb(theme::TEXT_HI)))
+                    .child(
+                        crate::icons::icon(item.icon)
+                            .size(rems(1.15))
+                            .text_color(rgb(glyph)),
+                    )
+                    .child(item.label)
+                    .when(focused == Some(idx), |d| {
+                        d.bg(rgba(theme::FOCUSED))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_game_menu_action(key.clone(), kind, window, cx);
                     })),
-            )
-            .into_any_element()
+            );
+        }
+        Some(popover_layer(
+            *origin,
+            menu,
+            cx.listener(|this, _, _, cx| {
+                this.game_menu = None;
+                cx.notify();
+            }),
+        ))
     }
 
     pub fn confirm_uninstall(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -850,7 +897,10 @@ impl Launcher {
                             .find(|i| i.os == raesir_backend::model::Os::host() && !i.path.is_empty())
                             .map(|i| i.path.as_str());
                         let files = match path {
-                            Some(path) => format!("Deletes the game files from {path}."),
+                            Some(path) => format!(
+                                "Deletes the game files from {}.",
+                                crate::details::wrap_long_words(path)
+                            ),
                             None => "Deletes the local game files.".into(),
                         };
                         format!("{files} {} stays in your {library} library.", game.title)
@@ -887,9 +937,7 @@ impl Launcher {
                             text_button("cancel-uninstall", "Cancel")
                                 .text_color(rgb(theme::TEXT_MID))
                                 .when(focused == Some(0), |d| {
-                                    d.border_1()
-                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                                        .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                                    d.bg(rgba(theme::FOCUSED))
                                 })
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
@@ -899,17 +947,9 @@ impl Launcher {
                                 )),
                         )
                         .child(
-                            text_button_base("confirm-uninstall", confirm_label)
-                                .rounded_full()
+                            danger_button("confirm-uninstall", confirm_label)
                                 .px(rems(1.25))
-                                .bg(rgba(theme::DANGER_SOFT))
-                                .text_color(rgb(theme::DANGER))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .hover(|s| s.bg(rgba(theme::DANGER_HOVER)).text_color(rgb(theme::TEXT_HI)))
-                                .when(focused == Some(1), |d| {
-                                    d.border_1()
-                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                                })
+                                .when(focused == Some(1), theme::focus_ring)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm = None;
                                     match &target {

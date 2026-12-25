@@ -116,7 +116,7 @@ fn action_link(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
         .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme::ACCENT))
-        .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)).text_color(rgb(theme::ACCENT_HI)))
+        .hover(|s| s.bg(rgba(theme::HOVER_WASH)).text_color(rgb(theme::ACCENT_HI)))
         .child(label)
         .child(
             icon("next")
@@ -333,24 +333,24 @@ impl Launcher {
                     .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                     .font_weight(FontWeight::MEDIUM)
                     .bg(if console_active {
-                        rgba(theme::ACCENT_SOFT)
+                        rgba(theme::SELECTED)
                     } else {
                         rgba(0x00000000)
                     })
                     .text_color(if console_active {
-                        rgb(theme::ACCENT)
+                        rgb(theme::TEXT_HI)
                     } else {
                         rgb(theme::TEXT_MID)
                     })
                     .hover(|s| {
                         s.bg(rgba(theme::HOVER_WASH))
-                            .text_color(rgb(theme::ACCENT))
+                            .text_color(rgb(theme::TEXT_HI))
                     })
                     .child(
                         icon("gamepad")
                             .size(rems(1.1))
                             .text_color(if console_active {
-                                rgb(theme::ACCENT)
+                                rgb(theme::TEXT_HI)
                             } else {
                                 rgb(theme::TEXT_MID)
                             }),
@@ -455,7 +455,7 @@ impl Launcher {
         let focused = self.desktop_pad.focused_settings();
         let focus_row = |idx: usize, d: Stateful<Div>| {
             d.when(focused == Some(idx), |d| {
-                d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                d.bg(rgba(theme::FOCUSED))
             })
         };
         div()
@@ -552,7 +552,7 @@ impl Launcher {
         let focused = self.desktop_pad.focused_settings();
         let focus_row = |idx: usize, d: Stateful<Div>| {
             d.when(focused == Some(idx), |d| {
-                d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                d.bg(rgba(theme::FOCUSED))
             })
         };
         let defaults = self.backend.launch_defaults();
@@ -687,7 +687,7 @@ impl Launcher {
         let focused = self.desktop_pad.focused_settings();
         let focus_row = |idx: usize, d: Stateful<Div>| {
             d.when(focused == Some(idx), |d| {
-                d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                d.bg(rgba(theme::FOCUSED))
             })
         };
         let overlay_enabled = self.backend.overlay_config().enabled;
@@ -744,7 +744,7 @@ impl Launcher {
         let focused = self.desktop_pad.focused_settings();
         let focus_row = |idx: usize, d: Stateful<Div>| {
             d.when(focused == Some(idx), |d| {
-                d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                d.bg(rgba(theme::FOCUSED))
             })
         };
         div()
@@ -845,6 +845,17 @@ impl Launcher {
 
     fn settings_sync_view(&self, warnings: Vec<String>, cx: &mut Context<Self>) -> Div {
         let focused = self.desktop_pad.focused_settings();
+        let lan_status = self.backend.lan_share_status();
+        let lan_desc = if lan_status.running {
+            lan_status
+                .urls
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "Running on local network".into())
+        } else {
+            "Web server for files, ROMs, and copy buttons over Wi-Fi".into()
+        };
+        let lan_action = if lan_status.running { "Active" } else { "Open" };
         div()
             .flex()
             .flex_col()
@@ -852,12 +863,51 @@ impl Launcher {
                 row_shell("configure-sync-row")
                     .cursor_pointer()
                     .when(focused == Some(0), |d| {
-                        d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                        d.bg(rgba(theme::FOCUSED))
                     })
                     .child(row_copy("Sync & Backups", "Cloud save snapshots and cross-device sync"))
                     .child(action_link("configure-sync-setting", "Configure"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.open_sync_modal(cx);
+                    })),
+            )
+            .child(divider())
+            .child(
+                row_shell("configure-lan-share-row")
+                    .cursor_pointer()
+                    .when(focused == Some(1), |d| {
+                        d.bg(rgba(theme::FOCUSED))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.1))
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_size(rems(1.15))
+                                    .text_color(rgb(theme::TEXT_PRIMARY))
+                                    .child("LAN Share"),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                    .text_color(if lan_status.running {
+                                        rgb(0x8be0b0)
+                                    } else {
+                                        rgb(theme::TEXT_DIM)
+                                    })
+                                    .child(lan_desc),
+                            ),
+                    )
+                    .child(action_link("configure-lan-share-setting", lan_action))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_lan_share_modal(cx);
                     })),
             )
             .when(raesir_backend::mods::nexus_account::configured(), |d| {
@@ -866,8 +916,8 @@ impl Launcher {
                         .rounded(rems(0.75))
                         .px(rems(0.65))
                         .py(rems(0.45))
-                        .when(focused == Some(1), |d| {
-                            d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                        .when(focused == Some(2), |d| {
+                            d.bg(rgba(theme::FOCUSED))
                         })
                         .child(self.nexus_account_settings(cx)),
                 )

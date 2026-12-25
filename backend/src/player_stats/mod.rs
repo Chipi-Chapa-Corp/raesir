@@ -148,6 +148,14 @@ impl PlayerStats {
             || self.last_played.is_some()
             || !self.achievements.is_empty()
     }
+    /// Unlocked and total achievements; a partial list relies on the store's own counts.
+    pub fn progress(&self) -> (usize, usize) {
+        let total = self.total.unwrap_or(self.achievements.len());
+        let unlocked = self
+            .unlocked_count
+            .unwrap_or_else(|| self.achievements.iter().filter(|a| a.unlocked).count());
+        (unlocked.min(total), total)
+    }
     pub fn by_progress(&self) -> Vec<usize> {
         let mut indices: Vec<_> = (0..self.achievements.len()).collect();
         indices.sort_by(|&a, &b| {
@@ -730,6 +738,27 @@ pub fn refresh_with_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn progress_prefers_store_counts_over_a_partial_list() {
+        let listed = PlayerStats {
+            achievements: vec![
+                Achievement {
+                    unlocked: true,
+                    ..Default::default()
+                },
+                Achievement::default(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(listed.progress(), (1, 2));
+        let partial = PlayerStats {
+            total: Some(50),
+            unlocked_count: Some(12),
+            partial: true,
+            ..listed
+        };
+        assert_eq!(partial.progress(), (12, 50));
+    }
     #[test]
     fn secret_locked_achievements_do_not_leak_into_previews() {
         let stats = PlayerStats {

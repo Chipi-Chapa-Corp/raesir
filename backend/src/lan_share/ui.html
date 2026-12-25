@@ -1,0 +1,875 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Raesir LAN Share</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #090b0f;
+    --panel: rgba(20, 23, 30, 0.92);
+    --elev: rgba(31, 35, 45, 0.95);
+    --border: rgba(255, 255, 255, 0.09);
+    --text: #eef1f6;
+    --mid: #a7b0c0;
+    --dim: #737d90;
+    --accent: #f4977b;
+    --accent-soft: rgba(244, 151, 123, 0.16);
+    --ok: #5dd39e;
+    --ok-soft: rgba(93, 211, 158, 0.18);
+    --danger: #f07178;
+    --danger-soft: rgba(240, 113, 120, 0.14);
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at top right, rgba(244, 151, 123, 0.09), transparent 42%), var(--bg);
+    color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 24px 18px 56px; display: flex; flex-direction: column; gap: 18px; }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 20px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 12px var(--ok); }
+  h1 { margin: 0; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+  .meta { color: var(--mid); font-size: 13px; }
+  .pill-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .chip {
+    background: var(--elev); color: var(--mid); border: 1px solid var(--border);
+    border-radius: 999px; padding: 8px 14px; font-size: 14px; font-weight: 500; cursor: pointer;
+    transition: background .12s, color .12s, border-color .12s;
+  }
+  .chip:hover { color: var(--text); background: rgba(255,255,255,0.1); }
+  .chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--text); }
+  .grid { display: grid; grid-template-columns: 1.25fr 0.85fr; gap: 18px; align-items: start; }
+  @media (max-width: 840px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px; display: flex; flex-direction: column; gap: 14px;
+  }
+  .card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+  .card-title { font-size: 16px; font-weight: 650; margin: 0; }
+  .dropzone {
+    border: 1.5px dashed rgba(244, 151, 123, 0.45); border-radius: 14px;
+    background: rgba(244, 151, 123, 0.04); padding: 22px 16px; text-align: center;
+    cursor: pointer; transition: background .15s, border-color .15s;
+  }
+  .dropzone.drag { background: rgba(244, 151, 123, 0.14); border-color: var(--accent); }
+  .dropzone strong { display: block; font-size: 15px; margin-bottom: 4px; }
+  .dropzone span { color: var(--mid); font-size: 13px; }
+  .uploads { display: flex; flex-direction: column; gap: 8px; }
+  .up-row { background: var(--elev); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+  .up-meta { display: flex; justify-content: space-between; font-size: 13px; gap: 8px; }
+  .up-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bar-track { height: 6px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; }
+  .bar-fill { height: 100%; background: var(--accent); width: 0%; transition: width .1s linear; }
+  .bar-fill.done { background: var(--ok); }
+  .bar-fill.err { background: var(--danger); }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+  .crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 14px; color: var(--mid); }
+  .crumbs button { background: none; border: none; color: var(--accent); cursor: pointer; font-size: 14px; padding: 2px 4px; }
+  .crumbs button:hover { text-decoration: underline; }
+  .list { display: flex; flex-direction: column; gap: 8px; }
+  .row {
+    background: var(--elev); border: 1px solid var(--border); border-radius: 12px;
+    padding: 12px 14px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;
+  }
+  .row-main { display: flex; flex-direction: column; gap: 2px; min-width: 180px; flex: 1; }
+  .row-name { color: var(--text); text-decoration: none; font-weight: 550; font-size: 15px; word-break: break-all; cursor: pointer; }
+  .row-name:hover { color: var(--accent); }
+  .row-sub { font-size: 12.5px; color: var(--dim); word-break: break-all; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .btn {
+    background: rgba(255,255,255,0.07); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 8px 12px; font-size: 13.5px; font-weight: 500; cursor: pointer;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn:hover { background: rgba(255,255,255,0.14); }
+  .btn.primary { background: var(--accent); color: #12141a; border-color: transparent; font-weight: 650; }
+  .btn.primary:hover { filter: brightness(1.06); }
+  .btn.copied { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+  .btn.danger { color: var(--danger); }
+  .btn.danger:hover { background: var(--danger-soft); border-color: rgba(240,113,120,0.4); }
+  input[type="text"], textarea {
+    width: 100%; background: rgba(0, 0, 0, 0.35); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    font: inherit; font-size: 14px; outline: none;
+  }
+  input[type="text"]:focus, textarea:focus { border-color: var(--accent); }
+  textarea { min-height: 76px; resize: vertical; font-family: ui-monospace, SFMono-Regular, monospace; font-size: 13px; }
+  .snippet-text {
+    font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12.5px; color: var(--mid);
+    background: rgba(0,0,0,0.3); border-radius: 8px; padding: 8px 10px; white-space: pre-wrap;
+    word-break: break-all; max-height: 110px; overflow: auto; width: 100%;
+  }
+  .preview-box {
+    font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12.5px; color: var(--ok);
+    background: rgba(0,0,0,0.35); border: 1px solid var(--border); border-radius: 10px;
+    padding: 8px 12px; word-break: break-all; display: none;
+  }
+  .preview-box.show { display: block; }
+  .empty { color: var(--dim); font-size: 14px; text-align: center; padding: 18px 8px; }
+  .term-out {
+    font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12.5px; color: #dbe3f3;
+    background: rgba(0, 0, 0, 0.48); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px 12px; white-space: pre-wrap; word-break: break-word; max-height: 240px; overflow: auto;
+  }
+  .badge { font-size: 12px; padding: 3px 8px; border-radius: 999px; font-weight: 600; }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge.warn { background: var(--accent-soft); color: var(--accent); }
+  .badge.err { background: var(--danger-soft); color: var(--danger); }
+  .inline-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input[type="password"] {
+    width: 100%; background: rgba(0, 0, 0, 0.35); color: var(--text);
+    border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+    font: inherit; font-size: 14px; outline: none;
+  }
+  input[type="password"]:focus { border-color: var(--accent); }
+  .thumb { width: 42px; height: 42px; border-radius: 8px; object-fit: cover; border: 1px solid var(--border); flex: none; }
+  .tag { font-size: 12px; padding: 4px 8px; border-radius: 8px; background: rgba(244, 151, 123, 0.14); color: var(--accent); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1 id="host-title">Raesir LAN Share</h1>
+        <div class="meta" id="host-meta">Connecting…</div>
+      </div>
+    </div>
+    <div class="pill-row" id="target-tabs"></div>
+  </header>
+
+  <div class="preview-box" id="copy-preview"></div>
+
+  <div class="grid">
+    <section class="card">
+      <div class="card-head">
+        <h2 class="card-title">Files</h2>
+        <div class="actions">
+          <button type="button" class="btn" id="mkdir-btn">+ Folder</button>
+          <button type="button" class="btn" id="refresh-btn">Refresh</button>
+        </div>
+      </div>
+
+      <div class="dropzone" id="dropzone">
+        <strong>Drop files here or click to upload</strong>
+        <span id="drop-hint">Streams directly to disk — large ROMs supported</span>
+        <input type="file" id="file-input" multiple hidden>
+      </div>
+      <div class="uploads" id="uploads"></div>
+
+      <div class="toolbar">
+        <div class="crumbs" id="crumbs"></div>
+        <input type="text" id="filter-input" placeholder="Filter files…" style="max-width: 210px; padding: 7px 10px;">
+      </div>
+
+      <div class="list" id="file-list">
+        <div class="empty">Loading…</div>
+      </div>
+    </section>
+
+    <aside class="card">
+      <div class="card-head">
+        <h2 class="card-title">Clipboard &amp; Copy Buttons</h2>
+      </div>
+
+      <form id="snippet-form" style="display:flex; flex-direction:column; gap:8px;">
+        <input type="text" id="snippet-label" placeholder="Button label (optional)">
+        <textarea id="snippet-text" placeholder="Paste text, link, launch options, or command to share…"></textarea>
+        <div class="actions" style="justify-content:flex-end;">
+          <button type="submit" class="btn primary">Add Copy Button</button>
+        </div>
+      </form>
+
+      <div class="list" id="snippet-list">
+        <div class="empty">No snippets yet</div>
+      </div>
+    </aside>
+  </div>
+
+  <div class="grid">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">Remote Terminal</h2>
+          <div class="meta" id="exec-mode-meta">Policy: Manual Approve</div>
+        </div>
+        <div class="inline-row">
+          <input type="text" id="pin-input" placeholder="6-digit PIN" maxlength="6" style="width: 126px; padding: 7px 10px; text-align: center; font-family: ui-monospace, monospace; letter-spacing: 0.14em;">
+        </div>
+      </div>
+
+      <form id="exec-form" style="display:flex; flex-direction:column; gap:8px;">
+        <input type="text" id="exec-cmd" placeholder="Shell command to run on this device (e.g. uname -a, ls -la ~/Games)…">
+        <div class="inline-row" style="justify-content:space-between;">
+          <div class="inline-row">
+            <label style="display:inline-flex; align-items:center; gap:6px; font-size:13.5px; color:var(--mid); cursor:pointer;">
+              <input type="checkbox" id="exec-root"> Run as root (sudo)
+            </label>
+            <input type="password" id="exec-sudo-pw" placeholder="sudo password (optional)" style="width: 210px; padding: 7px 10px; display:none;">
+          </div>
+          <button type="submit" class="btn primary" id="exec-run-btn">Run</button>
+        </div>
+      </form>
+
+      <div id="exec-jobs" class="list">
+        <div class="empty">Enter the 6-digit PIN from Raesir to run commands</div>
+      </div>
+    </section>
+
+    <aside class="card">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">SSH Quick Setup</h2>
+          <div class="meta" id="ssh-status-meta">Checking SSH…</div>
+        </div>
+        <span class="badge warn" id="ssh-badge">SSH</span>
+      </div>
+
+      <div class="inline-row" id="ssh-connect-row" style="display:none;">
+        <code id="ssh-cmd-text" style="flex:1; font-size:13px; color:var(--ok); background:rgba(0,0,0,0.35); padding:8px 10px; border-radius:8px; word-break:break-all;"></code>
+        <button type="button" class="btn primary" id="ssh-copy-btn">Copy</button>
+      </div>
+
+      <form id="ssh-key-form" style="display:flex; flex-direction:column; gap:8px;">
+        <textarea id="ssh-key-input" placeholder="Paste your PC's ~/.ssh/id_ed25519.pub here (single line)…" style="min-height: 64px;"></textarea>
+        <div class="inline-row" style="justify-content:space-between;">
+          <button type="button" class="btn" id="ssh-enable-btn">Enable sshd (root)</button>
+          <button type="submit" class="btn primary">Authorize Key</button>
+        </div>
+      </form>
+      <div class="meta" id="ssh-msg"></div>
+    </aside>
+  </div>
+</div>
+
+<script>
+const state = {
+  target: "share",
+  path: "",
+  targets: [],
+  entries: [],
+  snippets: [],
+  commands: [],
+  ssh: null,
+  revision: 0,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function getPin() {
+  const el = $("pin-input");
+  const val = (el ? el.value : "").trim();
+  if (val) sessionStorage.setItem("raesir_lan_pin", val);
+  return val;
+}
+
+const urlPin = new URLSearchParams(location.search).get("pin");
+if (urlPin) {
+  sessionStorage.setItem("raesir_lan_pin", urlPin.trim());
+}
+const savedPin = sessionStorage.getItem("raesir_lan_pin");
+if (savedPin) {
+  $("pin-input").value = savedPin;
+}
+$("pin-input").oninput = () => sessionStorage.setItem("raesir_lan_pin", $("pin-input").value.trim());
+
+function fmtBytes(bytes) {
+  if (bytes >= 1024 ** 3) return (bytes / 1024 ** 3).toFixed(2) + " GB";
+  if (bytes >= 1024 ** 2) return (bytes / 1024 ** 2).toFixed(1) + " MB";
+  if (bytes >= 1024) return (bytes / 1024).toFixed(1) + " KB";
+  return bytes + " B";
+}
+
+function showPreview(text) {
+  const el = $("copy-preview");
+  el.textContent = text;
+  el.classList.add("show");
+}
+
+function copyText(text) {
+  if (window.isSecureContext && navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text);
+  }
+  return new Promise((resolve, reject) => {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try {
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      ok ? resolve() : reject(new Error("copy failed"));
+    } catch (e) {
+      document.body.removeChild(ta);
+      reject(e);
+    }
+  });
+}
+
+function flashBtn(btn, label) {
+  const orig = btn.textContent;
+  btn.textContent = label;
+  btn.classList.add("copied");
+  setTimeout(() => {
+    btn.textContent = orig;
+    btn.classList.remove("copied");
+  }, 1600);
+}
+
+async function copyWithFeedback(btn, text) {
+  showPreview(text);
+  try {
+    await copyText(text);
+    flashBtn(btn, "Copied");
+  } catch {
+    flashBtn(btn, "Select above");
+  }
+}
+
+function encodePath(p) {
+  return p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+}
+
+async function fetchState() {
+  const res = await fetch("/api/state");
+  const data = await res.json();
+  $("host-title").textContent = `Raesir · ${data.hostname}`;
+  $("host-meta").textContent = data.is_steam_deck ? "Steam Deck · LAN Share active" : `${data.os} · LAN Share active`;
+  state.targets = data.targets || [];
+  state.snippets = data.snippets || [];
+  state.commands = data.commands || [];
+  state.ssh = data.ssh || null;
+  state.revision = data.revision || 0;
+  $("exec-mode-meta").textContent = `Policy: ${data.exec_mode_label || data.exec_mode} — ${data.exec_mode_desc || ""}`;
+  renderTargets();
+  renderSnippets();
+  renderCommands();
+  renderSsh();
+}
+
+function renderSsh() {
+  const ssh = state.ssh;
+  if (!ssh) return;
+  const badge = $("ssh-badge");
+  badge.textContent = ssh.sshd_active ? "Active" : "Stopped";
+  badge.className = "badge " + (ssh.sshd_active ? "ok" : "warn");
+  $("ssh-status-meta").textContent = `${ssh.user}@${location.hostname} · ${ssh.authorized_keys} authorized key(s)`;
+  const cmd = `ssh ${ssh.user}@${location.hostname}`;
+  $("ssh-cmd-text").textContent = cmd;
+  $("ssh-connect-row").style.display = "flex";
+  $("ssh-copy-btn").onclick = () => copyWithFeedback($("ssh-copy-btn"), cmd);
+  $("ssh-enable-btn").style.display = ssh.supported ? "inline-flex" : "none";
+}
+
+function renderCommands() {
+  const box = $("exec-jobs");
+  box.innerHTML = "";
+  if (!state.commands.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "No commands run yet";
+    box.appendChild(empty);
+    return;
+  }
+  for (const job of state.commands) {
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.flexDirection = "column";
+    row.style.alignItems = "stretch";
+
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;";
+    const cmdEl = document.createElement("code");
+    cmdEl.style.cssText = "font-size:13.5px; color:var(--text); word-break:break-all;";
+    cmdEl.textContent = (job.as_root ? "[ROOT] " : "$ ") + job.command;
+
+    const badge = document.createElement("span");
+    const cls = job.state === "completed" && job.exit_code === 0 ? "ok"
+      : (job.state === "denied" || job.state === "blocked" || job.state === "failed" || (job.exit_code && job.exit_code !== 0)) ? "err"
+      : "warn";
+    badge.className = "badge " + cls;
+    const labelMap = {
+      pending_approval: "Waiting for Deck approval…",
+      running: "Running…",
+      completed: `Exit ${job.exit_code ?? 0}${job.duration_ms != null ? " · " + job.duration_ms + "ms" : ""}`,
+      denied: "Denied on device",
+      blocked: "Blocked (Userspace Only)",
+      failed: "Failed",
+    };
+    badge.textContent = labelMap[job.state] || job.state;
+    head.append(cmdEl, badge);
+    row.appendChild(head);
+
+    const combined = [job.stdout, job.stderr, job.error].filter(Boolean).join("\n");
+    if (combined) {
+      const pre = document.createElement("div");
+      pre.className = "term-out";
+      pre.textContent = combined;
+      row.appendChild(pre);
+    }
+    box.appendChild(row);
+  }
+}
+
+async function submitCommand(command, asRoot) {
+  const pin = getPin();
+  if (!pin) {
+    showPreview("Enter the 6-digit PIN shown in Raesir LAN Share first");
+    $("pin-input").focus();
+    return;
+  }
+  const sudoPw = $("exec-sudo-pw").value;
+  const res = await fetch("/api/exec", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Raesir-Pin": pin },
+    body: JSON.stringify({ command, as_root: asRoot, sudo_password: sudoPw || null }),
+  });
+  const data = await res.json();
+  if (!res.ok && res.status !== 202 && !data.id) {
+    showPreview(data.error || "Command rejected");
+    return;
+  }
+  await fetchState();
+  if (data.id && (data.state === "pending_approval" || data.state === "running")) {
+    const poll = setInterval(async () => {
+      try {
+        const r = await fetch(`/api/exec/${encodeURIComponent(data.id)}`, {
+          headers: { "X-Raesir-Pin": pin },
+        });
+        if (!r.ok) { clearInterval(poll); return; }
+        const j = await r.json();
+        await fetchState();
+        if (j.state !== "pending_approval" && j.state !== "running") {
+          clearInterval(poll);
+        }
+      } catch { clearInterval(poll); }
+    }, 500);
+  }
+}
+
+$("exec-root").onchange = () => {
+  $("exec-sudo-pw").style.display = $("exec-root").checked ? "inline-block" : "none";
+};
+
+$("exec-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const cmd = $("exec-cmd").value.trim();
+  if (!cmd) return;
+  $("exec-cmd").value = "";
+  await submitCommand(cmd, $("exec-root").checked);
+};
+
+$("ssh-key-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const pin = getPin();
+  if (!pin) {
+    $("ssh-msg").textContent = "Enter the 6-digit PIN from Raesir first.";
+    $("pin-input").focus();
+    return;
+  }
+  const key = $("ssh-key-input").value.trim();
+  if (!key) return;
+  const res = await fetch("/api/ssh/authorize-key", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Raesir-Pin": pin },
+    body: JSON.stringify({ public_key: key }),
+  });
+  const data = await res.json();
+  $("ssh-msg").textContent = res.ok ? (data.message || "Authorized") : (data.error || "Failed");
+  if (res.ok) {
+    $("ssh-key-input").value = "";
+    fetchState();
+  }
+};
+
+$("ssh-enable-btn").onclick = async () => {
+  $("exec-root").checked = true;
+  $("exec-sudo-pw").style.display = "inline-block";
+  await submitCommand("systemctl enable --now sshd || systemctl enable --now ssh", true);
+};
+
+async function fetchFiles() {
+  const qs = new URLSearchParams({ target: state.target, path: state.path });
+  const res = await fetch(`/api/files?${qs}`);
+  const data = await res.json();
+  state.entries = data.entries || [];
+  const activeTarget = state.targets.find((t) => t.id === state.target);
+  $("drop-hint").textContent = activeTarget
+    ? `Uploading to ${activeTarget.path}${state.path ? "/" + state.path : ""}`
+    : "Streams directly to disk";
+  renderCrumbs();
+  renderFiles();
+}
+
+function renderTargets() {
+  const box = $("target-tabs");
+  box.innerHTML = "";
+  for (const t of state.targets) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip" + (t.id === state.target ? " active" : "");
+    btn.textContent = t.label;
+    btn.title = t.path;
+    btn.onclick = () => {
+      state.target = t.id;
+      state.path = "";
+      renderTargets();
+      fetchFiles();
+    };
+    box.appendChild(btn);
+  }
+}
+
+function renderCrumbs() {
+  const box = $("crumbs");
+  box.innerHTML = "";
+  const activeTarget = state.targets.find((t) => t.id === state.target);
+  const rootBtn = document.createElement("button");
+  rootBtn.type = "button";
+  rootBtn.textContent = activeTarget ? activeTarget.label : state.target;
+  rootBtn.onclick = () => { state.path = ""; fetchFiles(); };
+  box.appendChild(rootBtn);
+
+  const parts = state.path.split("/").filter(Boolean);
+  let acc = "";
+  for (const part of parts) {
+    acc = acc ? `${acc}/${part}` : part;
+    const sep = document.createElement("span");
+    sep.textContent = "/";
+    box.appendChild(sep);
+    const cur = acc;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = part;
+    b.onclick = () => { state.path = cur; fetchFiles(); };
+    box.appendChild(b);
+  }
+}
+
+function renderFiles() {
+  const list = $("file-list");
+  list.innerHTML = "";
+  const filter = $("filter-input").value.trim().toLowerCase();
+  const visible = state.entries.filter((e) => !filter || e.name.toLowerCase().includes(filter));
+
+  if (state.path) {
+    const up = document.createElement("div");
+    up.className = "row";
+    const a = document.createElement("button");
+    a.type = "button";
+    a.className = "btn";
+    a.textContent = "Back (..)";
+    a.onclick = () => {
+      const parts = state.path.split("/").filter(Boolean);
+      parts.pop();
+      state.path = parts.join("/");
+      fetchFiles();
+    };
+    up.appendChild(a);
+    list.appendChild(up);
+  }
+
+  if (!visible.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = filter ? "No matching files" : "Folder is empty — drop files above";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const entry of visible) {
+    const row = document.createElement("div");
+    row.className = "row";
+
+    if (entry.kind === "image") {
+      const img = document.createElement("img");
+      img.className = "thumb";
+      img.loading = "lazy";
+      img.src = `/files/${encodeURIComponent(state.target)}/${encodePath(entry.rel_path)}`;
+      row.appendChild(img);
+    }
+
+    const main = document.createElement("div");
+    main.className = "row-main";
+    if (entry.is_dir) {
+      const nameEl = document.createElement("span");
+      nameEl.className = "row-name";
+      nameEl.textContent = `${entry.name}/`;
+      nameEl.onclick = () => { state.path = entry.rel_path; fetchFiles(); };
+      main.appendChild(nameEl);
+    } else {
+      const link = document.createElement("a");
+      link.className = "row-name";
+      link.href = `/files/${encodeURIComponent(state.target)}/${encodePath(entry.rel_path)}?download=1`;
+      link.download = entry.name;
+      link.textContent = entry.name;
+      main.appendChild(link);
+    }
+    const sub = document.createElement("span");
+    sub.className = "row-sub";
+    sub.textContent = entry.is_dir ? "Folder" : fmtBytes(entry.size);
+    main.appendChild(sub);
+    row.appendChild(main);
+
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    if (!entry.is_dir) {
+      if (entry.is_update) {
+        const tag = document.createElement("span");
+        tag.className = "tag";
+        tag.textContent = "Update";
+        actions.appendChild(tag);
+      }
+      if (entry.launch_options) {
+        const optsBtn = document.createElement("button");
+        optsBtn.type = "button";
+        optsBtn.className = "btn primary";
+        optsBtn.textContent = "Launch Options";
+        optsBtn.onclick = () => copyWithFeedback(optsBtn, entry.launch_options);
+        actions.appendChild(optsBtn);
+      }
+      if (entry.clean_title) {
+        const titleBtn = document.createElement("button");
+        titleBtn.type = "button";
+        titleBtn.className = "btn";
+        titleBtn.textContent = "Title";
+        titleBtn.onclick = () => copyWithFeedback(titleBtn, entry.clean_title);
+        actions.appendChild(titleBtn);
+      }
+      if (entry.kind === "switch_rom" || entry.kind === "wiiu_rom" || entry.kind === "key") {
+        const impBtn = document.createElement("button");
+        impBtn.type = "button";
+        impBtn.className = "btn primary";
+        impBtn.textContent = entry.kind === "key" ? "Install Keys" : "Import to Raesir";
+        impBtn.onclick = async () => {
+          impBtn.disabled = true;
+          try {
+            const res = await fetch("/api/import", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ target: state.target, path: entry.rel_path }),
+            });
+            const data = await res.json();
+            if (res.ok) {
+              showPreview(data.message || "Imported");
+              flashBtn(impBtn, "Imported");
+            } else {
+              showPreview(data.error || "Import failed");
+              flashBtn(impBtn, "Failed");
+            }
+          } finally {
+            impBtn.disabled = false;
+          }
+        };
+        actions.appendChild(impBtn);
+      }
+      const pathBtn = document.createElement("button");
+      pathBtn.type = "button";
+      pathBtn.className = "btn";
+      pathBtn.textContent = "Copy Path";
+      pathBtn.onclick = () => copyWithFeedback(pathBtn, entry.full_path);
+      actions.appendChild(pathBtn);
+    }
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn danger";
+    delBtn.textContent = "Delete";
+    delBtn.onclick = async () => {
+      if (!confirm(`Delete "${entry.name}"?`)) return;
+      const qs = new URLSearchParams({ target: state.target, path: entry.rel_path });
+      await fetch(`/api/file?${qs}`, { method: "DELETE" });
+      fetchFiles();
+    };
+    actions.appendChild(delBtn);
+
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+}
+
+function renderSnippets() {
+  const list = $("snippet-list");
+  list.innerHTML = "";
+  if (!state.snippets.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.textContent = "Add text, links, or commands to copy with one tap";
+    list.appendChild(empty);
+    return;
+  }
+  for (const s of state.snippets) {
+    const row = document.createElement("div");
+    row.className = "row";
+
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex; width:100%; justify-content:space-between; align-items:center; gap:8px;";
+    const title = document.createElement("strong");
+    title.textContent = s.label;
+    const actions = document.createElement("div");
+    actions.className = "actions";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "btn primary";
+    copyBtn.textContent = "Copy";
+    copyBtn.onclick = () => copyWithFeedback(copyBtn, s.text);
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn danger";
+    delBtn.textContent = "×";
+    delBtn.onclick = async () => {
+      await fetch(`/api/snippets/${encodeURIComponent(s.id)}`, { method: "DELETE" });
+      fetchState();
+    };
+
+    actions.append(copyBtn, delBtn);
+    head.append(title, actions);
+    row.appendChild(head);
+
+    const pre = document.createElement("div");
+    pre.className = "snippet-text";
+    pre.textContent = s.text;
+    row.appendChild(pre);
+
+    list.appendChild(row);
+  }
+}
+
+function uploadFiles(fileList) {
+  for (const file of Array.from(fileList)) {
+    const row = document.createElement("div");
+    row.className = "up-row";
+    const meta = document.createElement("div");
+    meta.className = "up-meta";
+    const nameEl = document.createElement("span");
+    nameEl.className = "up-name";
+    nameEl.textContent = file.name;
+    const statusEl = document.createElement("span");
+    statusEl.textContent = "0%";
+    meta.append(nameEl, statusEl);
+    const track = document.createElement("div");
+    track.className = "bar-track";
+    const fill = document.createElement("div");
+    fill.className = "bar-fill";
+    track.appendChild(fill);
+    row.append(meta, track);
+    $("uploads").prepend(row);
+
+    const qs = new URLSearchParams({ target: state.target, path: state.path, name: file.name });
+    const xhr = new XMLHttpRequest();
+    const started = performance.now();
+    xhr.open("POST", `/api/upload?${qs}`);
+    xhr.upload.onprogress = (ev) => {
+      if (!ev.lengthComputable) return;
+      const pct = Math.round((ev.loaded / ev.total) * 100);
+      const secs = Math.max((performance.now() - started) / 1000, 0.1);
+      const speed = fmtBytes(ev.loaded / secs) + "/s";
+      fill.style.width = pct + "%";
+      statusEl.textContent = `${pct}% · ${speed}`;
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        fill.style.width = "100%";
+        fill.classList.add("done");
+        statusEl.textContent = `Done (${fmtBytes(file.size)})`;
+        fetchFiles();
+        setTimeout(() => row.remove(), 4000);
+      } else {
+        fill.classList.add("err");
+        statusEl.textContent = "Error";
+      }
+    };
+    xhr.onerror = () => {
+      fill.classList.add("err");
+      statusEl.textContent = "Failed";
+    };
+    xhr.send(file);
+  }
+}
+
+const dropzone = $("dropzone");
+const fileInput = $("file-input");
+dropzone.onclick = () => fileInput.click();
+fileInput.onchange = () => {
+  if (fileInput.files.length) uploadFiles(fileInput.files);
+  fileInput.value = "";
+};
+dropzone.ondragover = (e) => { e.preventDefault(); dropzone.classList.add("drag"); };
+dropzone.ondragleave = () => dropzone.classList.remove("drag");
+dropzone.ondrop = (e) => {
+  e.preventDefault();
+  dropzone.classList.remove("drag");
+  if (e.dataTransfer && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+};
+
+$("mkdir-btn").onclick = async () => {
+  const name = prompt("New folder name:");
+  if (!name || !name.trim()) return;
+  await fetch("/api/mkdir", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target: state.target, path: state.path, name: name.trim() }),
+  });
+  fetchFiles();
+};
+$("refresh-btn").onclick = () => { fetchState(); fetchFiles(); };
+$("filter-input").oninput = renderFiles;
+
+$("snippet-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const label = $("snippet-label").value.trim();
+  const text = $("snippet-text").value.trim();
+  if (!text) return;
+  const res = await fetch("/api/snippets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ label, text }),
+  });
+  if (res.ok) {
+    $("snippet-label").value = "";
+    $("snippet-text").value = "";
+    fetchState();
+  }
+};
+
+(async () => {
+  await fetchState();
+  await fetchFiles();
+  setInterval(async () => {
+    try {
+      const res = await fetch("/api/state");
+      const data = await res.json();
+      if (data.revision !== state.revision) {
+        state.revision = data.revision;
+        state.snippets = data.snippets || [];
+        state.commands = data.commands || [];
+        state.ssh = data.ssh || null;
+        $("exec-mode-meta").textContent = `Policy: ${data.exec_mode_label || data.exec_mode} — ${data.exec_mode_desc || ""}`;
+        renderSnippets();
+        renderCommands();
+        renderSsh();
+        fetchFiles();
+      }
+    } catch {}
+  }, 3000);
+})();
+</script>
+</body>
+</html>

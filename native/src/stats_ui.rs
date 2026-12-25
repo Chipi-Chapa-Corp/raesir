@@ -8,7 +8,7 @@ use crate::{
         CardDonutSlice, CardTheme, ShareCardInput, extract_rgba, save_styled_share_card,
     },
     theme,
-    views::text_button_base,
+    views::{segment, segmented_with_bumpers, text_button_base},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{
@@ -677,59 +677,22 @@ impl Launcher {
             .flex()
             .items_center()
             .gap(rems(0.5))
-            .child(
-                header::pill()
-                    .px(rems(0.55))
-                    .gap(rems(0.35))
-                    .when(self.console_mode, |d| {
-                        d.child(crate::console::glyphs::glyph_badge(
-                            self.gamepad_family,
-                            crate::gamepad::Pad::LB,
-                        ))
-                    })
-                    .children(StatsPeriod::ALL.into_iter().enumerate().map(
-                        |(idx, choice)| {
-                            let active = choice == period;
-                            div()
-                                .id(("stats-period", idx))
-                                .px(rems(0.85))
-                                .py(rems(0.35))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                                .font_weight(if active {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .bg(if active {
-                                    rgba(0xffffff24)
-                                } else {
-                                    rgba(0x00000000)
-                                })
-                                .text_color(if active {
-                                    rgb(theme::TEXT_HI)
-                                } else {
-                                    rgb(theme::TEXT_MID)
-                                })
-                                .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(theme::TEXT_HI)))
-                                .child(choice.label())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_statistics_period(choice, cx);
-                                }))
+            .child(segmented_with_bumpers(
+                self.console_mode.then_some(self.gamepad_family),
+                StatsPeriod::ALL.into_iter().enumerate().map(|(idx, choice)| {
+                    let active = choice == period;
+                    segment(("stats-period", idx), choice.label(), active).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.set_statistics_period(choice, cx);
                         },
                     ))
-                    .when(self.console_mode, |d| {
-                        d.child(crate::console::glyphs::glyph_badge(
-                            self.gamepad_family,
-                            crate::gamepad::Pad::RB,
-                        ))
-                    }),
-            )
+                }),
+            ))
             .when(period != StatsPeriod::AllTime, |d| {
                 d.child(
                     header::pill()
-                        .px(rems(0.55))
+                        .min_h(rems(header::BAR_HEIGHT))
+                        .px(rems(if self.console_mode { 0.65 } else { 0.55 }))
                         .gap(rems(0.35))
                         .when(self.console_mode, |d| {
                             d.child(crate::console::glyphs::glyph_badge(
@@ -1517,12 +1480,12 @@ impl Launcher {
                                 .rounded_full()
                                 .cursor_pointer()
                                 .bg(if active {
-                                    rgba(theme::ACCENT_SOFT)
+                                    rgba(theme::SELECTED)
                                 } else {
                                     rgba(0xffffff14)
                                 })
                                 .text_color(if active {
-                                    rgb(theme::ACCENT)
+                                    rgb(theme::TEXT_HI)
                                 } else {
                                     rgb(theme::TEXT_MID)
                                 })

@@ -5,7 +5,10 @@ use crate::{
         store_display,
     },
     icons::icon,
-    views::{dialog_actions, modal, setting_switch, text_button},
+    views::{
+        dialog_actions, modal, primary_button, secondary_button, segment, setting_switch,
+        text_button,
+    },
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -51,41 +54,6 @@ pub(crate) struct GameSettingsModalState {
     pub steam_launch_input: Entity<EditableTextState>,
     pub can_edit_steam_launch: bool,
     pub steam_launch_saving: bool,
-}
-
-fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(rems(0.75))
-        .py(rems(0.35))
-        .rounded_full()
-        .cursor_pointer()
-        .bg(if selected {
-            rgba(0xffffff28)
-        } else {
-            rgba(0xffffff12)
-        })
-        .text_color(if selected {
-            rgb(0xf0f8f3)
-        } else {
-            rgb(0xc8d2cd)
-        })
-        .hover(|s| s.bg(rgba(0xffffff22)))
-        .child(label.into())
-}
-
-fn action_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .px(rems(0.85))
-        .py(rems(0.4))
-        .rounded(rems(0.65))
-        .cursor_pointer()
-        .bg(rgba(0xffffff16))
-        .text_color(rgb(0xf0f8f3))
-        .hover(|s| s.bg(rgba(0xffffff26)))
-        .child(label.into())
 }
 
 fn compact_input(
@@ -477,11 +445,10 @@ impl Launcher {
                                                         ),
                                                     )
                                                     .child(
-                                                        text_button(
+                                                        secondary_button(
                                                             "gs-save-steam-launch",
                                                             if saving { "Saving…" } else { "Save" },
                                                         )
-                                                        .bg(rgba(0xffffff22))
                                                         .when(!saving, |b| {
                                                             b.on_click(cx.listener(
                                                                 |this, _, _, cx| {
@@ -512,8 +479,7 @@ impl Launcher {
                                                     .justify_between()
                                                     .child("Runner / Proton")
                                                     .child(
-                                                        text_button("runner-dropdown-btn", runner_label)
-                                                            .bg(rgba(0xffffff12))
+                                                        secondary_button("runner-dropdown-btn", runner_label)
                                                             .child(
                                                                 icon(if state.runner_dropdown_open {
                                                                     "collapse"
@@ -546,7 +512,7 @@ impl Launcher {
                                                             text_button(
                                                                 "runner-opt-auto",
                                                                 "Automatic (Default)",
-                                                            )
+                                                            ).rounded(rems(0.7))
                                                             .when(tuning.runner.is_none(), |b| {
                                                                 b.bg(rgba(0xffffff1a))
                                                                     .font_weight(FontWeight::SEMIBOLD)
@@ -579,7 +545,7 @@ impl Launcher {
                                                                             build.name,
                                                                             build.origin.label()
                                                                         ),
-                                                                    )
+                                                                    ).rounded(rems(0.7))
                                                                     .when(selected, |b| {
                                                                         b.bg(rgba(0xffffff1a))
                                                                             .font_weight(
@@ -613,7 +579,7 @@ impl Launcher {
                                                                     text_button(
                                                                         "runner-manage-builds",
                                                                         "Manage builds…",
-                                                                    )
+                                                                    ).rounded(rems(0.7))
                                                                     .text_color(rgb(0xf0f8f3))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .on_click(cx.listener(
@@ -665,7 +631,7 @@ impl Launcher {
                                                             ),
                                                     )
                                                     .child(
-                                                        action_btn("prefix-browse", "Browse")
+                                                        secondary_button("prefix-browse", "Browse")
                                                             .on_click(cx.listener(
                                                                 |this, _, _, cx| {
                                                                     this.pick_path_for_game_settings(
@@ -687,12 +653,12 @@ impl Launcher {
                                                     .flex()
                                                     .flex_wrap()
                                                     .gap(rems(0.4))
-                                                    .child(action_btn("prefix-winecfg", "Winecfg").on_click(
+                                                    .child(secondary_button("prefix-winecfg", "Winecfg").on_click(
                                                         cx.listener(|this, _, _, cx| {
                                                             this.run_wine_tool_action("winecfg", cx);
                                                         }),
                                                     ))
-                                                    .child(action_btn("prefix-winetricks", "Winetricks").on_click(
+                                                    .child(secondary_button("prefix-winetricks", "Winetricks").on_click(
                                                         cx.listener(|this, _, _, cx| {
                                                             this.run_wine_tool_action(
                                                                 "winetricks",
@@ -700,7 +666,7 @@ impl Launcher {
                                                             );
                                                         }),
                                                     ))
-                                                    .child(action_btn("prefix-run-exe", "Run .exe").on_click(
+                                                    .child(secondary_button("prefix-run-exe", "Run .exe").on_click(
                                                         cx.listener(|this, _, _, cx| {
                                                             this.run_wine_tool_action("run-exe", cx);
                                                         }),
@@ -794,7 +760,7 @@ impl Launcher {
                                                                 .into_iter()
                                                                 .enumerate()
                                                                 .map(|(idx, (choice, label))| {
-                                                                    chip(
+                                                                    segment(
                                                                         ("gs-gamemode", idx),
                                                                         label,
                                                                         tuning.gamemode == choice,
@@ -863,7 +829,7 @@ impl Launcher {
                                                                 .into_iter()
                                                                 .enumerate()
                                                                 .map(|(idx, (choice, label))| {
-                                                                    chip(
+                                                                    segment(
                                                                         ("gs-wayland", idx),
                                                                         label,
                                                                         tuning.wayland == choice,
@@ -913,7 +879,7 @@ impl Launcher {
                                                                 .into_iter()
                                                                 .enumerate()
                                                                 .map(|(idx, (choice, label))| {
-                                                                    chip(
+                                                                    segment(
                                                                         ("gs-low-latency", idx),
                                                                         label,
                                                                         tuning.low_latency
@@ -956,7 +922,7 @@ impl Launcher {
                                                                 .into_iter()
                                                                 .enumerate()
                                                                 .map(|(idx, mode)| {
-                                                                    chip(
+                                                                    segment(
                                                                         ("gs-mh-mode", idx),
                                                                         mode.label(),
                                                                         tuning.mangohud.mode
@@ -978,7 +944,7 @@ impl Launcher {
                                                                 }),
                                                             )
                                                             .child(
-                                                                action_btn(
+                                                                secondary_button(
                                                                     "gs-mh-config",
                                                                     "Configure…",
                                                                 )
@@ -1015,7 +981,7 @@ impl Launcher {
                                                                 .into_iter()
                                                                 .enumerate()
                                                                 .map(|(idx, preset)| {
-                                                                    chip(
+                                                                    segment(
                                                                         ("gs-mh-preset", idx),
                                                                         preset.label(),
                                                                         tuning.mangohud.preset
@@ -1081,7 +1047,7 @@ impl Launcher {
                                                                 .flex_wrap()
                                                                 .gap(rems(0.3))
                                                                 .child(
-                                                                    chip(
+                                                                    segment(
                                                                         "sb-net",
                                                                         "Network",
                                                                         tuning.sandbox.network,
@@ -1103,7 +1069,7 @@ impl Launcher {
                                                                     )),
                                                                 )
                                                                 .child(
-                                                                    chip(
+                                                                    segment(
                                                                         "sb-game-dir",
                                                                         "Write game dir",
                                                                         tuning.sandbox.game_folder,
@@ -1125,7 +1091,7 @@ impl Launcher {
                                                                     )),
                                                                 )
                                                                 .child(
-                                                                    chip(
+                                                                    segment(
                                                                         "sb-shared",
                                                                         "Shared folders",
                                                                         tuning
@@ -1149,7 +1115,7 @@ impl Launcher {
                                                                     )),
                                                                 )
                                                                 .child(
-                                                                    chip(
+                                                                    segment(
                                                                         "sb-devices",
                                                                         "All devices",
                                                                         tuning.sandbox.devices,
@@ -1233,7 +1199,7 @@ impl Launcher {
                                                                         .is_some(),
                                                                     |d| {
                                                                         d.child(
-                                                                            chip(
+                                                                            segment(
                                                                                 "reshade-allow-ac",
                                                                                 if tuning
                                                                                     .reshade
@@ -1289,7 +1255,7 @@ impl Launcher {
                                                         .pb(rems(0.35))
                                                         .children(
                                                             MULTIPLIERS.into_iter().map(|m| {
-                                                                chip(
+                                                                segment(
                                                                     ("lsfg-mul", m as usize),
                                                                     format!("{m}×"),
                                                                     tuning.lsfg.multiplier == m,
@@ -1310,7 +1276,7 @@ impl Launcher {
                                                         )
                                                         .children(
                                                             FLOW_SCALES.into_iter().map(|f| {
-                                                                chip(
+                                                                segment(
                                                                     ("lsfg-flow", f as usize),
                                                                     format!("Flow {f}%"),
                                                                     tuning.lsfg.flow_scale == f,
@@ -1330,7 +1296,7 @@ impl Launcher {
                                                             }),
                                                         )
                                                         .child(
-                                                            chip(
+                                                            segment(
                                                                 "lsfg-perf",
                                                                 "Performance",
                                                                 tuning.lsfg.performance,
@@ -1372,7 +1338,7 @@ impl Launcher {
                                                         Some(n) => format!("{n}"),
                                                         None => "Off".into(),
                                                     };
-                                                    chip(
+                                                    segment(
                                                         ("gs-fps", idx),
                                                         label,
                                                         tuning.fps_limit == limit,
@@ -1410,7 +1376,7 @@ impl Launcher {
                                                     .flex_wrap()
                                                     .gap(rems(0.3))
                                                     .child(
-                                                        chip(
+                                                        segment(
                                                             "gpu-dev-auto",
                                                             "System default",
                                                             tuning.gpu.device.is_none(),
@@ -1425,7 +1391,7 @@ impl Launcher {
                                                     .children(state.gpus.iter().enumerate().map(
                                                         |(idx, gpu)| {
                                                             let slot = gpu.pci_slot.clone();
-                                                            chip(
+                                                            segment(
                                                                 ("gpu-dev", idx),
                                                                 gpu.name.clone(),
                                                                 tuning.gpu.device.as_deref()
@@ -1452,7 +1418,7 @@ impl Launcher {
                                                     .gap(rems(0.3))
                                                     .when(allow_nv, |d| {
                                                         d.child(
-                                                            chip(
+                                                            segment(
                                                                 "gpu-smooth-motion",
                                                                 "Smooth Motion",
                                                                 tuning.gpu.smooth_motion,
@@ -1474,7 +1440,7 @@ impl Launcher {
                                                             )),
                                                         )
                                                         .child(
-                                                            chip(
+                                                            segment(
                                                                 "gpu-reflex",
                                                                 "Reflex",
                                                                 tuning.gpu.reflex,
@@ -1494,7 +1460,7 @@ impl Launcher {
                                                             )),
                                                         )
                                                         .child(
-                                                            chip(
+                                                            segment(
                                                                 "gpu-dlss",
                                                                 "DLSS Upgrade",
                                                                 tuning.gpu.dlss_upgrade,
@@ -1518,7 +1484,7 @@ impl Launcher {
                                                         .when(tuning.gpu.dlss_upgrade, |d| {
                                                             let cur = tuning.gpu.dlss_preset;
                                                             d.child(
-                                                                chip(
+                                                                segment(
                                                                     "gpu-dlss-preset",
                                                                     cur.label(),
                                                                     cur != DlssPreset::Game,
@@ -1549,7 +1515,7 @@ impl Launcher {
                                                     })
                                                     .when(allow_amd, |d| {
                                                         d.child(
-                                                            chip(
+                                                            segment(
                                                                 "gpu-fsr4",
                                                                 "FSR 4 Upgrade",
                                                                 tuning.gpu.fsr4_upgrade,
@@ -1572,7 +1538,7 @@ impl Launcher {
                                                         )
                                                     })
                                                     .child(
-                                                        chip(
+                                                        segment(
                                                             "gpu-xess",
                                                             "XeSS Upgrade",
                                                             tuning.gpu.xess_upgrade,
@@ -1604,7 +1570,7 @@ impl Launcher {
                                                             .anti_lag
                                                             .unwrap_or(launch_defaults.anti_lag);
                                                         d.child(
-                                                            chip("gpu-antilag", label, active)
+                                                            segment("gpu-antilag", label, active)
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
                                                                         this.mutate_game_settings(
@@ -1642,7 +1608,7 @@ impl Launcher {
                                                     .into_iter()
                                                     .enumerate()
                                                     .map(|(idx, pref)| {
-                                                        chip(
+                                                        segment(
                                                             ("win-gpu-pref", idx),
                                                             pref.label(),
                                                             tuning.gpu.windows_preference == pref,
@@ -1766,7 +1732,7 @@ impl Launcher {
                                                                     .flex()
                                                                     .gap(rems(0.25))
                                                                     .child(
-                                                                        action_btn(
+                                                                        secondary_button(
                                                                             "pick-pre-script",
                                                                             "Pick",
                                                                         )
@@ -1790,7 +1756,7 @@ impl Launcher {
                                                                             .is_some(),
                                                                         |d| {
                                                                             d.child(
-                                                                                action_btn(
+                                                                                secondary_button(
                                                                                     "clear-pre-script",
                                                                                     "Clear",
                                                                                 )
@@ -1831,7 +1797,7 @@ impl Launcher {
                                                                     .flex()
                                                                     .gap(rems(0.25))
                                                                     .child(
-                                                                        action_btn(
+                                                                        secondary_button(
                                                                             "pick-post-script",
                                                                             "Pick",
                                                                         )
@@ -1855,7 +1821,7 @@ impl Launcher {
                                                                             .is_some(),
                                                                         |d| {
                                                                             d.child(
-                                                                                action_btn(
+                                                                                secondary_button(
                                                                                     "clear-post-script",
                                                                                     "Clear",
                                                                                 )
@@ -1892,7 +1858,7 @@ impl Launcher {
                                                                             ),
                                                                     )
                                                                     .child(
-                                                                        action_btn(
+                                                                        secondary_button(
                                                                             "add-companion",
                                                                             "Add…",
                                                                         )
@@ -1940,7 +1906,7 @@ impl Launcher {
                                                                                     ),
                                                                             )
                                                                             .child(
-                                                                                action_btn(
+                                                                                secondary_button(
                                                                                     (
                                                                                         "rm-comp",
                                                                                         idx,
@@ -1976,8 +1942,7 @@ impl Launcher {
                 .child(
                     dialog_actions()
                         .child(
-                            text_button("gs-reset", "Reset")
-                                .bg(rgba(0xffffff14))
+                            secondary_button("gs-reset", "Reset")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     let key = this
                                         .game_settings_modal
@@ -1992,9 +1957,7 @@ impl Launcher {
                                 })),
                         )
                         .child(
-                            text_button("gs-done", "Done")
-                                .bg(rgba(0xffffff24))
-                                .text_color(rgb(0xf0f8f3))
+                            primary_button("gs-done", "Done")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_and_close_launch_settings(cx)
                                 })),

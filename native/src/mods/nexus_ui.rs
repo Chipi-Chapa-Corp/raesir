@@ -1,5 +1,5 @@
 use super::*;
-use crate::views::{action_banner, banner_button, dialog_actions, modal, text_button};
+use crate::views::{primary_button, action_banner, banner_button, dialog_actions, modal, text_button};
 
 impl ModBrowser {
     pub(super) fn nexus_sign_in_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -154,7 +154,7 @@ impl ModBrowser {
                         .children(files.iter().enumerate().map(|(i, file)| {
                             let id = id.to_owned();
                             let file_id = file.id;
-                            crate::views::text_button(("mod-file", i), file.label.clone())
+                            crate::views::text_button(("mod-file", i), file.label.clone()).rounded(rems(0.7))
                                 .whitespace_normal()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.dialog = None;
@@ -448,7 +448,7 @@ impl ModBrowser {
                             }),
                         )
                         .child(
-                            text_button("install-nexus", "Install")
+                            primary_button("install-nexus", "Install")
                                 .when(self.loading, |d| d.child(spinner("nexus-install", 1.2)))
                                 .when(!self.loading, |d| {
                                     d.on_click(cx.listener(|this, _, _, cx| this.submit_nexus(cx)))

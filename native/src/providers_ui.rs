@@ -3,7 +3,7 @@ use crate::{
     header::{button_tooltip, pill},
     icons::icon,
     library::FerestreSetup,
-    views::{modal, switch_pill, text_button},
+    views::{secondary_button, primary_button, danger_button, modal, switch_pill, text_button},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, text_input};
@@ -1011,8 +1011,12 @@ impl Launcher {
                                     }
                                 });
 
-                            let row_focused = focused_action.is_some_and(|f| f / 2 == idx);
-                            let secondary_focused = focused_action == Some(idx * 2 + 1);
+                            let focus_fill = |control: Div, slot: usize| {
+                                control.p(rems(0.3)).rounded_full().when(
+                                    focused_action == Some(idx * 2 + slot),
+                                    |d| d.bg(rgba(crate::theme::FOCUSED)),
+                                )
+                            };
                             div()
                                 .flex_none()
                                 .flex()
@@ -1021,13 +1025,6 @@ impl Launcher {
                                 .p(rems(0.85))
                                 .rounded(rems(0.9))
                                 .bg(rgba(0xffffff0f))
-                                .when(row_focused, |d| {
-                                    d.border_1()
-                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                                        .when(secondary_focused, |d| {
-                                            d.bg(rgba(crate::console::glyphs::FOCUS_BG))
-                                        })
-                                })
                                 .child(
                                     div()
                                         .flex()
@@ -1077,7 +1074,7 @@ impl Launcher {
                                         )
                                         .child(
                                             button_tooltip(
-                                                div()
+                                                focus_fill(div(), 0)
                                                     .id(("provider-panel-toggle", idx))
                                                     .cursor_pointer()
                                                     .child(switch_pill(status.visible))
@@ -1107,14 +1104,14 @@ impl Launcher {
                                                 .child(path_text),
                                         )
                                         .child(
-                                            div()
+                                            focus_fill(div(), 1)
                                                 .flex()
                                                 .flex_none()
                                                 .items_center()
                                                 .gap(rems(0.35))
                                                 .when(!local_collection, |d| {
                                                     d.child(
-                                                        text_button(
+                                                        secondary_button(
                                                             ("provider-path", idx),
                                                             if path_detected {
                                                                 "Change path"
@@ -1122,7 +1119,6 @@ impl Launcher {
                                                                 "Set path"
                                                             },
                                                         )
-                                                        .bg(rgba(0xffffff12))
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.choose_provider_path(id, cx);
                                                         })),
@@ -1130,11 +1126,10 @@ impl Launcher {
                                                 })
                                                 .when(status.custom_path.is_some(), |d| {
                                                     d.child(
-                                                        text_button(
+                                                        secondary_button(
                                                             ("provider-reset", idx),
                                                             "Reset",
                                                         )
-                                                        .bg(rgba(0xffffff12))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.set_provider_path(
@@ -1234,11 +1229,10 @@ impl Launcher {
                                                         "Install"
                                                     };
                                                     d.child(
-                                                        text_button(
+                                                        secondary_button(
                                                             ("provider-install", idx),
                                                             install_label,
                                                         )
-                                                        .bg(rgba(0xffffff24))
                                                         .when(!busy, |d| {
                                                             d.on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -1257,12 +1251,10 @@ impl Launcher {
                                                         "Uninstall"
                                                     };
                                                     d.child(
-                                                        text_button(
+                                                        danger_button(
                                                             ("provider-uninstall", idx),
                                                             uninstall_label,
                                                         )
-                                                        .bg(rgba(0xff6b6b33))
-                                                        .text_color(rgb(0xffb4b4))
                                                         .when(!busy, |d| {
                                                             d.on_click(cx.listener(
                                                                 move |this, _, _, cx| {
@@ -1302,11 +1294,10 @@ impl Launcher {
                                                             .justify_end()
                                                             .gap(rems(0.35))
                                                             .child(
-                                                                text_button(
+                                                                secondary_button(
                                                                     "gog-open-login",
                                                                     "Open login page",
                                                                 )
-                                                                .bg(rgba(0xffffff12))
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
                                                                         this.open_gog_login(cx);
@@ -1314,11 +1305,10 @@ impl Launcher {
                                                                 )),
                                                             )
                                                             .child(
-                                                                text_button(
+                                                                secondary_button(
                                                                     "gog-cancel-sign-in",
                                                                     "Cancel",
                                                                 )
-                                                                .bg(rgba(0xffffff12))
                                                                 .on_click(cx.listener(
                                                                     |this, _, _, cx| {
                                                                         this.gog_sign_in_open = false;
@@ -1331,7 +1321,7 @@ impl Launcher {
                                                                 )),
                                                             )
                                                             .child(
-                                                                text_button(
+                                                                primary_button(
                                                                     "gog-submit-sign-in",
                                                                     if busy {
                                                                         "Signing in…"
@@ -1339,7 +1329,6 @@ impl Launcher {
                                                                         "Connect"
                                                                     },
                                                                 )
-                                                                .bg(rgba(0xffffff24))
                                                                 .when(!busy, |d| {
                                                                     d.on_click(cx.listener(
                                                                         |this, _, _, cx| {
@@ -1383,11 +1372,10 @@ impl Launcher {
                                                     .justify_end()
                                                     .gap(rems(0.35))
                                                     .child(
-                                                        text_button(
+                                                        secondary_button(
                                                             "provider-xbox-cli-maintain",
                                                             cli_label,
                                                         )
-                                                        .bg(rgba(0xffffff12))
                                                         .when(cli_available, |d| {
                                                             d.on_click(cx.listener(
                                                                 |this, _, _, cx| {
@@ -1400,11 +1388,10 @@ impl Launcher {
                                                         }),
                                                     )
                                                     .child(
-                                                        text_button(
+                                                        secondary_button(
                                                             "provider-xbox-runtime-maintain",
                                                             runtime_label,
                                                         )
-                                                        .bg(rgba(0xffffff12))
                                                         .when(cli_available, |d| {
                                                             d.on_click(cx.listener(
                                                                 |this, _, _, cx| {
@@ -1556,11 +1543,10 @@ impl Launcher {
                                 )
                                 .when(has_token, |d| {
                                     d.child(
-                                        text_button(
+                                        secondary_button(
                                             "retro-sync-emulators",
                                             if busy { "Working…" } else { "Sync emulators" },
                                         )
-                                        .bg(rgba(0xffffff12))
                                         .when(!busy, |d| {
                                             d.on_click(cx.listener(|this, _, _, cx| {
                                                 this.sync_retro_emulators(cx);
@@ -1569,11 +1555,10 @@ impl Launcher {
                                     )
                                 })
                                 .child(
-                                    text_button(
+                                    danger_button(
                                         "retro-sign-out",
                                         if busy { "Working…" } else { "Sign out" },
                                     )
-                                    .bg(rgba(0xff8f8f22))
                                     .when(!busy, |d| {
                                         d.on_click(cx.listener(|this, _, _, cx| {
                                             this.sign_out_retro(cx);
@@ -1583,7 +1568,7 @@ impl Launcher {
                             })
                             .when(!signed_in, |d| {
                                 d.child(
-                                    text_button(
+                                    secondary_button(
                                         "retro-sign-in-open",
                                         if self.retro_sign_in_open {
                                             "Hide"
@@ -1591,7 +1576,6 @@ impl Launcher {
                                             "Sign in"
                                         },
                                     )
-                                    .bg(rgba(0xffffff24))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.retro_sign_in_open = !this.retro_sign_in_open;
                                         if !this.retro_sign_in_open {
@@ -1681,8 +1665,7 @@ impl Launcher {
                                         .items_center()
                                         .gap(rems(0.35))
                                         .child(
-                                            text_button("retro-cancel", "Cancel")
-                                                .bg(rgba(0xffffff12))
+                                            secondary_button("retro-cancel", "Cancel")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.retro_sign_in_open = false;
                                                     this.retro_pass_input
@@ -1691,11 +1674,10 @@ impl Launcher {
                                                 })),
                                         )
                                         .child(
-                                            text_button(
+                                            primary_button(
                                                 "retro-connect",
                                                 if busy { "Signing in…" } else { "Connect" },
                                             )
-                                            .bg(rgba(0xffffff24))
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(|this, _, _, cx| {
                                                     this.submit_retro_sign_in(cx);
@@ -1833,8 +1815,7 @@ impl Launcher {
                                             "Install"
                                         };
                                         d.child(
-                                            text_button(("emu-provider-install", idx), label)
-                                                .bg(rgba(0xffffff22))
+                                            secondary_button(("emu-provider-install", idx), label)
                                                 .when(!any_busy, |b| {
                                                     b.on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -1849,8 +1830,7 @@ impl Launcher {
                                     })
                                     .when(installed, |d| {
                                         d.child(
-                                            text_button(("emu-add-games", idx), "Add games")
-                                                .bg(rgba(0xffffff1a))
+                                            secondary_button(("emu-add-games", idx), "Add games")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.pick_emulated_games(
                                                         id_add_games.clone(),
@@ -1867,9 +1847,7 @@ impl Launcher {
                                             "Uninstall"
                                         };
                                         d.child(
-                                            text_button(("emu-provider-uninstall", idx), label)
-                                                .bg(rgba(0xff6b6b33))
-                                                .text_color(rgb(0xffb4b4))
+                                            danger_button(("emu-provider-uninstall", idx), label)
                                                 .when(!any_busy, |b| {
                                                     b.on_click(cx.listener(
                                                         move |this, _, _, cx| {
@@ -1958,15 +1936,13 @@ impl Launcher {
                                         .gap(rems(0.35))
                                         .when(is_switch, |c| {
                                             c.child(
-                                                text_button(("emu-switch-keys", idx), "Keys")
-                                                    .bg(rgba(0xffffff16))
+                                                secondary_button(("emu-switch-keys", idx), "Keys")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.pick_switch_keys(cx);
                                                     })),
                                             )
                                             .child(
-                                                text_button(("emu-switch-fw", idx), "Firmware")
-                                                    .bg(rgba(0xffffff16))
+                                                secondary_button(("emu-switch-fw", idx), "Firmware")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.pick_switch_firmware(cx);
                                                     })),
@@ -1982,8 +1958,7 @@ impl Launcher {
                                             };
                                             let use_deck = true;
                                             c.child(
-                                                text_button(("emu-config", idx), label)
-                                                    .bg(rgba(0xffffff16))
+                                                secondary_button(("emu-config", idx), label)
                                                     .on_click(cx.listener(
                                                         move |this, _, _, cx| {
                                                             this.configure_emulator_now(
@@ -2030,7 +2005,7 @@ impl Launcher {
                                 }),
                         )
                         .child(
-                            text_button(
+                            secondary_button(
                                 "emu-sync-steam",
                                 if self.emulator_steam_syncing {
                                     "Syncing…"
@@ -2038,7 +2013,6 @@ impl Launcher {
                                     "Sync to Steam"
                                 },
                             )
-                            .bg(rgba(0xffffff22))
                             .when(!self.emulator_steam_syncing, |b| {
                                 b.on_click(cx.listener(|this, _, _, cx| {
                                     this.sync_emulated_to_steam_now(cx);
@@ -2060,8 +2034,7 @@ impl Launcher {
                         .items_center()
                         .justify_end()
                         .child(
-                            text_button("emu-toggle-catalog", toggle_label)
-                                .bg(rgba(0xffffff12))
+                            secondary_button("emu-toggle-catalog", toggle_label)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.emulators_catalog_open = !this.emulators_catalog_open;
                                     cx.notify();

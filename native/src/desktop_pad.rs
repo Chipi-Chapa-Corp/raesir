@@ -379,7 +379,7 @@ impl Launcher {
             SettingsSection::Overlay => 2,
             SettingsSection::Library => 6,
             SettingsSection::Sync => {
-                1 + usize::from(raesir_backend::mods::nexus_account::configured())
+                2 + usize::from(raesir_backend::mods::nexus_account::configured())
             }
         }
     }
@@ -390,6 +390,15 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if !self.lan_share_pending.is_empty() {
+            match pad {
+                Pad::A => self.approve_next_lan_command(cx),
+                Pad::B => self.deny_next_lan_command(cx),
+                _ => {}
+            }
+            return true;
+        }
+
         if self.confirm.is_some() {
             let idx = self.desktop_pad.focused_confirm().unwrap_or(0);
             match pad {
@@ -562,7 +571,7 @@ impl Launcher {
         }
 
         if let Some((key, _)) = self.game_menu.clone() {
-            let actions = self.game_menu_actions(&key);
+            let actions = self.game_menu_actions(&key, cx);
             let idx = self.desktop_pad.focused_game_menu().unwrap_or(0);
             match pad {
                 Pad::Up => {
@@ -580,9 +589,8 @@ impl Launcher {
                     cx.notify();
                 }
                 Pad::A => {
-                    if let Some(&(kind, _)) = actions.get(idx) {
-                        self.game_menu = None;
-                        self.action(key, kind, cx);
+                    if let Some(item) = actions.get(idx) {
+                        self.run_game_menu_action(key, item.kind, window, cx);
                         if self.confirm.is_some() {
                             self.desktop_pad.enter_confirm();
                         } else {
@@ -807,6 +815,11 @@ impl Launcher {
             return true;
         }
 
+        if self.lan_share_modal.is_some() {
+            self.on_lan_share_modal_pad(pad, cx);
+            return true;
+        }
+
         if self.storage_modal.is_some() {
             if pad == Pad::B {
                 self.storage_modal = None;
@@ -912,7 +925,8 @@ impl Launcher {
             },
             SettingsSection::Sync => match idx {
                 0 => self.open_sync_modal(cx),
-                1 if raesir_backend::mods::nexus_account::configured() => {
+                1 => self.open_lan_share_modal(cx),
+                2 if raesir_backend::mods::nexus_account::configured() => {
                     self.trigger_nexus_account_action(cx);
                 }
                 _ => {}
@@ -1040,7 +1054,7 @@ impl Launcher {
                     && let Some(game) = self.active_games().get(game_idx)
                 {
                     let key = game.source.key.clone();
-                    let actions = self.game_menu_actions(&key);
+                    let actions = self.game_menu_actions(&key, cx);
                     if !actions.is_empty() {
                         let center = point(
                             px(self.header_state.viewport * 0.5 - self.zoom * 8.5),
@@ -1063,7 +1077,7 @@ impl Launcher {
                     && let Some(game) = self.active_games().get(game_idx)
                 {
                     let key = game.source.key.clone();
-                    let actions = self.game_menu_actions(&key);
+                    let actions = self.game_menu_actions(&key, cx);
                     if !actions.is_empty() {
                         let center = point(
                             px(self.header_state.viewport * 0.5 - self.zoom * 8.5),

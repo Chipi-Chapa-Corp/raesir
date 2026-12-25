@@ -4,9 +4,6 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-pub const FOCUS_BORDER: u32 = 0xd88876e6;
-pub const FOCUS_BG: u32 = 0xd8887628;
-
 pub fn glyph_badge(family: GlyphFamily, pad: Pad) -> Div {
     render_glyph(family, pad, false)
 }
@@ -26,6 +23,7 @@ fn render_glyph(family: GlyphFamily, pad: Pad, compact: bool) -> Div {
         .items_center()
         .justify_center()
         .flex_none()
+        .self_center()
         .bg(bg)
         .text_color(fg)
         .text_size(text_sz)

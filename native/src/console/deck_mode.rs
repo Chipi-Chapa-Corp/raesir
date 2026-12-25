@@ -71,12 +71,13 @@ impl DeckState {
     }
 }
 
-const DECK_MENU_ITEMS: [(&str, &str); 6] = [
+const DECK_MENU_ITEMS: [(&str, &str); 7] = [
     ("home", "Home"),
     ("all", "Library"),
     ("install", "Downloads"),
     ("users", "Friends"),
     ("trending", "Stats"),
+    ("wifi", "LAN Share"),
     ("menu", "Settings"),
 ];
 
@@ -340,7 +341,8 @@ impl Launcher {
                         }
                         3 => self.toggle_friends(cx),
                         4 => self.open_statistics(cx),
-                        5 => {
+                        5 => self.open_lan_share_modal(cx),
+                        6 => {
                             self.menu = true;
                             self.desktop_pad.enter_settings();
                             cx.notify();
@@ -538,7 +540,10 @@ impl Launcher {
                             .px(rems(0.95))
                             .cursor_pointer()
                             .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
+                            .gap(rems(0.5))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .child(icon("mods").size(rems(1.25)))
+                            .child("Mods")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_mods(&mods_key, window, cx);
                             })),
@@ -553,7 +558,8 @@ impl Launcher {
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
-                        .child(icon("achievement-more").size(rems(1.25)))
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                        .child("Details")
                         .child(glyph_badge(self.gamepad_family, Pad::X))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open_details(&details_key, cx);
@@ -757,7 +763,8 @@ impl Launcher {
     ) {
         let has_brightness = self.deck.system_status.brightness_percent.is_some();
         let has_audio = self.deck.qam_audio.is_some();
-        let mut rows: Vec<&'static str> = vec!["airplane", "offline", "wifi", "bluetooth"];
+        let mut rows: Vec<&'static str> =
+            vec!["airplane", "offline", "wifi", "bluetooth", "lan_share"];
         if has_brightness {
             rows.push("brightness");
         }
@@ -894,6 +901,9 @@ impl Launcher {
                         .detach();
                     cx.notify();
                 }
+                "lan_share" => {
+                    self.toggle_lan_share(cx);
+                }
                 #[cfg(target_os = "linux")]
                 "mangohud" => {
                     self.deck.qam_mangohud_hidden = !self.deck.qam_mangohud_hidden;
@@ -961,20 +971,17 @@ impl Launcher {
                 .cursor_pointer()
                 .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                 .bg(if focused {
-                    rgba(crate::console::glyphs::FOCUS_BG)
+                    rgba(theme::FOCUSED)
                 } else {
                     rgba(theme::INK_ELEVATED)
                 })
-                .when(focused, |d| {
-                    d.border_1()
-                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                })
-        };
+                };
 
         let airplane_focused = next_focused();
         let offline_focused = next_focused();
         let wifi_focused = next_focused();
         let bt_focused = next_focused();
+        let lan_focused = next_focused();
         let bright_focused = sys.brightness_percent.map(|pct| (pct, next_focused()));
         #[cfg(target_os = "linux")]
         let fps_focused = next_focused();
@@ -992,6 +999,12 @@ impl Launcher {
         let offline_on = sys.network == NetworkStatus::Offline;
         let wifi_on = sys.wifi_connected;
         let bt_on = sys.bluetooth_powered.unwrap_or(false);
+        let lan_status = self.backend.lan_share_status();
+        let lan_on = lan_status.running;
+        let lan_addr = lan_status
+            .urls
+            .first()
+            .map(|u| u.trim_start_matches("http://").to_owned());
 
         let panel = theme::ink_panel()
             .absolute()
@@ -1138,6 +1151,39 @@ impl Launcher {
                             })
                             .detach();
                         cx.notify();
+                    })),
+            )
+            .child(
+                row_box("deck-qam-lan-share", lan_focused)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.55))
+                                    .child(icon("cloud").size(rems(1.2)).when(lan_on, |i| {
+                                        i.text_color(rgb(0x8be0b0))
+                                    }))
+                                    .child("LAN Share"),
+                            )
+                            .when_some(lan_addr, |d, addr| {
+                                d.child(
+                                    div()
+                                        .truncate()
+                                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                        .text_color(rgb(0x8be0b0))
+                                        .child(addr),
+                                )
+                            }),
+                    )
+                    .child(theme::filament_switch(lan_on, true))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.toggle_lan_share(cx);
                     })),
             )
             .when_some(bright_focused, |d, (pct, focused)| {
@@ -1309,7 +1355,7 @@ impl Launcher {
                         .id("deck-menu-running")
                         .rounded(rems(1.05))
                         .bg(if active_focused {
-                            rgba(theme::ACCENT_SOFT)
+                            rgba(theme::FOCUSED)
                         } else {
                             rgba(theme::INK_ELEVATED)
                         })
@@ -1378,7 +1424,7 @@ impl Launcher {
                             .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .font_weight(FontWeight::SEMIBOLD)
                             .when(is_focused, |d| {
-                                d.bg(rgba(0xffffff22)).text_color(rgb(theme::TEXT_HI))
+                                d.bg(rgba(theme::FOCUSED)).text_color(rgb(theme::TEXT_HI))
                             })
                             .when(!is_focused, |d| {
                                 d.text_color(rgb(theme::TEXT_MID))
@@ -1394,7 +1440,8 @@ impl Launcher {
                                     2 => this.toggle_downloads(cx),
                                     3 => this.toggle_friends(cx),
                                     4 => this.open_statistics(cx),
-                                    5 => {
+                                    5 => this.open_lan_share_modal(cx),
+                                    6 => {
                                         this.menu = true;
                                         cx.notify();
                                     }
@@ -1561,9 +1608,9 @@ pub(crate) fn render_deck_topbar(
 
     let left_nav = pill()
         .h(rems(BAR_HEIGHT))
-        .px(rems(0.6))
+        .px(rems(0.65))
         .gap(rems(0.35))
-        .child(glyph_badge(family, Pad::LB))
+        .child(glyph_badge(family, Pad::LB).mr(rems(0.15)))
         .children(DeckShelf::ALL.into_iter().map(|tab| {
             let active = tab == shelf;
             let o = nav_owner.clone();
@@ -1586,7 +1633,7 @@ pub(crate) fn render_deck_topbar(
                     o.update(cx, |this, cx| this.set_deck_shelf(tab, cx)).ok();
                 })
         }))
-        .child(glyph_badge(family, Pad::RB));
+        .child(glyph_badge(family, Pad::RB).ml(rems(0.15)));
 
     let search_pill = pill()
         .id("deck-search-pill")
@@ -1616,9 +1663,7 @@ pub(crate) fn render_deck_topbar(
             .gap(rems(0.45))
             .cursor_pointer()
             .when(filters_open || has_active_filters, |d| {
-                d.bg(rgba(theme::ACCENT_SOFT))
-                    .border_1()
-                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                d.bg(rgba(theme::SELECTED))
             })
             .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
             .on_prepaint(move |paint, _, _| {

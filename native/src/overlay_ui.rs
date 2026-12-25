@@ -4,7 +4,6 @@ use crate::{
     friends_ui::{avatar_badge, format_time, friend_subtitle, status_color},
     header::pill,
     icons::icon,
-    replay_ui::chip_button,
     theme,
     views::switch_pill,
 };
@@ -74,6 +73,33 @@ pub(crate) struct OverlayCapsule {
     social: SocialSnapshot,
     scroll: ScrollHandle,
     _poll_task: Task<()>,
+}
+
+fn chip_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .px(rems(0.85))
+        .py(rems(0.38))
+        .cursor_pointer()
+        .when(selected, |d| {
+            d.bg(rgba(0xdcece4f2))
+                .text_color(rgb(0x101010))
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!selected, |d| {
+            d.bg(rgba(0xffffff14))
+                .text_color(rgb(0xe8f2ec))
+                .hover(|s| s.bg(rgba(0xffffff24)))
+        })
+        .child(label.into())
 }
 
 impl OverlayCapsule {
@@ -356,10 +382,7 @@ impl OverlayCapsule {
             .stats
             .as_ref()
             .map(|s| {
-                let unlocked = s
-                    .unlocked_count
-                    .unwrap_or_else(|| s.achievements.iter().filter(|a| a.unlocked).count());
-                let total = s.total.unwrap_or(s.achievements.len());
+                let (unlocked, total) = s.progress();
                 format!("Ach {unlocked}/{total}")
             })
             .unwrap_or_else(|| "Achievements".into());
@@ -715,7 +738,7 @@ impl OverlayCapsule {
                         .rounded(rems(1.3))
                         .p(rems(0.75))
                         .border_1()
-                        .border_color(rgba(theme::ACCENT_GLOW))
+                        .border_color(rgba(theme::HAIRLINE))
                         .flex_col()
                         .items_stretch()
                         .gap(rems(0.45))
@@ -1015,12 +1038,8 @@ impl OverlayCapsule {
             .rounded(rems(1.3))
             .p(rems(0.85))
             .border_1()
-            .border_color(if row_focus(0) {
-                rgb(theme::ACCENT)
-            } else {
-                rgba(0xffffff16)
-            })
-            .when(row_focus(0), |d| d.bg(rgba(theme::ACCENT_SOFT)))
+            .border_color(rgba(theme::HAIRLINE))
+            .when(row_focus(0), |d| d.bg(rgba(theme::FOCUSED)))
             .flex_col()
             .items_stretch()
             .gap(rems(0.55))
@@ -1132,12 +1151,8 @@ impl OverlayCapsule {
             .rounded(rems(1.3))
             .p(rems(0.85))
             .border_1()
-            .border_color(if row_focus(4) || row_focus(5) {
-                rgb(theme::ACCENT)
-            } else {
-                rgba(0xffffff16)
-            })
-            .when(row_focus(4) || row_focus(5), |d| d.bg(rgba(theme::ACCENT_SOFT)))
+            .border_color(rgba(theme::HAIRLINE))
+            .when(row_focus(4) || row_focus(5), |d| d.bg(rgba(theme::FOCUSED)))
             .flex_col()
             .items_stretch()
             .gap(rems(0.6))
@@ -1238,8 +1253,7 @@ impl OverlayCapsule {
             .child(system_card)
             .child(actions_card)
             .child(audio_card.when(row_focus(1), |d| {
-                d.border_color(rgb(theme::ACCENT))
-                    .bg(rgba(theme::ACCENT_SOFT))
+                d.bg(rgba(theme::FOCUSED))
             }))
             .when_some(media_card, |d, card| d.child(card));
 
@@ -1247,8 +1261,7 @@ impl OverlayCapsule {
         let stack = stack.child(
             self.render_linux_perf_card(cx)
                 .when(row_focus(2) || row_focus(3), |d| {
-                    d.border_color(rgb(theme::ACCENT))
-                        .bg(rgba(theme::ACCENT_SOFT))
+                    d.bg(rgba(theme::FOCUSED))
                 }),
         );
 

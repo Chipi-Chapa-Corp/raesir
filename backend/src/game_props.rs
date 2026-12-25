@@ -19,7 +19,6 @@ pub struct GameProperties {
     pub cloud_status: Option<String>,
     pub launch_options: Option<String>,
     pub can_edit_launch_options: bool,
-    pub can_verify: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,8 +68,6 @@ pub fn load_properties(game: &LibraryGame, report: &Report) -> GameProperties {
         props.launch_options = steam::userdata::launch_options(report, &game.id);
         props.can_edit_launch_options =
             steam_client_root(report).is_some() && game.id.parse::<u32>().is_ok();
-        props.can_verify = install.is_some_and(|i| i.os == Os::host())
-            && game.id.parse::<u32>().is_ok();
     } else if let Some(inst) = install {
         props.size_bytes = bounded_dir_size(Path::new(&inst.path), 12_000);
     }
@@ -95,11 +92,6 @@ pub fn save_launch_options(
     let trimmed = options.trim();
     let value = (!trimmed.is_empty()).then(|| trimmed.to_owned());
     crate::mods::steam::set_launch_options(&root, appid, value)
-}
-
-pub fn verify_url(game: &LibraryGame) -> Option<String> {
-    (game.store == "steam" && game.id.bytes().all(|b| b.is_ascii_digit()) && !game.id.is_empty())
-        .then(|| format!("steam://validate/{}", game.id))
 }
 
 struct SteamManifestInfo {

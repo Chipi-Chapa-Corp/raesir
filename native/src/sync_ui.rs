@@ -1,6 +1,6 @@
 use crate::{
     Launcher,
-    views::{dialog_actions, input_container, modal, setting_switch, text_button},
+    views::{secondary_button, primary_button, dialog_actions, input_container, modal, setting_switch},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -381,8 +381,7 @@ impl Launcher {
                                         .child("Destination"),
                                 )
                                 .child(
-                                    text_button("sync-provider-cycle", provider.label())
-                                        .bg(rgba(0xffffff14))
+                                    secondary_button("sync-provider-cycle", provider.label())
                                         .when(!busy, |d| {
                                             d.on_click(cx.listener(|this, _, _, cx| {
                                                 this.cycle_sync_provider(cx);
@@ -406,8 +405,7 @@ impl Launcher {
                                             .child(dest_label.clone()),
                                     )
                                     .child(
-                                        text_button("choose-sync-folder", "Browse…")
-                                            .bg(rgba(0xffffff14))
+                                        secondary_button("choose-sync-folder", "Browse…")
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(|this, _, _, cx| {
                                                     this.choose_sync_folder(cx);
@@ -444,8 +442,7 @@ impl Launcher {
                                     )
                                     .when(provider.is_server(), |d| {
                                         d.child(
-                                            text_button("connect-rclone-server", "Connect")
-                                                .bg(rgba(0xffffff22))
+                                            secondary_button("connect-rclone-server", "Connect")
                                                 .when(!busy, |d| {
                                                     d.on_click(cx.listener(|this, _, _, cx| {
                                                         this.connect_rclone_provider(cx);
@@ -471,8 +468,7 @@ impl Launcher {
                                             .child(dest_label.clone()),
                                     )
                                     .child(
-                                        text_button("connect-rclone-oauth", "Connect")
-                                            .bg(rgba(0xffffff22))
+                                        secondary_button("connect-rclone-oauth", "Connect")
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(|this, _, _, cx| {
                                                     this.connect_rclone_provider(cx);
@@ -573,8 +569,7 @@ impl Launcher {
                                                 .child("No collection snapshots yet."),
                                         )
                                         .child(
-                                            text_button("create-snapshot-now", "Snapshot now")
-                                                .bg(rgba(0xffffff14))
+                                            secondary_button("create-snapshot-now", "Snapshot now")
                                                 .when(!busy, |d| {
                                                     d.on_click(cx.listener(|this, _, _, cx| {
                                                         this.trigger_backup_now(cx);
@@ -624,8 +619,7 @@ impl Launcher {
                                             ),
                                     )
                                     .child(
-                                        text_button(("restore-backup", idx), "Restore")
-                                            .bg(rgba(0xffffff14))
+                                        secondary_button(("restore-backup", idx), "Restore")
                                             .when(!busy, |d| {
                                                 d.on_click(cx.listener(move |this, _, _, cx| {
                                                     this.trigger_restore_backup(path.clone(), cx);
@@ -650,11 +644,10 @@ impl Launcher {
                 .child(
                     dialog_actions()
                         .child(
-                            text_button(
+                            secondary_button(
                                 "toggle-restore-backups",
                                 if state.restore_open { "Hide restore" } else { "Restore…" },
                             )
-                            .bg(rgba(0xffffff12))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let backups = this.backend.list_collection_backups();
                                 if let Some(s) = this.sync_modal.as_mut() {
@@ -665,11 +658,10 @@ impl Launcher {
                             })),
                         )
                         .child(
-                            text_button(
+                            primary_button(
                                 "sync-now-button",
                                 if busy { "Syncing…" } else { "Sync now" },
                             )
-                            .bg(rgba(0xffffff24))
                             .when(!busy, |d| {
                                 d.on_click(cx.listener(|this, _, _, cx| {
                                     this.trigger_sync_now(cx);

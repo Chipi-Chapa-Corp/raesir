@@ -1,7 +1,7 @@
 use crate::{
     Launcher,
     icons::icon,
-    views::{modal, switch_pill, text_button},
+    views::{segment_row, segment, secondary_button, modal, switch_pill, text_button},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{
@@ -17,33 +17,6 @@ use raesir_backend::{
     },
 };
 
-pub(crate) fn chip_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .px(rems(0.85))
-        .py(rems(0.38))
-        .cursor_pointer()
-        .when(selected, |d| {
-            d.bg(rgba(0xdcece4f2))
-                .text_color(rgb(0x101010))
-                .font_weight(FontWeight::MEDIUM)
-        })
-        .when(!selected, |d| {
-            d.bg(rgba(0xffffff14))
-                .text_color(rgb(0xe8f2ec))
-                .hover(|s| s.bg(rgba(0xffffff24)))
-        })
-        .child(label.into())
-}
-
 pub(crate) fn section_row(label: &'static str, controls: impl IntoElement) -> Div {
     div()
         .flex()
@@ -57,15 +30,6 @@ pub(crate) fn section_row(label: &'static str, controls: impl IntoElement) -> Di
                 .child(label),
         )
         .child(controls)
-}
-
-pub(crate) fn chip_group(children: impl IntoIterator<Item = impl IntoElement>) -> Div {
-    div()
-        .flex()
-        .flex_wrap()
-        .justify_end()
-        .gap(rems(0.35))
-        .children(children)
 }
 
 pub(crate) fn memory_estimate_bar(
@@ -348,25 +312,25 @@ impl Launcher {
                         )
                         .child(section_row(
                             "Buffer duration",
-                            chip_group(DURATION_PRESETS.into_iter().map(|secs| {
+                            segment_row(DURATION_PRESETS.into_iter().map(|secs| {
                                 let label = if secs >= 60 {
                                     format!("{}m", secs / 60)
                                 } else {
                                     format!("{secs}s")
                                 };
-                                chip_button(("dur", secs as usize), label, opts.duration_secs == secs)
+                                segment(("dur", secs as usize), label, opts.duration_secs == secs)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.update_replay_config(
                                             |c| c.options.duration_secs = secs,
                                             cx,
                                         );
                                     }))
-                            })),
+                            })).justify_end(),
                         ))
                         .child(section_row(
                             "Frame rate",
-                            chip_group(ALLOWED_FPS.into_iter().map(|fps| {
-                                chip_button(
+                            segment_row(ALLOWED_FPS.into_iter().map(|fps| {
+                                segment(
                                     ("fps", fps as usize),
                                     format!("{fps} FPS"),
                                     opts.fps == fps,
@@ -374,13 +338,13 @@ impl Launcher {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.update_replay_config(|c| c.options.fps = fps, cx);
                                 }))
-                            })),
+                            })).justify_end(),
                         ))
                         .child(section_row(
                             "Resolution",
-                            chip_group(ReplayResolution::ALL.into_iter().enumerate().map(
+                            segment_row(ReplayResolution::ALL.into_iter().enumerate().map(
                                 |(i, res)| {
-                                    chip_button(("res", i), res.label(), opts.resolution == res)
+                                    segment(("res", i), res.label(), opts.resolution == res)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.update_replay_config(
                                                 |c| c.options.resolution = res,
@@ -388,25 +352,25 @@ impl Launcher {
                                             );
                                         }))
                                 },
-                            )),
+                            )).justify_end(),
                         ))
                         .child(section_row(
                             "Codec",
-                            chip_group(ReplayCodec::ALL.into_iter().enumerate().map(|(i, codec)| {
-                                chip_button(("codec", i), codec.label(), opts.codec == codec)
+                            segment_row(ReplayCodec::ALL.into_iter().enumerate().map(|(i, codec)| {
+                                segment(("codec", i), codec.label(), opts.codec == codec)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.update_replay_config(
                                             |c| c.options.codec = codec,
                                             cx,
                                         );
                                     }))
-                            })),
+                            })).justify_end(),
                         ))
                         .child(section_row(
                             "Quality",
-                            chip_group(ReplayQuality::ALL.into_iter().enumerate().map(
+                            segment_row(ReplayQuality::ALL.into_iter().enumerate().map(
                                 |(i, quality)| {
-                                    chip_button(
+                                    segment(
                                         ("quality", i),
                                         quality.label(),
                                         opts.quality == quality,
@@ -423,13 +387,13 @@ impl Launcher {
                                         );
                                     }))
                                 },
-                            )),
+                            )).justify_end(),
                         ))
                         .child(section_row(
                             "Hardware encoder",
-                            chip_group(ReplayEncoder::ALL.into_iter().enumerate().map(
+                            segment_row(ReplayEncoder::ALL.into_iter().enumerate().map(
                                 |(i, enc)| {
-                                    chip_button(("enc", i), enc.label(), opts.encoder == enc)
+                                    segment(("enc", i), enc.label(), opts.encoder == enc)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.update_replay_config(
                                                 |c| c.options.encoder = enc,
@@ -437,13 +401,13 @@ impl Launcher {
                                             );
                                         }))
                                 },
-                            )),
+                            )).justify_end(),
                         ))
                         .child(section_row(
                             "Container",
-                            chip_group(ReplayContainer::ALL.into_iter().enumerate().map(
+                            segment_row(ReplayContainer::ALL.into_iter().enumerate().map(
                                 |(i, cont)| {
-                                    chip_button(
+                                    segment(
                                         ("cont", i),
                                         cont.label(),
                                         opts.effective_container() == cont,
@@ -455,13 +419,13 @@ impl Launcher {
                                         );
                                     }))
                                 },
-                            )),
+                            )).justify_end(),
                         ))
                         .when(!opts.is_lossless(), |d| {
                             d.child(section_row(
                                 "Bitrate override",
-                                chip_group([
-                                    chip_button(
+                                segment_row([
+                                    segment(
                                         "bitrate-auto",
                                         "Auto",
                                         opts.custom_bitrate_kbps.is_none(),
@@ -472,7 +436,7 @@ impl Launcher {
                                             cx,
                                         );
                                     })),
-                                    chip_button("bitrate-minus", "−5 Mb/s", false).on_click(
+                                    secondary_button("bitrate-minus", "−5 Mb/s").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.update_replay_config(
                                                 |c| {
@@ -485,12 +449,12 @@ impl Launcher {
                                             );
                                         }),
                                     ),
-                                    chip_button(
+                                    segment(
                                         "bitrate-val",
                                         bitrate_label.clone(),
                                         opts.custom_bitrate_kbps.is_some(),
                                     ),
-                                    chip_button("bitrate-plus", "+5 Mb/s", false).on_click(
+                                    secondary_button("bitrate-plus", "+5 Mb/s").on_click(
                                         cx.listener(|this, _, _, cx| {
                                             this.update_replay_config(
                                                 |c| {
@@ -503,14 +467,14 @@ impl Launcher {
                                             );
                                         }),
                                     ),
-                                ]),
+                                ]).justify_end(),
                             ))
                         })
                         .child(section_row(
                             "Ring buffer storage",
-                            chip_group(ReplayStorage::ALL.into_iter().enumerate().map(
+                            segment_row(ReplayStorage::ALL.into_iter().enumerate().map(
                                 |(i, storage)| {
-                                    chip_button(
+                                    segment(
                                         ("storage", i),
                                         storage.label(),
                                         opts.storage == storage,
@@ -522,13 +486,13 @@ impl Launcher {
                                         );
                                     }))
                                 },
-                            )),
+                            )).justify_end(),
                         ))
                         .child(section_row(
                             "Audio tracks",
-                            chip_group(ReplayAudio::ALL.into_iter().enumerate().map(
+                            segment_row(ReplayAudio::ALL.into_iter().enumerate().map(
                                 |(i, audio)| {
-                                    chip_button(("audio", i), audio.label(), opts.audio == audio)
+                                    segment(("audio", i), audio.label(), opts.audio == audio)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.update_replay_config(
                                                 |c| c.options.audio = audio,
@@ -536,12 +500,12 @@ impl Launcher {
                                             );
                                         }))
                                 },
-                            )),
+                            )).justify_end(),
                         ))
                         .child(section_row(
                             "Audio bitrate",
-                            chip_group(AUDIO_BITRATE_PRESETS.into_iter().map(|ab| {
-                                chip_button(
+                            segment_row(AUDIO_BITRATE_PRESETS.into_iter().map(|ab| {
+                                segment(
                                     ("ab", ab as usize),
                                     format!("{ab} kb/s"),
                                     opts.audio_bitrate_kbps == ab,
@@ -552,7 +516,7 @@ impl Launcher {
                                         cx,
                                     );
                                 }))
-                            })),
+                            })).justify_end(),
                         ))
                         .child(
                             div()
@@ -573,8 +537,8 @@ impl Launcher {
                         )
                         .child(section_row(
                             "Save replay hotkey",
-                            chip_group(replay_hotkeys.into_iter().enumerate().map(|(i, hk)| {
-                                chip_button(("rhk", i), hk, cfg.save_hotkey == hk).on_click(
+                            segment_row(replay_hotkeys.into_iter().enumerate().map(|(i, hk)| {
+                                segment(("rhk", i), hk, cfg.save_hotkey == hk).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.update_replay_config(
                                             |c| c.save_hotkey = hk.to_owned(),
@@ -582,7 +546,7 @@ impl Launcher {
                                         );
                                     }),
                                 )
-                            })),
+                            })).justify_end(),
                         ))
                         .child(
                             div()
@@ -615,14 +579,14 @@ impl Launcher {
                                         .flex()
                                         .gap(rems(0.35))
                                         .child(
-                                            chip_button("choose-replay-dir", "Choose…", false)
+                                            secondary_button("choose-replay-dir", "Choose…")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.choose_replay_save_dir(cx);
                                                 })),
                                         )
                                         .when(opts.save_dir.is_some(), |d| {
                                             d.child(
-                                                chip_button("reset-replay-dir", "Default", false)
+                                                secondary_button("reset-replay-dir", "Default")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.update_replay_config(
                                                             |c| c.options.save_dir = None,
@@ -684,23 +648,23 @@ impl Launcher {
                 )
                 .child(section_row(
                     "Capsule edge",
-                    chip_group(OverlayEdge::ALL.into_iter().enumerate().map(|(i, edge)| {
-                        chip_button(("edge", i), edge.label(), cfg.edge == edge).on_click(
+                    segment_row(OverlayEdge::ALL.into_iter().enumerate().map(|(i, edge)| {
+                        segment(("edge", i), edge.label(), cfg.edge == edge).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.update_overlay_config(|c| c.edge = edge, cx);
                             }),
                         )
-                    })),
+                    })).justify_end(),
                 ))
                 .child(section_row(
                     "Keyboard hotkey",
-                    chip_group(HOTKEY_PRESETS.into_iter().enumerate().map(|(i, hk)| {
-                        chip_button(("ohk", i), hk, cfg.toggle_hotkey == hk).on_click(
+                    segment_row(HOTKEY_PRESETS.into_iter().enumerate().map(|(i, hk)| {
+                        segment(("ohk", i), hk, cfg.toggle_hotkey == hk).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.update_overlay_config(|c| c.toggle_hotkey = hk.to_owned(), cx);
                             }),
                         )
-                    })),
+                    })).justify_end(),
                 ))
                 .child(
                     div()
@@ -721,8 +685,8 @@ impl Launcher {
                 )
                 .child(section_row(
                     "Replay chord button",
-                    chip_group(ChordButton::ALL.into_iter().enumerate().map(|(i, btn)| {
-                        chip_button(
+                    segment_row(ChordButton::ALL.into_iter().enumerate().map(|(i, btn)| {
+                        segment(
                             ("rchord", i),
                             btn.label(),
                             cfg.replay_chord_button == btn,
@@ -730,12 +694,12 @@ impl Launcher {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.update_overlay_config(|c| c.replay_chord_button = btn, cx);
                         }))
-                    })),
+                    })).justify_end(),
                 ))
                 .child(section_row(
                     "Screenshot chord button",
-                    chip_group(ChordButton::ALL.into_iter().enumerate().map(|(i, btn)| {
-                        chip_button(
+                    segment_row(ChordButton::ALL.into_iter().enumerate().map(|(i, btn)| {
+                        segment(
                             ("schord", i),
                             btn.label(),
                             cfg.screenshot_chord_button == btn,
@@ -743,7 +707,7 @@ impl Launcher {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.update_overlay_config(|c| c.screenshot_chord_button = btn, cx);
                         }))
-                    })),
+                    })).justify_end(),
                 ))
                 .child(
                     div()
@@ -784,7 +748,7 @@ impl Launcher {
                             })),
                         )
                         .child(
-                            chip_button("preview-overlay-capsule", "Toggle overlay", false)
+                            secondary_button("preview-overlay-capsule", "Toggle overlay")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.overlay_modal_open = false;
                                     this.toggle_overlay_window(cx);

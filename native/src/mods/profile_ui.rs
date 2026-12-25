@@ -123,14 +123,12 @@ impl ModBrowser {
                             .w_full()
                             .rounded(rems(0.6))
                             .when(focused, |d| {
-                                d.border_1()
-                                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+                                d.bg(rgba(crate::theme::FOCUSED))
                             })
                             .flex()
                             .items_center()
                             .child(
-                                crate::views::text_button(("mod-profile", i), p.name.clone())
+                                crate::views::text_button(("mod-profile", i), p.name.clone()).rounded(rems(0.7))
                                     .flex_1()
                                     .min_w_0()
                                     .overflow_hidden()

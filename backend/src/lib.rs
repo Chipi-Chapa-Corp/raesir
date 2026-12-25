@@ -27,6 +27,7 @@ pub mod hardware;
 pub mod hltb;
 mod http;
 pub mod inventory;
+pub mod lan_share;
 pub mod launch_tuning;
 pub mod linux_support;
 pub mod mangohud;

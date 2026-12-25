@@ -1,7 +1,7 @@
 use crate::{
     Launcher,
     icons::icon,
-    views::{choice_chip, modal, setting_switch, text_button},
+    views::{secondary_button, danger_button, choice_chip, modal, setting_switch, text_button},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::mangohud::{
@@ -219,7 +219,7 @@ impl Launcher {
                                     .child("MangoHud is not installed yet."),
                             )
                             .child(
-                                text_button(
+                                secondary_button(
                                     "install-mangohud",
                                     if installing {
                                         "Installing…"
@@ -227,7 +227,6 @@ impl Launcher {
                                         "Install MangoHud"
                                     },
                                 )
-                                .bg(rgba(0xffffff24))
                                 .when(!installing, |b| {
                                     b.on_click(cx.listener(|this, _, _, cx| {
                                         this.install_mangohud(cx);
@@ -254,12 +253,10 @@ impl Launcher {
                                     .child("Installed via Raesir"),
                             )
                             .child(
-                                text_button(
+                                danger_button(
                                     "uninstall-mangohud",
                                     if busy { "Removing…" } else { "Uninstall" },
                                 )
-                                .bg(rgba(0xff6b6b33))
-                                .text_color(rgb(0xffb4b4))
                                 .when(!busy, |b| {
                                     b.on_click(cx.listener(|this, _, _, cx| {
                                         this.uninstall_mangohud(cx);

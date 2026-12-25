@@ -1,7 +1,7 @@
 use crate::{
     Launcher,
     icons::icon,
-    views::modal,
+    views::{secondary_button, primary_button, modal, danger_button},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::eac_setup::{BiosInstruction, CheckCategory, EacReport};
@@ -113,41 +113,6 @@ fn step_row(
                 .gap(rems(0.65))
                 .child(body),
         )
-}
-
-fn step_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(rems(0.5))
-        .rounded_full()
-        .px(rems(1.05))
-        .py(rems(0.48))
-        .cursor_pointer()
-        .child(label.into())
-}
-
-fn primary_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    step_pill(id, label)
-        .bg(rgba(0xdcece4f2))
-        .text_color(rgb(0x101010))
-        .font_weight(FontWeight::MEDIUM)
-        .hover(|s| s.bg(rgba(0xf0f8f3ff)))
-}
-
-fn secondary_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    step_pill(id, label)
-        .bg(rgba(0xffffff14))
-        .hover(|s| s.bg(rgba(0xffffff22)))
-}
-
-fn danger_pill(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    step_pill(id, label)
-        .bg(rgba(0xff6b6b38))
-        .text_color(rgb(0xffc2c2))
-        .font_weight(FontWeight::MEDIUM)
-        .hover(|s| s.bg(rgba(0xff6b6b52)))
 }
 
 fn bios_trail(step: &BiosInstruction) -> Div {
@@ -519,7 +484,7 @@ impl Launcher {
                                         )
                                         .child("All security checks passed."),
                                 )
-                                .child(primary_pill("eac-done", "Done").on_click(
+                                .child(primary_button("eac-done", "Done").on_click(
                                     cx.listener(|this, _, _, cx| this.close_eac_setup(cx)),
                                 )),
                         )
@@ -609,7 +574,7 @@ impl Launcher {
                                                                     "Apply settings"
                                                                 };
                                                                 d.child(
-                                                                    primary_pill(
+                                                                    primary_button(
                                                                         "eac-apply-kargs",
                                                                         label,
                                                                     )
@@ -626,7 +591,7 @@ impl Launcher {
                                                             })
                                                             .when_some(copy_cmd, |d, cmd| {
                                                                 d.child(
-                                                                    secondary_pill(
+                                                                    secondary_button(
                                                                         "eac-copy-kargs",
                                                                         "Copy command",
                                                                     )
@@ -677,11 +642,11 @@ impl Launcher {
                                                     "Reboot"
                                                 };
                                             let reboot_btn = if confirm_reboot {
-                                                danger_pill("eac-reboot", reboot_label)
+                                                danger_button("eac-reboot", reboot_label)
                                             } else if reboot_state == StepState::Active {
-                                                primary_pill("eac-reboot", reboot_label)
+                                                primary_button("eac-reboot", reboot_label)
                                             } else {
-                                                secondary_pill("eac-reboot", reboot_label)
+                                                secondary_button("eac-reboot", reboot_label)
                                             };
                                             let step_body = div()
                                                 .flex()

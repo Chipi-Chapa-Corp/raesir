@@ -4,8 +4,8 @@ use crate::{
         GAME_SETTINGS_MODAL_WIDTH, GameSettingsTab, game_settings_header, game_settings_tab_bar,
         store_display,
     },
-    replay_ui::{chip_button, chip_group, memory_estimate_bar, section_row},
-    views::modal,
+    replay_ui::{memory_estimate_bar, section_row},
+    views::{segment_row, segment, modal, secondary_button},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{
@@ -115,7 +115,7 @@ impl Launcher {
                                 .pr(rems(0.3))
                         .child(section_row(
                             "Instant Replay",
-                            chip_group([
+                            segment_row([
                                 (None, if cfg.enabled { "Global (On)" } else { "Global (Off)" }),
                                 (Some(true), "Always on"),
                                 (Some(false), "Disabled"),
@@ -124,7 +124,7 @@ impl Launcher {
                             .enumerate()
                             .map(|(i, (mode, label))| {
                                 let k = k_mode.clone();
-                                chip_button(("g-mode", i), label, ov.enabled == mode).on_click(
+                                segment(("g-mode", i), label, ov.enabled == mode).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.update_game_replay_override(
                                             k.clone(),
@@ -133,11 +133,11 @@ impl Launcher {
                                         );
                                     }),
                                 )
-                            })),
+                            })).justify_end(),
                         ))
                         .child(section_row(
                             "Duration",
-                            chip_group(
+                            segment_row(
                                 std::iter::once((None, "Inherit".to_owned()))
                                     .chain(DURATION_PRESETS.into_iter().map(|s| {
                                         let label = if s >= 60 {
@@ -150,7 +150,7 @@ impl Launcher {
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_dur.clone();
-                                        chip_button(("g-dur", i), label, ov.duration_secs == val)
+                                        segment(("g-dur", i), label, ov.duration_secs == val)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -159,11 +159,11 @@ impl Launcher {
                                                 );
                                             }))
                                     }),
-                            ),
+                            ).justify_end(),
                         ))
                         .child(section_row(
                             "Frame rate",
-                            chip_group(
+                            segment_row(
                                 std::iter::once((None, "Inherit".to_owned()))
                                     .chain(
                                         ALLOWED_FPS
@@ -173,7 +173,7 @@ impl Launcher {
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_fps.clone();
-                                        chip_button(("g-fps", i), label, ov.fps == val).on_click(
+                                        segment(("g-fps", i), label, ov.fps == val).on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -183,11 +183,11 @@ impl Launcher {
                                             }),
                                         )
                                     }),
-                            ),
+                            ).justify_end(),
                         ))
                         .child(section_row(
                             "Resolution",
-                            chip_group(
+                            segment_row(
                                 std::iter::once((None, "Inherit"))
                                     .chain(
                                         ReplayResolution::ALL
@@ -197,7 +197,7 @@ impl Launcher {
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_res.clone();
-                                        chip_button(("g-res", i), label, ov.resolution == val)
+                                        segment(("g-res", i), label, ov.resolution == val)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -206,11 +206,11 @@ impl Launcher {
                                                 );
                                             }))
                                     }),
-                            ),
+                            ).justify_end(),
                         ))
                         .child(section_row(
                             "Codec",
-                            chip_group(
+                            segment_row(
                                 std::iter::once((None, "Inherit"))
                                     .chain(
                                         ReplayCodec::ALL
@@ -220,7 +220,7 @@ impl Launcher {
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_codec.clone();
-                                        chip_button(("g-codec", i), label, ov.codec == val)
+                                        segment(("g-codec", i), label, ov.codec == val)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -229,11 +229,11 @@ impl Launcher {
                                                 );
                                             }))
                                     }),
-                            ),
+                            ).justify_end(),
                         ))
                         .child(section_row(
                             "Quality",
-                            chip_group(
+                            segment_row(
                                 std::iter::once((None, "Inherit"))
                                     .chain(
                                         ReplayQuality::ALL
@@ -243,7 +243,7 @@ impl Launcher {
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_qual.clone();
-                                        chip_button(("g-qual", i), label, ov.quality == val)
+                                        segment(("g-qual", i), label, ov.quality == val)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -252,11 +252,11 @@ impl Launcher {
                                                 );
                                             }))
                                     }),
-                            ),
+                            ).justify_end(),
                         ))
                         .child(section_row(
                             "Buffer storage",
-                            chip_group(
+                            segment_row(
                                 std::iter::once((None, "Inherit"))
                                     .chain(
                                         ReplayStorage::ALL
@@ -266,7 +266,7 @@ impl Launcher {
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_stor.clone();
-                                        chip_button(("g-stor", i), label, ov.storage == val)
+                                        segment(("g-stor", i), label, ov.storage == val)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -275,11 +275,11 @@ impl Launcher {
                                                 );
                                             }))
                                     }),
-                            ),
+                            ).justify_end(),
                         ))
                         .child(section_row(
                             "Audio",
-                            chip_group(
+                            segment_row(
                                 std::iter::once((None, "Inherit"))
                                     .chain(
                                         ReplayAudio::ALL
@@ -289,7 +289,7 @@ impl Launcher {
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_audio.clone();
-                                        chip_button(("g-audio", i), label, ov.audio == val)
+                                        segment(("g-audio", i), label, ov.audio == val)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -298,17 +298,17 @@ impl Launcher {
                                                 );
                                             }))
                                     }),
-                            ),
+                            ).justify_end(),
                         ))
                         .child(section_row(
                             "Microphone",
-                            chip_group(
+                            segment_row(
                                 [(None, "Inherit"), (Some(true), "On"), (Some(false), "Off")]
                                     .into_iter()
                                     .enumerate()
                                     .map(|(i, (val, label))| {
                                         let k = k_mic.clone();
-                                        chip_button(("g-mic", i), label, ov.microphone == val)
+                                        segment(("g-mic", i), label, ov.microphone == val)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.update_game_replay_override(
                                                     k.clone(),
@@ -317,7 +317,7 @@ impl Launcher {
                                                 );
                                             }))
                                     }),
-                            ),
+                            ).justify_end(),
                         )),
                         ),
                 )
@@ -355,7 +355,7 @@ impl Launcher {
                                             .child(note.text),
                                     )
                                     .child(
-                                        chip_button(("del-note", i), "Remove", false).on_click(
+                                        secondary_button(("del-note", i), "Remove").on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 let _ = this.backend.delete_game_note(&note_id);
                                                 cx.notify();
@@ -368,7 +368,7 @@ impl Launcher {
                 .when(!ov.is_empty(), |d| {
                     d.child(
                         div().flex().justify_end().child(
-                            chip_button("reset-game-replay-ov", "Reset all overrides", false)
+                            secondary_button("reset-game-replay-ov", "Reset all overrides")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.update_game_replay_override(
                                         k_reset.clone(),

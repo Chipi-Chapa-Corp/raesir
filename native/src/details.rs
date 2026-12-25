@@ -5,7 +5,11 @@ use crate::{
     header::{self, Tooltip, action_button, pill, spinner},
     icons::{icon, rating_image, system_icon},
     smooth_scroll::SmoothWheel,
-    views::{ArtworkCard, CardTilt, pill_button as text_button},
+    theme,
+    views::{
+        ArtworkCard, CardTilt, favorite_icon, pill_button as text_button, popover_layer,
+        primary_button, secondary_button, segment, segment_base, segmented, segmented_with_bumpers,
+    },
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{details::Details, model::LibraryGame};
@@ -21,10 +25,12 @@ use std::{
 };
 mod description;
 mod extras;
+mod game_header;
 mod header_art;
 use header_art::{Format as ArtFormat, HeaderArt, Poster};
 mod live_stats;
 mod mod_view;
+pub(crate) use mod_view::open_link;
 mod player_stats;
 mod reviews;
 use unicode_segmentation::UnicodeSegmentation;
@@ -103,6 +109,35 @@ fn owned_offer_action(
     None
 }
 
+type MeasuredBounds = Rc<Cell<Bounds<Pixels>>>;
+
+const SECTION_TOP_MARGIN: f32 = 4.75;
+
+fn measured(
+    id: &'static str,
+    bounds: &MeasuredBounds,
+    section: impl IntoElement,
+) -> Stateful<Div> {
+    let bounds = bounds.clone();
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .flex_col()
+        .child(section)
+        .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
+}
+
+fn section_outline(section: Div, focused: bool) -> Div {
+    section.when(focused, theme::focus_ring)
+}
+
+fn reveal_delta(section: Bounds<Pixels>, viewport: Bounds<Pixels>, rem: Pixels) -> Pixels {
+    let above = section.top() - viewport.top() - rem * SECTION_TOP_MARGIN;
+    let below = section.bottom() + rem - viewport.bottom();
+    above.min(below.max(px(0.)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailsPadFocus {
     Action(usize),
@@ -117,7 +152,7 @@ pub(crate) enum DetailsPadOutcome {
     Handled,
     Close,
     OpenMods(String),
-    OpenGameSettings(String),
+    OpenMenu(String, Point<Pixels>),
     Action(String, &'static str),
 }
 
@@ -176,7 +211,10 @@ pub struct DetailsPage {
     fullscreen: bool,
     scroll: ScrollHandle,
     scroll_bounds: Rc<Cell<Bounds<Pixels>>>,
-    reviews_bounds: Rc<Cell<Bounds<Pixels>>>,
+    achievements_bounds: MeasuredBounds,
+    about_bounds: MeasuredBounds,
+    media_bounds: MeasuredBounds,
+    reviews_bounds: MeasuredBounds,
     media_scroll: ScrollHandle,
     strip_bounds: Rc<Cell<Bounds<Pixels>>>,
     about_expanded: bool,
@@ -267,7 +305,10 @@ impl DetailsPage {
             fullscreen: false,
             scroll: ScrollHandle::new(),
             scroll_bounds: Rc::new(Cell::new(Bounds::default())),
-            reviews_bounds: Rc::new(Cell::new(Bounds::default())),
+            achievements_bounds: MeasuredBounds::default(),
+            about_bounds: MeasuredBounds::default(),
+            media_bounds: MeasuredBounds::default(),
+            reviews_bounds: MeasuredBounds::default(),
             media_scroll: ScrollHandle::new(),
             strip_bounds: Rc::new(Cell::new(Bounds::default())),
             about_expanded: false,
@@ -532,9 +573,9 @@ fn paragraph(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 fn review_paragraph(text: String) -> Div {
-    paragraph(wrap_review_text(&text)).w_full().min_w_0()
+    paragraph(wrap_long_words(&text)).w_full().min_w_0()
 }
-fn wrap_review_text(text: &str) -> String {
+pub(crate) fn wrap_long_words(text: &str) -> String {
     let text = text.replace('\t', " ");
     let mut wrapped = String::with_capacity(text.len());
     for word in text.split_inclusive(char::is_whitespace) {
@@ -584,78 +625,6 @@ fn client_icon(client: &str, store: &str) -> &'static str {
         _ => "xbox",
     }
 }
-fn age_badge(rating: &str) -> Stateful<Div> {
-    let label = rating.to_owned();
-    div()
-        .id("details-age")
-        .relative()
-        .w(rems(6.))
-        .flex_none()
-        .rounded(rems(1.2))
-        .bg(rgba(0x1c1c1cb3))
-        .child(
-            div()
-                .absolute()
-                .inset(rems(0.6))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .when_some(rating_image(rating), |d, image| {
-                    d.child(img(image).size_full().object_fit(ObjectFit::Contain))
-                })
-                .when(rating_image(rating).is_none(), |d| {
-                    d.gap(rems(0.5))
-                        .child(icon("age"))
-                        .child(muted(rating.to_owned()).text_center())
-                }),
-        )
-        .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into())
-}
-fn rating_star(fill: f32) -> Div {
-    div()
-        .relative()
-        .size(rems(1.25))
-        .flex_none()
-        .child(
-            icon("star-empty")
-                .absolute()
-                .inset_0()
-                .size(rems(1.25))
-                .text_color(rgb(0x70867a)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(relative(fill))
-                .overflow_hidden()
-                .child(
-                    icon("star")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size(rems(1.25))
-                        .text_color(rgb(0xf3ce68)),
-                ),
-        )
-}
-fn score_skeleton_bubble() -> Div {
-    bubble().children((0..5).map(|_| {
-        icon("star-empty")
-            .size(rems(1.25))
-            .text_color(rgba(0xffffff28))
-    }))
-}
-
-fn online_skeleton_bubble() -> Div {
-    bubble()
-        .child(icon("eye").text_color(rgba(0xffffff28)))
-        .child(skeleton_block(5.2, 1.0).rounded(rems(0.35)))
-}
-
 fn skeleton_line(width: f32) -> Div {
     div()
         .w(relative(width))
@@ -732,6 +701,11 @@ fn content_skeleton() -> Div {
         .child(reviews::reviews_skeleton())
 }
 impl Launcher {
+    pub(crate) fn details_page<'a>(&self, key: &str, cx: &'a App) -> Option<&'a DetailsPage> {
+        let page = self.details.as_ref()?.read(cx);
+        (page.game.key == key).then_some(page)
+    }
+
     pub fn dismiss_details(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(page) = self.details.clone() else {
             return false;
@@ -751,6 +725,9 @@ impl Launcher {
                 true
             } else if page.filter_menu.is_some() {
                 page.close_filter(window, cx);
+                true
+            } else if page.extras.personal_open {
+                page.dismiss_personal(window, cx);
                 true
             } else {
                 page.exit_fullscreen(window, cx)
@@ -998,17 +975,8 @@ impl DetailsPage {
         }));
     }
 
-    fn hltb_bubble(&self) -> Option<Stateful<Div>> {
-        let entry = self.hltb.as_ref()?;
-        let label = entry.compact_label()?;
-        let tip = entry.tooltip_text();
-        Some(
-            bubble()
-                .id("details-hltb")
-                .self_start()
-                .child(label)
-                .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()),
-        )
+    pub(crate) fn store_url(&self) -> Option<&str> {
+        self.data.as_ref()?.store_url.as_deref()
     }
 
     pub(crate) fn has_store_offer_key(&self, key: &str) -> bool {
@@ -1126,21 +1094,16 @@ impl DetailsPage {
         {
             kinds.push("launch-modded");
         }
-        if raesir_backend::mods::can_browse_mods(&self.game) {
-            kinds.push("mods");
+        kinds.extend(self.setup_links().into_iter().map(|(kind, _, _)| kind));
+        if self.install_folder().is_some() {
+            kinds.push("folder");
         }
-        if self.game.store_page.is_some() {
-            kinds.push("store");
-        }
-        if self.store_offers.is_empty() {
-            kinds.push("game-settings");
-        }
-        if installed_here
-            && self.game.uninstall.is_some()
-            && !self.download_progress.as_ref().is_some_and(|p| p.active())
-            && self.play_button.is_none()
-        {
+        if self.can_uninstall() {
             kinds.push("uninstall");
+        }
+        kinds.push("menu");
+        if self.has_store_page() {
+            kinds.push("store");
         }
         kinds
     }
@@ -1160,9 +1123,6 @@ impl DetailsPage {
         if !self.details_action_kinds().is_empty() {
             sections.push(DetailsPadFocus::Action(0));
         }
-        if self.data.as_ref().is_some_and(|d| !d.media.is_empty()) {
-            sections.push(DetailsPadFocus::Media);
-        }
         if self
             .stats
             .as_ref()
@@ -1170,8 +1130,11 @@ impl DetailsPage {
         {
             sections.push(DetailsPadFocus::Achievements);
         }
-        if self.data.is_some() {
+        if let Some(data) = &self.data {
             sections.push(DetailsPadFocus::About);
+            if !data.media.is_empty() {
+                sections.push(DetailsPadFocus::Media);
+            }
             sections.push(DetailsPadFocus::ReviewFilter(0));
         }
         sections
@@ -1184,6 +1147,12 @@ impl DetailsPage {
         cx: &mut Context<Self>,
     ) -> DetailsPadOutcome {
         use crate::gamepad::Pad;
+        if self.extras.personal_open {
+            if pad == Pad::B {
+                self.dismiss_personal(window, cx);
+            }
+            return DetailsPadOutcome::Handled;
+        }
         if self.achievements_open {
             match pad {
                 Pad::B => {
@@ -1319,11 +1288,7 @@ impl DetailsPage {
                 if section_index > 0 {
                     let next = sections[section_index - 1];
                     self.pad_focus = Some(next);
-                    if matches!(next, DetailsPadFocus::Action(_) | DetailsPadFocus::Media) {
-                        self.scroll_by(-340., window, cx);
-                    } else {
-                        self.scroll_by(-180., window, cx);
-                    }
+                    self.reveal_section(next, window, cx);
                 } else {
                     self.pad_focus = Some(current);
                     self.scroll_by(-220., window, cx);
@@ -1334,11 +1299,7 @@ impl DetailsPage {
                 if section_index + 1 < sections.len() {
                     let next = sections[section_index + 1];
                     self.pad_focus = Some(next);
-                    if matches!(next, DetailsPadFocus::ReviewFilter(_)) {
-                        self.scroll_to_reviews(window, cx);
-                    } else {
-                        self.scroll_by(240., window, cx);
-                    }
+                    self.reveal_section(next, window, cx);
                 } else {
                     self.pad_focus = Some(current);
                     self.scroll_by(240., window, cx);
@@ -1396,9 +1357,7 @@ impl DetailsPage {
                     .as_ref()
                     .is_some_and(|s| !s.achievements.is_empty())
                 {
-                    self.achievements_open = true;
-                    window.focus(&self.achievement_focus, cx);
-                    cx.notify();
+                    self.open_achievements(window, cx);
                 }
             }
             Pad::A => match current {
@@ -1422,8 +1381,11 @@ impl DetailsPage {
                             {
                                 cx.open_url(url);
                             }
-                        } else if kind == "game-settings" {
-                            return DetailsPadOutcome::OpenGameSettings(self.game.key.clone());
+                        } else if kind == "menu" {
+                            return DetailsPadOutcome::OpenMenu(
+                                self.game.key.clone(),
+                                self.menu_origin(window),
+                            );
                         } else {
                             return DetailsPadOutcome::Action(self.game.key.clone(), kind);
                         }
@@ -1440,9 +1402,7 @@ impl DetailsPage {
                     }
                 }
                 DetailsPadFocus::Achievements => {
-                    self.achievements_open = true;
-                    window.focus(&self.achievement_focus, cx);
-                    cx.notify();
+                    self.open_achievements(window, cx);
                 }
                 DetailsPadFocus::About => {
                     self.about_expanded = !self.about_expanded;
@@ -1869,12 +1829,32 @@ impl DetailsPage {
         if reviews.size.height <= px(0.) || viewport.size.height <= px(0.) {
             return;
         }
+        let delta = reviews.top() - viewport.top() - window.rem_size() * SECTION_TOP_MARGIN;
+        self.glide_by(delta, window, cx);
+    }
+
+    fn reveal_section(
+        &mut self,
+        section: DetailsPadFocus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let bounds = match section {
+            DetailsPadFocus::Action(_) => return self.glide_by(self.scroll.offset().y, window, cx),
+            DetailsPadFocus::Achievements => &self.achievements_bounds,
+            DetailsPadFocus::About => &self.about_bounds,
+            DetailsPadFocus::Media => &self.media_bounds,
+            DetailsPadFocus::ReviewFilter(_) => &self.reviews_bounds,
+        };
+        let delta = reveal_delta(bounds.get(), self.scroll_bounds.get(), window.rem_size());
+        self.glide_by(delta, window, cx);
+    }
+
+    fn glide_by(&mut self, delta: Pixels, window: &mut Window, cx: &mut Context<Self>) {
         let current = -f32::from(self.scroll.offset().y) as f64;
-        let top_margin = f32::from(window.rem_size()) as f64 * 4.75;
-        let delta = f32::from(reviews.origin.y - viewport.origin.y) as f64 - top_margin;
         let max = f32::from(self.scroll.max_offset().y) as f64;
         self.wheel.reset(current);
-        self.wheel.push(delta, Instant::now(), max);
+        self.wheel.push(f32::from(delta) as f64, Instant::now(), max);
         self.schedule(window, cx);
     }
     fn gallery(
@@ -1966,10 +1946,7 @@ impl DetailsPage {
                 div()
                     .relative()
                     .rounded(rems(1.1))
-                    .when(media_focused, |d| {
-                        d.border_1()
-                            .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                    })
+                    .map(|d| section_outline(d, media_focused))
                     .child(viewer)
                     .when(count > 1, |d| {
                 d.child(
@@ -2046,576 +2023,6 @@ impl DetailsPage {
     }
 }
 impl DetailsPage {
-    fn game_header(&mut self, info: Option<&Details>, cx: &mut Context<Self>) -> HeaderArt {
-        let action_owner = self.owner.clone();
-        let store_owner = self.owner.clone();
-        let library_owner = self.owner.clone();
-        let key = self.game.key.clone();
-        let store_key = key.clone();
-        let library_key = key.clone();
-        let mut meta = div().flex_1().min_w_0().flex().flex_col().gap(rems(0.9));
-        let logo_banner = self.hero_logo.clone().map(|logo| {
-            let (w, h) = crate::console::deck_mode::logo_rems(&logo, 25., 4.8);
-            div().flex().items_end().child(
-                img(logo)
-                    .w(rems(w))
-                    .h(rems(h))
-                    .object_fit(ObjectFit::Contain),
-            )
-        });
-        let mut title = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(rems(0.65))
-            .when(logo_banner.is_none(), |d| {
-                d.child(
-                    bubble()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(self.game.title.clone()),
-                )
-            });
-        if let Some(banner) = logo_banner {
-            meta = meta.child(banner);
-        }
-        let client = raesir_backend::catalog::client_label(&self.game.client);
-        let handoff =
-            self.game.in_library && raesir_backend::actions::library_handoff_allowed(&self.game);
-        let platform = bubble()
-            .id("details-client")
-            .when(handoff, |platform| {
-                platform
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
-            })
-            .child(icon(client_icon(client, &self.game.store)))
-            .child(client.to_owned());
-        let client_label = format!("Open in {client} library");
-        let badge = self
-            .compatibility
-            .and_then(|status| Some((status.badge?, status.label)));
-        title = title
-            .when_some(badge, |title, (badge, label)| {
-                title.child(
-                    pill()
-                        .id("details-compatibility")
-                        .size(rems(3.3))
-                        .flex_none()
-                        .justify_center()
-                        .aria_label(label)
-                        .child(badge.icon().size(rems(1.55)))
-                        .tooltip(move |_, cx| {
-                            cx.new(|_| crate::header::Tooltip(label.into())).into()
-                        }),
-                )
-            })
-            .child(if !handoff {
-                platform
-            } else if self
-                .game
-                .client_os
-                .contains(&raesir_backend::model::Os::host())
-            {
-                platform
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(client_label.clone())).into())
-                    .on_click(move |_, _, cx| {
-                        library_owner
-                            .update(cx, |this, cx| {
-                                this.action(library_key.clone(), "library", cx)
-                            })
-                            .ok();
-                    })
-            } else {
-                platform.opacity(0.6).cursor_default().tooltip(|_, cx| {
-                    cx.new(|_| Tooltip("Client library is on another OS".into()))
-                        .into()
-                })
-            })
-            .when_some(
-                self.compatibility.filter(|status| status.badge.is_none()),
-                |title, status| {
-                    title.child(
-                        bubble()
-                            .id("details-xbox-compatibility")
-                            .child(status.label),
-                    )
-                },
-            );
-        let mut actions = div().flex().flex_wrap().items_center().gap(rems(0.65));
-        if matches!(self.game.store.as_str(), "sideload" | "emulated") {
-            let edit_owner = self.owner.clone();
-            let edit_key = self.game.key.clone();
-            let remove_owner = self.owner.clone();
-            let remove_key = self.game.key.clone();
-            actions = actions
-                .child(
-                    action_button("details-edit-custom", "edit", "Edit")
-                        .size(rems(3.3))
-                        .on_click(move |_, window, cx| {
-                            edit_owner
-                                .update(cx, |this, cx| {
-                                    this.open_edit_modal(edit_key.clone(), window, cx)
-                                })
-                                .ok();
-                        }),
-                )
-                .child(
-                    action_button("details-remove-custom", "trash", "Remove from library")
-                        .size(rems(3.3))
-                        .on_click(move |_, _, cx| {
-                            remove_owner
-                                .update(cx, |this, cx| {
-                                    this.action(remove_key.clone(), "remove", cx)
-                                })
-                                .ok();
-                        }),
-                );
-        }
-        let show_mods = raesir_backend::mods::can_browse_mods(&self.game);
-        let focused_action_kind = match self.pad_focus {
-            Some(DetailsPadFocus::Action(idx)) => self.details_action_kinds().get(idx).copied(),
-            _ => None,
-        };
-        let pad_family = self
-            .owner
-            .upgrade()
-            .filter(|o| o.read(cx).console_mode || o.read(cx).desktop_pad.visible)
-            .map(|o| o.read(cx).gamepad_family);
-        if show_mods {
-            let owner = self.owner.clone();
-            let key = self.game.key.clone();
-            let focused = focused_action_kind == Some("mods");
-            actions = actions.child(
-                bubble()
-                    .id("details-mods")
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
-                    .when(focused, |d| {
-                        d.border_2()
-                            .border_color(rgb(crate::theme::ACCENT))
-                            .shadow(crate::theme::accent_glow(10.))
-                    })
-                    .child(icon("mods"))
-                    .child("Mods")
-                    .when_some(pad_family, |d, fam| {
-                        d.child(crate::console::glyphs::glyph_badge(
-                            fam,
-                            crate::gamepad::Pad::X,
-                        ))
-                    })
-                    .on_click(move |_, window, cx| {
-                        owner
-                            .update(cx, |owner, cx| owner.open_mods(&key, window, cx))
-                            .ok();
-                    }),
-            );
-        }
-        let store_url = info.and_then(|v| v.store_url.clone());
-        if self.game.store_page.is_some() || store_url.is_some() {
-            let focused = focused_action_kind == Some("store");
-            title = title.child(
-                action_button("details-store", "store", "Open store page")
-                    .size(rems(3.3))
-                    .when(focused, |d| {
-                        d.border_2()
-                            .border_color(rgb(crate::theme::ACCENT))
-                            .shadow(crate::theme::accent_glow(10.))
-                    })
-                    .on_click(move |_, _, cx| {
-                        if let Some(url) = &store_url {
-                            if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
-                                cx.open_url(url);
-                            }
-                        } else {
-                            store_owner
-                                .update(cx, |this, cx| this.action(store_key.clone(), "store", cx))
-                                .ok();
-                        }
-                    }),
-            );
-        }
-        if self.store_offers.is_empty() {
-            let settings_owner = self.owner.clone();
-            let settings_key = self.game.key.clone();
-            let focused = focused_action_kind == Some("game-settings");
-            title = title.child(
-                action_button(
-                    "details-game-settings",
-                    "cogged-wheel-system-symbolic",
-                    "Game settings",
-                )
-                .size(rems(3.3))
-                .when(focused, |d| {
-                    d.border_2()
-                        .border_color(rgb(crate::theme::ACCENT))
-                        .shadow(crate::theme::accent_glow(10.))
-                })
-                .on_click(move |_, window, cx| {
-                    settings_owner
-                        .update(cx, |this, cx| {
-                            this.open_game_settings(&settings_key, window, cx)
-                        })
-                        .ok();
-                }),
-            );
-        }
-        let installable = raesir_backend::actions::can_install(&self.game);
-        let play_button = self.play_button;
-        let working = self.download_progress.as_ref().filter(|p| {
-            play_button.is_none()
-                && raesir_backend::actions::install_limitation(&self.game).is_none()
-                && crate::downloads::has_primary_action(p)
-        });
-        let free_steam_install = (!installable
-            && self.game.launch.is_none()
-            && working.is_none()
-            && play_button.is_none()
-            && self.steam_claim_available)
-            .then(|| {
-                self.store_offers.iter().find_map(|offer| {
-                    let unavailable = matches!(
-                        offer.eligibility.verdict,
-                        raesir_backend::store_search::EligibilityVerdict::Incompatible
-                            | raesir_backend::store_search::EligibilityVerdict::Unavailable
-                    );
-                    (offer.game.store == "steam"
-                        && !offer.owned_on_store
-                        && !unavailable
-                        && offer.price.as_ref().is_some_and(|p| p.is_free))
-                    .then(|| {
-                        let appid = offer.game.id.parse::<u32>().ok()?;
-                        Some((offer.game.key.clone(), appid, offer.game.title.clone()))
-                    })
-                    .flatten()
-                })
-            })
-            .flatten();
-        let primary_action = if installable { "install" } else { "launch" };
-        let primary_label = if installable || free_steam_install.is_some() {
-            "Install"
-        } else {
-            "Play"
-        };
-        let primary_tip = play_button
-            .map(|button| button.tooltip().to_owned())
-            .or_else(|| working.map(crate::downloads::button_tip))
-            .unwrap_or_else(|| {
-                if installable {
-                    self.game
-                        .install
-                        .as_ref()
-                        .and_then(|a| a.note.clone())
-                        .unwrap_or_else(|| "Install".into())
-                } else if free_steam_install.is_some() {
-                    "Install free on Steam".into()
-                } else {
-                    "Play".into()
-                }
-            });
-        let show_add_note = self.mod_context.is_none() && !self.show_notes_and_captures();
-        if show_add_note {
-            actions = actions.child(
-                action_button("details-add-note", "edit", "Add note")
-                    .size(rems(3.3))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.extras.note_editing = true;
-                        this.extras.note_status = None;
-                        cx.notify();
-                    })),
-            );
-        }
-        let show_primary = installable
-            || free_steam_install.is_some()
-            || self.game.launch.is_some()
-            || working.is_some()
-            || play_button.is_some();
-        let primary_focused = matches!(
-            focused_action_kind,
-            Some("quit" | "download" | "launch" | "install")
-        );
-        actions = actions.when(show_primary, |d| {
-            d.child(
-                game_action_button(
-                    play_button.map_or("details-primary-action", PlayButton::element_id),
-                    play_button,
-                    working,
-                    if installable || free_steam_install.is_some() {
-                        "install"
-                    } else {
-                        "play"
-                    },
-                    Some(primary_label),
-                    Some(primary_tip),
-                )
-                .h(rems(3.3))
-                .min_w(rems(3.3))
-                .when(primary_focused, |d| {
-                    d.border_2()
-                        .border_color(rgb(crate::theme::ACCENT))
-                        .shadow(crate::theme::accent_glow(12.))
-                })
-                .on_click(move |_, _, cx| {
-                    action_owner
-                        .update(cx, |this, cx| {
-                            if let Some((offer_key, appid, title)) = &free_steam_install {
-                                this.claim_steam_free(
-                                    offer_key.clone(),
-                                    *appid,
-                                    true,
-                                    title.clone(),
-                                    cx,
-                                );
-                                return;
-                            }
-                            match play_button {
-                                Some(button) if button.can_quit() => {
-                                    this.action(key.clone(), "quit", cx)
-                                }
-                                None if !this.primary_download_action(&key, cx) => {
-                                    this.action(key.clone(), primary_action, cx);
-                                }
-                                _ => {}
-                            }
-                        })
-                        .ok();
-                }),
-            )
-        });
-        let show_modded = play_button.is_none()
-            && working.is_none()
-            && (self.game.modded_launch || self.game.mods.as_ref().is_some_and(|m| m.launchable));
-        if show_modded {
-            let owner = self.owner.clone();
-            let key = self.game.key.clone();
-            let focused = focused_action_kind == Some("launch-modded");
-            actions = actions.child(
-                game_action_button(
-                    "details-launch-modded",
-                    None,
-                    None,
-                    "mods",
-                    None,
-                    Some("Launch modded".into()),
-                )
-                .h(rems(3.3))
-                .min_w(rems(3.3))
-                .when(focused, |d| {
-                    d.border_2()
-                        .border_color(rgb(crate::theme::ACCENT))
-                        .shadow(crate::theme::accent_glow(10.))
-                })
-                .on_click(move |_, _, cx| {
-                    owner
-                        .update(cx, |this, cx| this.action(key.clone(), "launch-modded", cx))
-                        .ok();
-                }),
-            );
-        }
-        let saves_owner = self.owner.clone();
-        let saves_key = self.game.key.clone();
-        let show_saves = self.backend.save_settings().enabled
-            && (raesir_backend::catalog::local(&self.game.installations) || self.game.in_library);
-        if show_saves {
-            actions = actions.child(
-                action_button("details-saves", "floppy-symbolic", "Saves…")
-                    .size(rems(3.3))
-                    .on_click(move |_, _, cx| {
-                        saves_owner
-                            .update(cx, |this, cx| this.open_game_saves(&saves_key, cx))
-                            .ok();
-                    }),
-            );
-        }
-        let uninstall_owner = self.owner.clone();
-        let uninstall_key = self.game.key.clone();
-        let show_uninstall = raesir_backend::catalog::local(&self.game.installations)
-            && self.game.uninstall.is_some()
-            && !self.download_progress.as_ref().is_some_and(|p| p.active())
-            && play_button.is_none();
-        if show_uninstall {
-            actions = actions.child(
-                action_button("details-uninstall", "trash", "Uninstall")
-                    .size(rems(3.3))
-                    .on_click(move |_, _, cx| {
-                        uninstall_owner
-                            .update(cx, |this, cx| {
-                                this.action(uninstall_key.clone(), "uninstall", cx)
-                            })
-                            .ok();
-                    }),
-            );
-        }
-        let action_error = self
-            .download_progress
-            .as_ref()
-            .filter(|p| {
-                !crate::downloads::needs_xbox_sign_in(p)
-                    && !crate::downloads::needs_epic_v2_sign_in(p)
-            })
-            .and_then(|p| {
-                p.error
-                    .map(|e| e.message_for(&self.game.store).to_owned())
-                    .or_else(|| {
-                        (p.phase == raesir_backend::steam_control::Phase::Failed)
-                            .then(|| p.label())
-                    })
-            });
-        let mut facts = Vec::new();
-        let mut detail_badges = None;
-        if let Some(data) = info {
-            let mut badges = div().flex().flex_wrap().items_center().gap(rems(0.65));
-            let creator = "Developer";
-            for (label, values) in [(creator, &data.developers), ("Publisher", &data.publishers)] {
-                if !values.is_empty() {
-                    facts.push(format!("{label}: {}", values.join(", ")));
-                }
-            }
-            if !data.released.is_empty() {
-                facts.push(format!("Released: {}", data.released));
-            }
-            if let Some(metadata) = data
-                .mod_metadata
-                .as_ref()
-                .filter(|m| !m.last_updated.is_empty())
-            {
-                facts.push(format!("Updated: {}", metadata.last_updated));
-            }
-            if let Some(install_line) = self.install_fact_line() {
-                facts.push(install_line);
-            }
-            let enriching_badges =
-                self.enriching && self.mod_context.is_none() && self.game.store != "emulated";
-            let score_skeleton = enriching_badges && data.score().is_none();
-            if let Some(score) = data.score() {
-                let label = data.scores.join(" · ");
-                let can_jump_to_reviews = self.mod_context.is_none() || !data.reviews.is_empty();
-                badges = badges.child(
-                    bubble()
-                        .id("details-score")
-                        .children(
-                            (0..5).map(|i| rating_star((score - i as f64).clamp(0., 1.) as f32)),
-                        )
-                        .when(can_jump_to_reviews, |d| {
-                            d.cursor_pointer()
-                                .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.scroll_to_reviews(window, cx);
-                                }))
-                        })
-                        .tooltip(move |_, cx| cx.new(|_| Tooltip(label.clone())).into()),
-                );
-            } else if score_skeleton {
-                badges = badges.child(score_skeleton_bubble());
-            }
-            if let Some(mc) = &data.metacritic {
-                badges = badges.child(self.metacritic_bubble(mc));
-            }
-            if let Some(oc) = &data.opencritic {
-                badges = badges.child(self.opencritic_bubble(oc));
-            }
-            let online_skeleton = enriching_badges && data.current_players.is_none();
-            if let Some(players) = data.current_players {
-                badges = badges.child(self.online_players_bubble(players, cx));
-            } else if online_skeleton {
-                badges = badges.child(online_skeleton_bubble());
-            }
-            let genre_bubble = self.genre_bubble(data);
-            let has_genres = genre_bubble.is_some();
-            if let Some(bubble) = genre_bubble {
-                badges = badges.child(bubble);
-            }
-            if data.score().is_some()
-                || score_skeleton
-                || data.metacritic.is_some()
-                || data.opencritic.is_some()
-                || data.current_players.is_some()
-                || online_skeleton
-                || has_genres
-            {
-                detail_badges = Some(badges);
-            }
-        }
-        meta = meta
-            .child(title)
-            .when(
-                show_mods
-                    || show_add_note
-                    || show_saves
-                    || show_primary
-                    || show_modded
-                    || show_uninstall,
-                |d| d.child(actions),
-            )
-            .when_some(action_error, |d, error| {
-                d.child(
-                    div()
-                        .text_color(rgb(0xe6c58d))
-                        .whitespace_normal()
-                        .child(error),
-                )
-            })
-            .children(detail_badges);
-        let metadata_loading = info.is_none() && self.loading;
-        if metadata_loading {
-            meta = meta.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(rems(0.65))
-                    .child(score_skeleton_bubble())
-                    .child(online_skeleton_bubble())
-                    .child(skeleton_block(15., 3.3).rounded_full()),
-            );
-        }
-        let rating = info
-            .map(|data| data.age_rating.as_str())
-            .filter(|r| !r.is_empty());
-        let stats_block = self.stats_block(cx);
-        let hltb_bubble = self.hltb_bubble();
-        if metadata_loading
-            || !facts.is_empty()
-            || rating.is_some()
-            || stats_block.is_some()
-            || hltb_bubble.is_some()
-        {
-            let facts = if metadata_loading {
-                Some(
-                    facts_panel()
-                        .w(rems(15.))
-                        .children([0.95, 0.86, 0.71].map(skeleton_line)),
-                )
-            } else {
-                (!facts.is_empty())
-                    .then(|| facts_panel().children(facts.into_iter().map(paragraph)))
-            };
-            let age_only = rating.is_some()
-                && facts.is_none()
-                && stats_block.is_none()
-                && hltb_bubble.is_none();
-            meta = meta.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_stretch()
-                    .self_start()
-                    .w_full()
-                    .max_w_full()
-                    .gap(rems(0.9))
-                    .when(age_only, |d| d.min_h(rems(8.7)))
-                    .children(facts)
-                    .when_some(rating, |d, rating| d.child(age_badge(rating)))
-                    .children(stats_block)
-                    .children(hltb_bubble),
-            );
-        }
-        let poster = self.header_image();
-        HeaderArt {
-            poster,
-            metadata: Some(meta.w_full().into_any_element()),
-            format: ArtFormat::Game(2. / 3.),
-        }
-    }
-
     pub(crate) fn set_store_claim_pending(
         &mut self,
         key: Option<String>,
@@ -2940,20 +2347,12 @@ impl DetailsPage {
                                                 ),
                                             };
                                             d.child(
-                                                div()
-                                                    .id(("details-owned-action", idx))
-                                                    .px(rems(0.95))
-                                                    .py(rems(0.45))
-                                                    .rounded_full()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(rgba(0xdcece4f2))
-                                                    .text_color(rgb(0x181c1a))
+                                                primary_button(("details-owned-action", idx), text)
                                                     .tooltip(move |_, cx| {
                                                         cx.new(|_| Tooltip(tip.clone())).into()
                                                     })
                                                     .when(clickable, |d| {
-                                                        d.cursor_pointer()
-                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
+                                                        d
                                                             .on_click(move |_, _, cx| {
                                                                 act_owner
                                                                     .update(cx, |this, cx| {
@@ -2973,8 +2372,7 @@ impl DetailsPage {
                                                                     .ok();
                                                             })
                                                     })
-                                                    .when(!clickable, |d| d.opacity(0.65))
-                                                    .child(text),
+                                                    .when(!clickable, |d| d.opacity(0.65)),
                                             )
                                         })
                                         .when_some(steam_free_appid, |d, appid| {
@@ -2982,17 +2380,13 @@ impl DetailsPage {
                                             let add_key = offer_key.clone();
                                             let add_title = offer_title.clone();
                                             d.child(
-                                                div()
-                                                    .id(("details-steam-claim", idx))
-                                                    .px(rems(0.95))
-                                                    .py(rems(0.45))
-                                                    .rounded_full()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(rgba(0xdcece4f2))
-                                                    .text_color(rgb(0x181c1a))
+                                                primary_button(("details-steam-claim", idx), if is_pending {
+                                                        "Adding…"
+                                                    } else {
+                                                        "Add to library"
+                                                    })
                                                     .when(!any_pending, |d| {
-                                                        d.cursor_pointer()
-                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
+                                                        d
                                                             .on_click(move |_, _, cx| {
                                                                 add_owner
                                                                     .update(cx, |this, cx| {
@@ -3007,12 +2401,7 @@ impl DetailsPage {
                                                                     .ok();
                                                             })
                                                     })
-                                                    .when(any_pending, |d| d.opacity(0.6))
-                                                    .child(if is_pending {
-                                                        "Adding…"
-                                                    } else {
-                                                        "Add to library"
-                                                    }),
+                                                    .when(any_pending, |d| d.opacity(0.6)),
                                             )
                                         })
                                         .when_some(epic_v2_ns, |d, namespace| {
@@ -3028,17 +2417,9 @@ impl DetailsPage {
                                                 "Buy"
                                             };
                                             d.child(
-                                                div()
-                                                    .id(("details-epic-checkout", idx))
-                                                    .px(rems(0.95))
-                                                    .py(rems(0.45))
-                                                    .rounded_full()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .bg(rgba(0xdcece4f2))
-                                                    .text_color(rgb(0x181c1a))
+                                                primary_button(("details-epic-checkout", idx), action_label)
                                                     .when(!any_pending, |d| {
-                                                        d.cursor_pointer()
-                                                            .hover(|s| s.bg(rgba(0xf0f8f3ff)))
+                                                        d
                                                             .on_click(move |_, _, cx| {
                                                                 buy_owner
                                                                     .update(cx, |this, cx| {
@@ -3053,8 +2434,7 @@ impl DetailsPage {
                                                                     .ok();
                                                             })
                                                     })
-                                                    .when(any_pending, |d| d.opacity(0.6))
-                                                    .child(action_label),
+                                                    .when(any_pending, |d| d.opacity(0.6)),
                                             )
                                         })
                                         .when_some(buy_url, |d, url| {
@@ -3089,32 +2469,13 @@ impl DetailsPage {
                                                         }),
                                                 )
                                             } else {
+                                                let store_label = format!("View on {store_name}");
                                                 d.child(
-                                                    div()
-                                                        .id(("details-view-store", idx))
-                                                        .px(rems(0.95))
-                                                        .py(rems(0.45))
-                                                        .rounded_full()
-                                                        .cursor_pointer()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .bg(if primary_view {
-                                                            rgba(0xdcece4f2)
-                                                        } else {
-                                                            rgba(0xffffff1a)
-                                                        })
-                                                        .text_color(if primary_view {
-                                                            rgb(0x181c1a)
-                                                        } else {
-                                                            rgb(0xf0f8f3)
-                                                        })
-                                                        .hover(|s| {
-                                                            s.bg(if primary_view {
-                                                                rgba(0xf0f8f3ff)
-                                                            } else {
-                                                                rgba(0xffffff2c)
-                                                            })
-                                                        })
-                                                        .child(format!("View on {store_name}"))
+                                                    if primary_view {
+                                                        primary_button(("details-view-store", idx), store_label)
+                                                    } else {
+                                                        secondary_button(("details-view-store", idx), store_label)
+                                                    }
                                                         .on_click(move |_, _, cx| {
                                                             if std::env::var_os(
                                                                 "RAESIR_DISABLE_ACTIONS",
@@ -3230,44 +2591,11 @@ impl Render for DetailsPage {
         body = if self.mod_context.is_some() {
             body.child(self.mod_header(cx))
         } else {
-            let mut b = body
-                .child(self.game_header(info.as_deref(), cx))
-                .children(self.store_offer_cards(info.as_deref()));
-            if self.library_variants.len() > 1 {
-                let current_key = self.game.key.clone();
-                let variants = self.library_variants.clone();
-                b = b.child(
-                    panel().child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rems(0.5))
-                            .child(muted("Available in your library on:"))
-                            .children(variants.into_iter().enumerate().map(|(i, variant)| {
-                                let active = variant.key == current_key;
-                                let label = raesir_backend::store_search::store_display_name(
-                                    &variant.store,
-                                );
-                                let switch_key = variant.key.clone();
-                                crate::views::choice_chip(("lib-variant", i), label, active)
-                                    .when(!active, |d| {
-                                        d.on_click(cx.listener(move |this, _, _, cx| {
-                                            let key = switch_key.clone();
-                                            this.owner
-                                                .update(cx, |launcher, cx| {
-                                                    launcher.details = None;
-                                                    launcher.open_details(&key, cx);
-                                                })
-                                                .ok();
-                                        }))
-                                    })
-                            })),
-                    ),
-                );
-            }
-            b.child(self.personal_library_panel(cx))
-                .child(self.pcgamingwiki_panel(cx))
+            body.child(self.game_header(info.as_deref(), cx))
+                .children(self.stats_block(cx).map(|block| {
+                    measured("details-achievements", &self.achievements_bounds, block)
+                }))
+                .children(self.store_offer_cards(info.as_deref()))
         };
         if let Some(error) = &self.error {
             body = body.child(
@@ -3282,6 +2610,9 @@ impl Render for DetailsPage {
                     .child(muted(error.clone())),
             );
         }
+        if info.is_none() && self.show_notes_and_captures() {
+            body = body.child(self.notes_and_captures_panel(false, cx));
+        }
         if let Some(data) = &info {
             let mod_loading =
                 self.mod_context.is_some() && self.loading && data.mod_metadata.is_none();
@@ -3292,13 +2623,14 @@ impl Render for DetailsPage {
                     "No description supplied for this edition.".into()
                 }
             } else {
-                data.description.clone()
+                data.description.split_whitespace().collect::<Vec<_>>().join(" ")
             };
             let about = if self.about_expanded {
                 self.description_content(data, cx).into_any_element()
             } else {
                 paragraph(description)
                     .line_clamp(3)
+                    .text_ellipsis()
                     .when(mod_loading, |d| d.min_h(rems(5.25)))
                     .max_h(rems(5.25))
                     .overflow_hidden()
@@ -3312,17 +2644,16 @@ impl Render for DetailsPage {
                 body = body.child(about_skeleton());
             } else {
                 let about_focused = self.pad_focus == Some(DetailsPadFocus::About);
-                body = body.child(
-                    panel()
-                        .when(about_focused, |d| {
-                            d.border_1()
-                                .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                        })
+                body = body.child(measured("details-about", &self.about_bounds,
+                    section_outline(panel(), about_focused)
                         .child(heading("About"))
                         .child(about)
                         .children(self.about_metadata(data))
+                        .when(self.mod_context.is_none(), |d| {
+                            d.children(game_header::credits(data))
+                        })
                         .child(self.about_footer_actions(data, cx)),
-                );
+                ));
             }
             if let Some(metadata) = data
                 .mod_metadata
@@ -3337,7 +2668,9 @@ impl Render for DetailsPage {
                 let gallery = self.gallery(data, window, cx);
                 let notes = self.notes_and_captures_panel(true, cx);
                 let gap = if data.media.len() > 1 { 4.5 } else { 1.25 };
-                body = body.child(
+                body = body.child(measured(
+                    "details-media",
+                    &self.media_bounds,
                     div()
                         .flex()
                         .items_start()
@@ -3345,9 +2678,10 @@ impl Render for DetailsPage {
                         .w_full()
                         .child(div().flex_1().min_w_0().child(gallery))
                         .child(div().w(rems(25.)).flex_none().child(notes)),
-                );
+                ));
             } else if has_media {
-                body = body.child(self.gallery(data, window, cx));
+                let gallery = self.gallery(data, window, cx);
+                body = body.child(measured("details-media", &self.media_bounds, gallery));
             } else if has_notes {
                 body = body.child(self.notes_and_captures_panel(false, cx));
             } else if mod_loading
@@ -3430,12 +2764,8 @@ impl Render for DetailsPage {
                 );
             }
             if self.mod_context.is_none() || !data.reviews.is_empty() {
-                let reviews_bounds = self.reviews_bounds.clone();
-                body = body.child(
-                    self.reviews_content(Some(data), window, cx)
-                        .id("details-reviews")
-                        .on_prepaint(move |paint, _, _| reviews_bounds.set(paint.bounds)),
-                );
+                let reviews = self.reviews_content(Some(data), window, cx);
+                body = body.child(measured("details-reviews", &self.reviews_bounds, reviews));
             } else {
                 self.reviews_bounds.set(Bounds::default());
             }
@@ -3443,16 +2773,13 @@ impl Render for DetailsPage {
             self.reviews_bounds.set(Bounds::default());
             body = body.child(content_skeleton());
         } else if self.has_proton_reviews() {
-            let reviews_bounds = self.reviews_bounds.clone();
-            body = body.child(
-                self.reviews_content(None, window, cx)
-                    .id("details-reviews")
-                    .on_prepaint(move |paint, _, _| reviews_bounds.set(paint.bounds)),
-            );
+            let reviews = self.reviews_content(None, window, cx);
+            body = body.child(measured("details-reviews", &self.reviews_bounds, reviews));
         } else {
             self.reviews_bounds.set(Bounds::default());
         }
         let dropdown = self.review_menu(window, cx);
+        let personal = self.personal_popover(window, cx);
         let achievements = self.achievements_popup(cx);
         let specs_modal = self.specs_popup(cx);
         let capture_modal = self.capture_popup(cx);
@@ -3546,6 +2873,7 @@ impl Render for DetailsPage {
                 )
             })
             .child(dropdown)
+            .children(personal)
             .child(achievements)
             .child(specs_modal)
             .child(capture_modal)
@@ -3569,7 +2897,8 @@ impl Render for DetailsPage {
 
 #[cfg(test)]
 mod tests {
-    use super::{OwnedOfferAction, PlayButton, owned_offer_action};
+    use super::{OwnedOfferAction, PlayButton, owned_offer_action, reveal_delta};
+    use gpui::{Bounds, point, px, size};
     use raesir_backend::{
         catalog,
         model::{LibraryGame, Os},
@@ -3593,6 +2922,18 @@ mod tests {
             },
             epic_namespace: None,
         }
+    }
+
+    #[test]
+    fn revealing_a_section_scrolls_only_as_far_as_needed() {
+        let area = |top: f32, height: f32| {
+            Bounds::new(point(px(0.), px(top)), size(px(1000.), px(height)))
+        };
+        let reveal = |top, height| reveal_delta(area(top, height), area(0., 800.), px(16.));
+        assert_eq!(reveal(200., 300.), px(0.));
+        assert_eq!(reveal(700., 300.), px(216.));
+        assert_eq!(reveal(700., 2000.), px(624.));
+        assert_eq!(reveal(-400., 300.), px(-476.));
     }
 
     #[test]

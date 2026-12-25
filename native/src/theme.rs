@@ -16,6 +16,16 @@ pub const ACCENT_SOFT: u32 = 0xd8887624;
 pub const ACCENT_HOVER: u32 = 0xd8887638;
 pub const ACCENT_GLOW: u32 = 0xd8887644;
 
+pub const PRIMARY: u32 = 0xdcece4f2;
+pub const PRIMARY_HOVER: u32 = 0xf0f8f3ff;
+pub const ON_PRIMARY: u32 = 0x181c1a;
+
+pub const SELECTED: u32 = 0xffffff28;
+pub const SELECTED_HOVER: u32 = 0xffffff34;
+pub const FOCUSED: u32 = 0xffffff33;
+pub const FOCUS_RING: u32 = 0xd88876cc;
+pub const FAVORITE: u32 = 0xf6d48b;
+
 pub const WARNING: u32 = 0xf2be68;
 pub const DANGER: u32 = 0xe2727a;
 pub const DANGER_SOFT: u32 = 0xe2727a24;
@@ -66,6 +76,10 @@ pub fn accent_glow(blur: f32) -> Vec<BoxShadow> {
         spread_radius: px(0.),
         inset: false,
     }]
+}
+
+pub fn focus_ring<E: Styled>(element: E) -> E {
+    element.ring(px(2.)).ring_color(rgba(FOCUS_RING))
 }
 
 pub fn accent_dot(size_rems: f32) -> Div {

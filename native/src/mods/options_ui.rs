@@ -1,6 +1,6 @@
 //! Install options for mods with a FOMOD or BAIN installer.
 use super::*;
-use crate::views::{dialog_actions, modal, text_button};
+use crate::views::{primary_button, dialog_actions, modal, text_button};
 use profile_ui::Dialog;
 use raesir_backend::mods::fomod::{Choice, Pick, Usability};
 
@@ -372,11 +372,10 @@ impl ModBrowser {
                             ))
                         })
                         .child(
-                            text_button(
+                            primary_button(
                                 "submit-install-options",
                                 if last { "Install" } else { "Next" },
                             )
-                            .bg(rgba(0xffffff12))
                             .when(self.loading, |d| {
                                 d.child(spinner("install-options-spinner", 1.2))
                             })

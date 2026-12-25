@@ -8,7 +8,10 @@ use crate::{
         save_tierlist_png,
     },
     theme,
-    views::{choice_chip, input_container, modal, text_button},
+    views::{
+        choice_chip, danger_button, favorite_icon, input_container, modal, primary_button,
+        secondary_button, segment, segment_row, segmented,
+    },
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -179,14 +182,71 @@ impl Render for TierDragPreview {
     }
 }
 
-struct TierPalette {
-    accent: u32,
-    wash: u32,
-    badge_bg: u32,
-    fg: u32,
+const WTP_POSTER_HEIGHT: f32 = 16.5;
+const LIST_GAP: f32 = 0.75;
+const LIST_POSTER_WIDTH: f32 = 2.3;
+
+#[derive(Clone, Copy)]
+enum ListColumn {
+    Tier,
+    Played,
+    Hltb,
+    Compatibility,
+    Favorite,
+    Action,
 }
 
-fn tier_palette(tier: &str) -> TierPalette {
+fn list_cell(column: ListColumn) -> Div {
+    let (width, numeric) = match column {
+        ListColumn::Tier => (2.6, false),
+        ListColumn::Played => (5., true),
+        ListColumn::Hltb => (4.8, true),
+        ListColumn::Compatibility => (2.2, false),
+        ListColumn::Favorite => (2.25, false),
+        ListColumn::Action => (2.6, true),
+    };
+    div()
+        .w(rems(width))
+        .flex_none()
+        .flex()
+        .items_center()
+        .map(|d| {
+            if numeric {
+                d.justify_end()
+            } else {
+                d.justify_center()
+            }
+        })
+}
+
+fn list_checkbox(id: impl Into<ElementId>, checked: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(rems(1.5))
+        .flex_none()
+        .rounded(rems(0.4))
+        .border_1()
+        .border_color(rgba(theme::INPUT_UNDERLINE))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|s| s.border_color(rgb(theme::TEXT_DIM)))
+        .when(checked, |d| {
+            d.border_color(rgba(theme::PRIMARY))
+                .bg(rgba(theme::PRIMARY))
+                .child(icon("check").size(rems(1.)).text_color(rgb(theme::ON_PRIMARY)))
+        })
+}
+
+pub(crate) struct TierPalette {
+    pub accent: u32,
+    pub wash: u32,
+    pub badge_bg: u32,
+    pub fg: u32,
+}
+
+pub(crate) fn tier_palette(tier: &str) -> TierPalette {
     match tier {
         "S" => TierPalette {
             accent: 0xe67c84,
@@ -225,11 +285,6 @@ fn tier_palette(tier: &str) -> TierPalette {
             fg: 0xdce6e1,
         },
     }
-}
-
-fn tier_color(tier: &str) -> (u32, u32) {
-    let p = tier_palette(tier);
-    (p.badge_bg, p.fg)
 }
 
 fn tier_poster_shadow() -> Vec<BoxShadow> {
@@ -342,6 +397,7 @@ impl Launcher {
             return;
         };
         let backend = self.backend.clone();
+        let key = key.to_owned();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -350,6 +406,12 @@ impl Launcher {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(personal) => {
+                        if let Some(page) = this.details.clone()
+                            && this.details_page(&key, cx).is_some()
+                        {
+                            let updated = personal.get(&key).cloned().unwrap_or_default();
+                            page.update(cx, |page, cx| page.set_personal(updated, cx));
+                        }
                         this.personal_games = personal;
                         this.filter(cx);
                     }
@@ -664,8 +726,7 @@ impl Launcher {
                                                 .child(if can_play { "Play" } else { "Details" }),
                                         )
                                         .child(
-                                            text_button(("ql-details", row_i), "Info")
-                                                .bg(rgba(0xffffff12))
+                                            secondary_button(("ql-details", row_i), "Info")
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.close_quick_launch(window, cx);
@@ -760,7 +821,7 @@ impl Launcher {
             .as_deref()
             .and_then(|k| self.games.iter().find(|g| g.source.key == k));
 
-        modal(36., |box_div| {
+        modal(40., |box_div| {
             box_div
                 .child(
                     div()
@@ -782,50 +843,62 @@ impl Launcher {
                             )),
                         ),
                 )
-                .child(
-                    div()
+                .child(match picked {
+                    Some(game) => self.what_to_play_pick(game, cx),
+                    None => div()
+                        .h(rems(WTP_POSTER_HEIGHT))
                         .flex()
-                        .flex_wrap()
-                        .gap(rems(0.45))
-                        .child(
-                            choice_chip("wtp-installed", "Installed only", installed_only)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_what_to_play(
-                                        |s| s.installed_only = !s.installed_only,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            choice_chip("wtp-unfinished", "Not completed", unfinished_only)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.update_what_to_play(
-                                        |s| s.unfinished_only = !s.unfinished_only,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            choice_chip("wtp-backlog", "Backlog only", backlog_only).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.update_what_to_play(
-                                        |s| s.backlog_only = !s.backlog_only,
-                                        cx,
-                                    );
-                                }),
-                            ),
-                        ),
-                )
+                        .items_center()
+                        .justify_center()
+                        .text_center()
+                        .text_color(rgb(theme::TEXT_DIM))
+                        .child("No games match these filters. Relax a filter or open game details to cache HLTB times."),
+                })
+                .child(theme::hairline())
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(rems(0.45))
-                        .child(div().text_color(rgb(theme::TEXT_DIM)).child("HLTB max:"))
-                        .children(
+                        .justify_between()
+                        .gap(rems(0.65))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(rems(0.45))
+                                .child(
+                                    choice_chip("wtp-installed", "Installed", installed_only)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_what_to_play(
+                                                |s| s.installed_only = !s.installed_only,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    choice_chip("wtp-unfinished", "Not completed", unfinished_only)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_what_to_play(
+                                                |s| s.unfinished_only = !s.unfinished_only,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    choice_chip("wtp-backlog", "Backlog", backlog_only).on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.update_what_to_play(
+                                                |s| s.backlog_only = !s.backlog_only,
+                                                cx,
+                                            );
+                                        }),
+                                    ),
+                                ),
+                        )
+                        .child(segment_row(
                             [
-                                (None, "Any"),
+                                (None, "Any length"),
                                 (Some(5.0), "≤ 5h"),
                                 (Some(10.0), "≤ 10h"),
                                 (Some(25.0), "≤ 25h"),
@@ -833,131 +906,122 @@ impl Launcher {
                             .into_iter()
                             .enumerate()
                             .map(|(idx, (limit, label))| {
-                                choice_chip(("wtp-hours", idx), label, max_hours == limit)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                segment(("wtp-hours", idx), label, max_hours == limit).on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         this.update_what_to_play(|s| s.max_hours = limit, cx);
-                                    }))
+                                    }),
+                                )
                             }),
-                        ),
+                        )),
                 )
-                .child(if let Some(g) = picked {
-                    let poster = g.card_poster.clone().or_else(|| g.poster.clone());
-                    let hltb = self
-                        .backend
-                        .cached_hltb(&g.source)
-                        .flatten()
-                        .filter(|e| e.main_story > 0.0)
-                        .map(|e| e.main_story as f32);
-                    let playtime = g
-                        .source
-                        .steam_play_history
-                        .and_then(|h| h.minutes_played)
-                        .unwrap_or(0);
-                    let pg = self.personal_games.get(g.source.key.as_str());
-                    let can_play = g.installed(1, self.host) == 1 && g.source.launch.is_some();
-                    let key_play = g.source.key.clone();
-                    let key_open = g.source.key.clone();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(rems(1.))
-                        .p(rems(0.9))
-                        .rounded(rems(1.))
-                        .bg(rgba(0xffffff0f))
-                        .child(
-                            div()
-                                .w(rems(5.5))
-                                .h(rems(8.2))
-                                .flex_none()
-                                .rounded(rems(0.7))
-                                .overflow_hidden()
-                                .bg(rgba(0x101010b3))
-                                .when_some(poster, |d, img_arc| {
-                                    d.child(img(img_arc).size_full().object_fit(ObjectFit::Cover))
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.45))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(rems(1.35))
-                                        .child(g.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(rgb(theme::TEXT_MID))
-                                        .child(format!(
-                                            "{} · Played {}",
-                                            STORE_NAMES[g.store],
-                                            format_playtime_short(playtime)
-                                        )),
-                                )
-                                .when_some(hltb, |d, h| {
-                                    d.child(
-                                        div()
-                                            .text_color(rgb(theme::TEXT_DIM))
-                                            .child(format!("HLTB Main: ~{h:.1}h")),
-                                    )
-                                })
-                                .when_some(pg.and_then(|p| p.status.as_deref()), |d, st| {
-                                    d.child(
-                                        div()
-                                            .text_color(rgb(0x9ff4bc))
-                                            .child(format!("Status: {}", status_label(st))),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(rems(0.45))
-                                        .pt(rems(0.35))
-                                        .when(can_play, |d| {
-                                            d.child(
-                                                text_button("wtp-play", "Play")
-                                                    .bg(rgba(0xdcece4f2))
-                                                    .text_color(rgb(0x181c1a))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.what_to_play = None;
-                                                        this.action(key_play.clone(), "launch", cx);
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            text_button("wtp-open", "Details")
-                                                .bg(rgba(0xffffff1a))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.what_to_play = None;
-                                                    this.open_details(&key_open, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            text_button("wtp-reroll", "Reroll")
-                                                .bg(rgba(0xffffff12))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.update_what_to_play(|_| {}, cx);
-                                                })),
-                                        ),
-                                ),
-                        )
-                } else {
-                    div()
-                        .p(rems(1.2))
-                        .rounded(rems(0.9))
-                        .bg(rgba(0xffffff0a))
-                        .text_center()
-                        .text_color(rgb(theme::TEXT_DIM))
-                        .child("No games match these filters. Relax a filter or open game details to cache HLTB times.")
-                })
         })
         .into_any_element()
+    }
+
+    fn what_to_play_pick(&self, game: &crate::Game, cx: &mut Context<Self>) -> Div {
+        let source = &game.source;
+        let poster = game.card_poster.clone().or_else(|| game.poster.clone());
+        let playtime = source
+            .steam_play_history
+            .and_then(|h| h.minutes_played)
+            .unwrap_or(0);
+        let main_story = self
+            .backend
+            .cached_hltb(source)
+            .flatten()
+            .filter(|e| e.main_story > 0.0);
+        let personal = self.personal_games.get(source.key.as_str());
+        let facts = [
+            (playtime > 0).then(|| format!("Played {}", format_playtime_short(playtime))),
+            main_story.map(|e| format!("Main story {:.0}h", e.main_story)),
+            personal
+                .and_then(|p| p.status.as_deref())
+                .map(|status| status_label(status).to_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ");
+        let can_play = game.installed(1, self.host) == 1 && source.launch.is_some();
+        let key_play = source.key.clone();
+        let key_open = source.key.clone();
+        div()
+            .flex()
+            .gap(rems(1.5))
+            .child(
+                div()
+                    .w(rems(WTP_POSTER_HEIGHT / crate::CARD_POSTER_RATIO))
+                    .h(rems(WTP_POSTER_HEIGHT))
+                    .flex_none()
+                    .rounded(rems(1.))
+                    .overflow_hidden()
+                    .bg(rgba(theme::INK_SUBTLE))
+                    .shadow(tier_poster_shadow())
+                    .when_some(poster, |d, poster| {
+                        d.child(
+                            img(poster)
+                                .size_full()
+                                .rounded(rems(1.))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.6))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.5))
+                            .text_color(rgb(theme::TEXT_MID))
+                            .child(icon(STORES[game.store]).size(rems(1.25)))
+                            .child(STORE_NAMES[game.store]),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(2.2))
+                            .line_height(relative(1.15))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(theme::TEXT_HI))
+                            .child(game.title.clone()),
+                    )
+                    .when(!facts.is_empty(), |d| {
+                        d.child(div().text_color(rgb(theme::TEXT_DIM)).child(facts))
+                    })
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(rems(0.45))
+                            .when(can_play, |d| {
+                                d.child(primary_button("wtp-play", "Play").on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.what_to_play = None;
+                                        this.action(key_play.clone(), "launch", cx);
+                                    },
+                                )))
+                            })
+                            .child(
+                                secondary_button("wtp-reroll", "Reroll")
+                                    .child(icon("dices"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.update_what_to_play(|_| {}, cx);
+                                    })),
+                            )
+                            .child(secondary_button("wtp-open", "Details").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.what_to_play = None;
+                                    this.open_details(&key_open, cx);
+                                },
+                            ))),
+                    ),
+            )
     }
 
     pub(crate) fn what_to_play_artwork_index(&self) -> Option<usize> {
@@ -1713,33 +1777,6 @@ impl Launcher {
                 cx.notify();
             }));
 
-        let pill_tab = |id: ElementId, label: String, active: bool| {
-            div()
-                .id(id)
-                .px(rems(0.9))
-                .py(rems(0.35))
-                .rounded_full()
-                .cursor_pointer()
-                .text_size(rems(CARD_TITLE_FONT_SIZE))
-                .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::NORMAL
-                })
-                .bg(if active {
-                    rgba(0xffffff24)
-                } else {
-                    rgba(0x00000000)
-                })
-                .text_color(if active {
-                    rgb(theme::TEXT_HI)
-                } else {
-                    rgb(theme::TEXT_MID)
-                })
-                .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(theme::TEXT_HI)))
-                .child(label)
-        };
-
         let tabs_pill = if let Some(editor) = &state.name_editor {
             let input_entity = editor.input.clone();
             let placeholder = match editor.mode {
@@ -1788,13 +1825,10 @@ impl Launcher {
         } else {
             let rename_id = active_id.clone();
             let rename_initial = active_name.clone();
-            header::pill()
-                .h(rems(header::BAR_HEIGHT))
-                .px(rems(0.35))
-                .gap(rems(0.2))
+            segmented()
                 .child(
-                    pill_tab(
-                        "tier-tab-played".into(),
+                    segment(
+                        "tier-tab-played",
                         default_name,
                         active_id == DEFAULT_TIERLIST_ID,
                     )
@@ -1811,7 +1845,7 @@ impl Launcher {
                 .children(custom_tabs.into_iter().enumerate().map(|(i, (id, name, _))| {
                     let tab_id = id.clone();
                     let active = active_id == id;
-                    pill_tab(("tier-tab-custom", i).into(), name, active).on_click(cx.listener(
+                    segment(("tier-tab-custom", i), name, active).on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(s) = &mut this.tierlist {
                                 s.active_id = tab_id.clone();
@@ -2310,12 +2344,8 @@ impl Launcher {
             .overflow_hidden()
             .cursor_grab()
             .bg(rgb(0x16181a))
-            .shadow(if is_sel {
-                theme::accent_glow(16.)
-            } else {
-                tier_poster_shadow()
-            })
-            .when(is_sel, |d| d.border_2().border_color(rgb(theme::ACCENT)))
+            .shadow(tier_poster_shadow())
+            .when(is_sel, theme::focus_ring)
             .hover(|s| s.opacity(0.92))
             .on_drag(drag_data, |drag, _, _, cx| {
                 let title = drag.title.clone();
@@ -2403,181 +2433,173 @@ impl Launcher {
             .w_full()
             .flex()
             .items_center()
-            .gap(rems(0.75))
+            .gap(rems(LIST_GAP))
             .px(rems(0.85))
-            .py(rems(0.45))
+            .py(rems(0.4))
             .rounded(rems(0.8))
-            .bg(if selected {
-                rgba(theme::ACCENT_SOFT)
-            } else {
-                rgba(0xffffff0c)
+            .cursor_pointer()
+            .when(selected, |d| d.bg(rgba(theme::SELECTED)))
+            .hover(move |s| {
+                s.bg(rgba(if selected {
+                    theme::SELECTED_HOVER
+                } else {
+                    theme::INK_ELEVATED
+                }))
             })
-            .when(selected, |d| d.border_1().border_color(rgb(theme::ACCENT)))
-            .hover(|s| s.bg(rgba(0xffffff18)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.open_details(&k_open, cx);
+            }))
             .child(
-                div()
-                    .id(("list-check", i))
-                    .size(rems(1.65))
-                    .flex_none()
-                    .rounded(rems(0.4))
-                    .border_1()
-                    .border_color(if selected {
-                        rgb(theme::ACCENT)
-                    } else {
-                        rgba(0xffffff40)
-                    })
-                    .bg(if selected {
-                        rgba(theme::ACCENT_SOFT)
-                    } else {
-                        rgba(0x00000040)
-                    })
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(selected, |d| d.child(icon("check").size(rems(1.0))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                list_checkbox(("list-check", i), selected).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         if !this.selected_keys.remove(&k_check) {
                             this.selected_keys.insert(k_check.clone());
                         }
                         cx.notify();
                         cx.stop_propagation();
-                    })),
+                    },
+                )),
             )
             .child(
                 div()
-                    .w(rems(2.3))
-                    .h(rems(3.2))
+                    .w(rems(LIST_POSTER_WIDTH))
+                    .h(rems(LIST_POSTER_WIDTH * crate::CARD_POSTER_RATIO))
                     .flex_none()
-                    .rounded(rems(0.35))
+                    .rounded(rems(0.4))
                     .overflow_hidden()
-                    .bg(rgba(0x101010b3))
-                    .when_some(poster, |d, img_arc| {
-                        d.child(img(img_arc).size_full().object_fit(ObjectFit::Cover))
+                    .bg(rgba(theme::INK_ELEVATED))
+                    .when_some(poster, |d, poster| {
+                        d.child(
+                            img(poster)
+                                .size_full()
+                                .rounded(rems(0.4))
+                                .object_fit(ObjectFit::Cover)
+                                .when(!installed, |d| d.opacity(0.55)),
+                        )
                     }),
             )
             .child(
                 div()
-                    .id(("list-title", i))
                     .flex_1()
                     .min_w_0()
-                    .cursor_pointer()
                     .flex()
                     .items_center()
-                    .gap(rems(0.5))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_details(&k_open, cx);
-                    }))
+                    .gap(rems(0.6))
                     .child(icon(store_icon).size(rems(1.25)))
-                    .when(alt_count > 0, |d| {
-                        d.child(
-                            div()
-                                .px(rems(0.4))
-                                .py(rems(0.08))
-                                .rounded_full()
-                                .bg(rgba(0xffffff18))
-                                .text_color(rgb(theme::TEXT_MID))
-                                .child(format!("+{alt_count}")),
-                        )
-                    })
                     .child(
                         div()
-                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if installed {
-                                rgb(theme::TEXT_HI)
+                            .text_color(rgb(if installed {
+                                theme::TEXT_HI
                             } else {
-                                rgb(theme::TEXT_MID)
-                            })
+                                theme::TEXT_MID
+                            }))
                             .child(g.title.clone()),
-                    ),
+                    )
+                    .when(alt_count > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_color(rgb(theme::TEXT_DIM))
+                                .child(format!("+{alt_count}")),
+                        )
+                    }),
             )
-            .when_some(tier, |d, t| {
-                let (bg, fg) = tier_color(&t);
-                d.child(
-                    div()
-                        .px(rems(0.5))
-                        .py(rems(0.1))
-                        .rounded_full()
-                        .bg(rgba(bg))
-                        .text_color(rgb(fg))
-                        .font_weight(FontWeight::BOLD)
-                        .child(t),
-                )
-            })
-            .when_some(status, |d, st| {
-                d.child(
-                    div()
-                        .px(rems(0.55))
-                        .py(rems(0.12))
-                        .rounded_full()
-                        .bg(rgba(0xffffff14))
-                        .text_color(rgb(theme::TEXT_MID))
-                        .child(st),
-                )
-            })
-            .child(
+            .children(status.map(|status| {
                 div()
-                    .w(rems(5.))
                     .flex_none()
-                    .text_right()
-                    .text_color(rgb(theme::TEXT_MID))
-                    .child(format_playtime_short(playtime)),
-            )
-            .child(
-                div()
-                    .w(rems(4.8))
-                    .flex_none()
-                    .text_right()
                     .text_color(rgb(theme::TEXT_DIM))
-                    .child(hltb.map_or_else(|| "—".into(), |h| format!("{h:.0}h"))),
-            )
+                    .child(status)
+            }))
             .child(
-                div()
-                    .w(rems(2.2))
-                    .flex_none()
-                    .flex()
-                    .justify_center()
-                    .when_some(compat, |d, (badge, _)| d.child(badge.icon().size(rems(1.3)))),
-            )
-            .child(
-                button_tooltip(
+                list_cell(ListColumn::Tier).children(tier.map(|tier| {
+                    let palette = tier_palette(&tier);
                     div()
-                        .id(("list-fav", i))
-                        .cursor_pointer()
-                        .px(rems(0.35))
-                        .child(icon("star").size(rems(1.25)).text_color(if fav {
-                            rgb(0xf6d48b)
+                        .size(rems(1.7))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(rgba(palette.badge_bg))
+                        .text_color(rgb(palette.fg))
+                        .font_weight(FontWeight::BOLD)
+                        .child(tier)
+                })),
+            )
+            .child(
+                list_cell(ListColumn::Played)
+                    .text_color(rgb(theme::TEXT_MID))
+                    .when(playtime > 0, |d| d.child(format_playtime_short(playtime))),
+            )
+            .child(
+                list_cell(ListColumn::Hltb)
+                    .text_color(rgb(theme::TEXT_DIM))
+                    .children(hltb.map(|hours| format!("{hours:.0}h"))),
+            )
+            .child(
+                list_cell(ListColumn::Compatibility)
+                    .children(compat.map(|(badge, _)| badge.icon().size(rems(1.3)))),
+            )
+            .child(
+                list_cell(ListColumn::Favorite).child(
+                    button_tooltip(
+                        header::button_shell(("list-fav", i), false)
+                            .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
+                            .child(favorite_icon(fav)),
+                        if fav {
+                            "Remove from favorites"
                         } else {
-                            rgb(0x646e69)
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mutate_personal_game(&k_fav, move |pg| pg.favourite = !fav, cx);
-                            cx.stop_propagation();
-                        })),
-                    if fav {
-                        "Remove from favorites"
-                    } else {
-                        "Add to favorites"
-                    },
+                            "Add to favorites"
+                        },
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mutate_personal_game(&k_fav, move |pg| pg.favourite = !fav, cx);
+                        cx.stop_propagation();
+                    })),
                 ),
             )
-            .child(if can_play {
-                text_button(("list-play", i), "Play")
-                    .bg(rgba(0xdcece4e6))
-                    .text_color(rgb(0x181c1a))
-                    .font_weight(FontWeight::SEMIBOLD)
+            .child(list_cell(ListColumn::Action).when(can_play, |d| {
+                d.child(
+                    button_tooltip(
+                        header::item_action(("list-play", i), true).child(icon("play")),
+                        "Play",
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.action(k_play.clone(), "launch", cx);
                         cx.stop_propagation();
-                    }))
-                    .into_any_element()
-            } else {
-                div().w(rems(4.8)).flex_none().into_any_element()
-            })
+                    })),
+                )
+            }))
             .into_any_element()
+    }
+
+    pub(crate) fn list_header(&self, cx: &mut Context<Self>) -> Div {
+        let all_selected =
+            !self.visible.is_empty() && self.selected_keys.len() == self.visible.len();
+        div()
+            .flex()
+            .items_center()
+            .gap(rems(LIST_GAP))
+            .px(rems(0.85))
+            .py(rems(0.35))
+            .text_color(rgb(theme::TEXT_DIM))
+            .child(
+                list_checkbox("list-select-all", all_selected).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.select_all_visible(cx);
+                    },
+                )),
+            )
+            .child(div().w(rems(LIST_POSTER_WIDTH)).flex_none())
+            .child(div().flex_1().min_w_0().child("Game"))
+            .child(list_cell(ListColumn::Tier).child("Tier"))
+            .child(list_cell(ListColumn::Played).child("Played"))
+            .child(list_cell(ListColumn::Hltb).child("HLTB"))
+            .child(list_cell(ListColumn::Compatibility))
+            .child(list_cell(ListColumn::Favorite))
+            .child(list_cell(ListColumn::Action))
     }
 
     pub(crate) fn bulk_action_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2618,8 +2640,7 @@ impl Launcher {
                             .child(format!("{count} selected")),
                     )
                     .child(
-                        text_button("bulk-fav", "★ Favorite")
-                            .bg(rgba(0xffffff18))
+                        secondary_button("bulk-fav", "★ Favorite")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_selected_bulk(
                                     |pg| pg.favourite = true,
@@ -2630,8 +2651,7 @@ impl Launcher {
                             })),
                     )
                     .child(
-                        text_button("bulk-hide", "Hide")
-                            .bg(rgba(0xffffff18))
+                        secondary_button("bulk-hide", "Hide")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_selected_bulk(
                                     |pg| pg.hidden = true,
@@ -2642,8 +2662,7 @@ impl Launcher {
                             })),
                     )
                     .children(COMPLETION_STATUSES.iter().enumerate().map(|(i, &(st_key, label))| {
-                        text_button(("bulk-st", i), label)
-                            .bg(rgba(0xffffff14))
+                        secondary_button(("bulk-st", i), label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.mutate_selected_bulk(
                                     move |pg| pg.status = Some(st_key.into()),
@@ -2655,9 +2674,7 @@ impl Launcher {
                     }))
                     .when_some(uninstallable_key, |d, first_key| {
                         d.child(
-                            text_button("bulk-uninstall", "Uninstall")
-                                .bg(rgba(0xff6b6b33))
-                                .text_color(rgb(0xffb4b4))
+                            danger_button("bulk-uninstall", "Uninstall")
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.confirm = Some(UninstallTarget::Game(first_key.clone()));
                                     cx.notify();
@@ -2665,8 +2682,7 @@ impl Launcher {
                         )
                     })
                     .child(
-                        text_button("bulk-clear", "Clear")
-                            .bg(rgba(0xffffff10))
+                        secondary_button("bulk-clear", "Clear")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.selected_keys.clear();
                                 cx.notify();
@@ -2817,11 +2833,7 @@ impl Launcher {
             .and_then(|idx| controls.get(idx))
             .cloned();
         let ring = |d: Stateful<Div>, target: FilterControl| {
-            d.when(focused_control.as_ref() == Some(&target), |d| {
-                d.border_1()
-                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
-                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
-            })
+            d.when(focused_control.as_ref() == Some(&target), theme::focus_ring)
         };
         let bounds = self.filters_bounds.get();
         let margin = self.zoom * 1.1;
@@ -2911,7 +2923,7 @@ impl Launcher {
                                     .rounded_full()
                                     .cursor_pointer()
                                     .text_color(rgb(theme::ACCENT))
-                                    .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)))
+                                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
                                     .child("Reset"),
                                 FilterControl::Reset,
                             )
@@ -3114,7 +3126,7 @@ impl Launcher {
                         .gap(rems(0.35))
                         .children(LibrarySort::ALL.into_iter().enumerate().map(|(i, s)| {
                             ring(
-                                choice_chip(("pop-sort", i), s.label(), self.library_sort == s),
+                                segment(("pop-sort", i), s.label(), self.library_sort == s),
                                 FilterControl::Sort(s),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -3130,7 +3142,7 @@ impl Launcher {
                         .gap(rems(0.35))
                         .child(
                             ring(
-                                choice_chip(
+                                segment(
                                     "pop-comp-all",
                                     "All",
                                     self.personal_filters.completion_status.is_none(),
@@ -3147,7 +3159,7 @@ impl Launcher {
                                 let sel = self.personal_filters.completion_status.as_deref()
                                     == Some(key);
                                 ring(
-                                    choice_chip(("pop-comp", i), label, sel),
+                                    segment(("pop-comp", i), label, sel),
                                     FilterControl::Completion(key),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -3213,7 +3225,7 @@ impl Launcher {
                                     .rounded_full()
                                     .cursor_pointer()
                                     .text_color(rgb(theme::ACCENT))
-                                    .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)))
+                                    .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
                                     .child(if self.steam_collections_syncing {
                                         "Syncing…"
                                     } else {
@@ -3237,7 +3249,7 @@ impl Launcher {
                         .gap(rems(0.35))
                         .child(
                             ring(
-                                choice_chip("pop-col-all", "All", active_col.is_none()),
+                                segment("pop-col-all", "All", active_col.is_none()),
                                 FilterControl::CollectionAll,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3249,7 +3261,7 @@ impl Launcher {
                             let sel = active_col.as_deref() == Some(col.as_str());
                             let c = col.clone();
                             ring(
-                                choice_chip(("pop-col", i), col.clone(), sel),
+                                segment(("pop-col", i), col.clone(), sel),
                                 FilterControl::Collection(col),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {

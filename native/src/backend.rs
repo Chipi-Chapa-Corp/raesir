@@ -55,6 +55,7 @@ pub struct Backend {
     wargaming_updates: raesir_backend::wargaming::UpdateManager,
     replay: raesir_backend::replay::Manager,
     social: raesir_backend::steam::social::SocialManager,
+    lan_share: raesir_backend::lan_share::Manager,
     overlay_config: Mutex<raesir_backend::overlay::config::OverlayConfig>,
     maintenance: raesir_backend::moves::MaintenanceManager,
     handoffs: Mutex<HashMap<String, Progress>>,
@@ -145,6 +146,8 @@ impl Backend {
         let replay = raesir_backend::replay::Manager::new(&data);
         let fixture = std::env::var_os("RAESIR_LIBRARY_FIXTURE").map(PathBuf::from);
         let social = raesir_backend::steam::social::SocialManager::new(&data, &cache);
+        let lan_share =
+            raesir_backend::lan_share::Manager::new_with_autostart(data.clone(), fixture.is_none());
         if fixture.is_none() {
             social.start();
         }
@@ -182,6 +185,7 @@ impl Backend {
             wargaming_updates: raesir_backend::wargaming::UpdateManager::new(),
             replay,
             social,
+            lan_share,
             overlay_config,
             maintenance: raesir_backend::moves::MaintenanceManager::new(),
             handoffs: Default::default(),
@@ -4219,13 +4223,6 @@ impl Backend {
         Ok((personal, summary))
     }
 
-    pub fn pcgamingwiki_summary(
-        &self,
-        game: &LibraryGame,
-    ) -> Result<Option<raesir_backend::pcgamingwiki::PcgwSummary>, String> {
-        raesir_backend::pcgamingwiki::fetch_summary(&self.cache, game)
-    }
-
     pub fn cached_disk_size(&self, game: &LibraryGame) -> Option<u64> {
         let report = self.latest_report()?;
         if game.store == "steam" {
@@ -4843,12 +4840,89 @@ impl Backend {
         self.mounts.begin_closing();
     }
 
+    pub fn lan_share_status(&self) -> raesir_backend::lan_share::LanShareStatus {
+        self.lan_share.status()
+    }
+
+    pub fn set_lan_share_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<raesir_backend::lan_share::LanShareStatus, String> {
+        if enabled {
+            self.lan_share.start()
+        } else {
+            self.lan_share.stop();
+            Ok(self.lan_share.status())
+        }
+    }
+
+    pub fn set_lan_share_dir(
+        &self,
+        path: PathBuf,
+    ) -> Result<raesir_backend::lan_share::LanShareStatus, String> {
+        self.lan_share.set_share_dir(path)
+    }
+
+    pub fn set_lan_share_port(
+        &self,
+        port: u16,
+    ) -> Result<raesir_backend::lan_share::LanShareStatus, String> {
+        self.lan_share.set_port(port)
+    }
+
+    pub fn add_lan_share_snippet(
+        &self,
+        label: String,
+        text: String,
+    ) -> Result<raesir_backend::lan_share::ShareSnippet, String> {
+        self.lan_share.add_snippet(label, text)
+    }
+
+    pub fn remove_lan_share_snippet(&self, id: &str) -> Result<bool, String> {
+        self.lan_share.remove_snippet(id)
+    }
+
+    pub fn list_lan_share_files(&self) -> Vec<raesir_backend::lan_share::SharedFileEntry> {
+        self.lan_share.list_share_files()
+    }
+
+    pub fn take_lan_share_library_dirty(&self) -> bool {
+        self.lan_share.take_library_dirty()
+    }
+
+    pub fn set_lan_share_exec_mode(
+        &self,
+        mode: raesir_backend::lan_share::ExecMode,
+    ) -> Result<raesir_backend::lan_share::LanShareStatus, String> {
+        self.lan_share.set_exec_mode(mode)
+    }
+
+    pub fn set_lan_share_session_only(
+        &self,
+        session_only: bool,
+    ) -> Result<raesir_backend::lan_share::LanShareStatus, String> {
+        self.lan_share.set_session_only(session_only)
+    }
+
+    pub fn pending_lan_share_commands(&self) -> Vec<raesir_backend::lan_share::CommandJob> {
+        self.lan_share.pending_commands()
+    }
+
+    pub fn approve_lan_share_command(&self, id: &str) -> bool {
+        self.lan_share.approve_command(id)
+    }
+
+    pub fn deny_lan_share_command(&self, id: &str) -> bool {
+        self.lan_share.deny_command(id)
+    }
+
     pub fn shutdown(&self) -> Result<(), String> {
         let _guard = self.cleanup.lock().unwrap_or_else(|e| e.into_inner());
         if self.closed.load(Ordering::SeqCst) {
             return Ok(());
         }
         self.begin_closing();
+        self.lan_share.shutdown();
         self.replay.shutdown();
         self.social.shutdown();
         raesir_backend::overlay::linux_tools::restore_mangohud_config();
@@ -4942,6 +5016,8 @@ mod tests {
         ));
         backend.replay = raesir_backend::replay::Manager::new(&backend.data);
         backend.social = raesir_backend::steam::social::SocialManager::new(&backend.data, &backend.cache);
+        backend.lan_share =
+            raesir_backend::lan_share::Manager::new_with_autostart(backend.data.clone(), false);
         backend.overlay_config =
             Mutex::new(raesir_backend::overlay::config::OverlayConfig::load(&backend.data));
         let path = dir.join("library.json");

@@ -13,7 +13,7 @@ use crate::{
         CardDonutSlice, CardTheme, ShareCardInput, extract_rgba, save_styled_share_card,
     },
     theme,
-    views::text_button_base,
+    views::{text_button_base, secondary_button},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{
@@ -650,11 +650,7 @@ fn steam_error_stage(year: i32, error: &SteamReplayError, cx: &mut Context<Launc
                 })
                 .when(show_retry, |d| {
                     d.child(
-                        text_button_base("sr-err-retry", "Retry")
-                            .rounded_full()
-                            .bg(rgba(0xffffff18))
-                            .text_color(rgb(theme::TEXT_HI))
-                            .hover(|s| s.bg(rgba(0xffffff2c)))
+                        secondary_button("sr-err-retry", "Retry")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open_steam_replay(year, true, cx);
                             })),

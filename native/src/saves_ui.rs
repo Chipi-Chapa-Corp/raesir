@@ -1,6 +1,6 @@
 use crate::{
     Launcher,
-    views::{dialog_actions, modal, text_button},
+    views::{secondary_button, primary_button, dialog_actions, modal, text_button},
 };
 use gpui::{prelude::*, *};
 use raesir_backend::{
@@ -347,8 +347,7 @@ impl Launcher {
                                         ),
                                 )
                                 .child(
-                                    text_button(("restore-save", idx), "Restore")
-                                        .bg(rgba(0xffffff14))
+                                    secondary_button(("restore-save", idx), "Restore")
                                         .when(!busy, |d| {
                                             d.on_click(cx.listener(move |this, _, _, cx| {
                                                 this.run_game_save_restore(snap_name.clone(), cx);
@@ -371,11 +370,10 @@ impl Launcher {
                 })
                 .child(
                     dialog_actions().child(
-                        text_button(
+                        primary_button(
                             "backup-saves-now",
                             if busy { "Working…" } else { "Back up now" },
                         )
-                        .bg(rgba(0xffffff24))
                         .when(!busy, |d| {
                             d.on_click(cx.listener(|this, _, _, cx| {
                                 this.run_game_save_backup_now(cx);

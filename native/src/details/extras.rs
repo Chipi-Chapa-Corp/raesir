@@ -1,11 +1,10 @@
 use super::*;
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
 use raesir_backend::{
-    details::{CommunityItem, CriticScore, Details, DlcItem, NewsItem, OpenCritic},
-    game_props::{GameCapture, GameNotes, GameProperties, format_bytes},
+    details::{CommunityItem, Details, DlcItem, NewsItem},
+    game_props::{GameCapture, GameNotes, GameProperties},
     hardware::{FitVerdict, PerformanceFit},
-    pcgamingwiki::PcgwSummary,
-    sync::{COMPLETION_STATUSES, TIER_GRADES, merge::PersonalGame},
+    sync::merge::PersonalGame,
 };
 use std::path::PathBuf;
 
@@ -33,8 +32,9 @@ pub(super) struct ExtrasState {
     pub note_editing: bool,
     pub note_input: Entity<EditableTextState>,
     pub note_status: Option<String>,
-    pub pcgw: Option<PcgwSummary>,
     pub personal: PersonalGame,
+    pub personal_open: bool,
+    pub menu_bounds: Rc<Cell<Bounds<Pixels>>>,
     pub adding_collection: bool,
     pub collection_input: Entity<EditableTextState>,
     pub load_task: Option<Task<()>>,
@@ -57,8 +57,9 @@ impl ExtrasState {
             note_editing: false,
             note_input: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
             note_status: None,
-            pcgw: None,
             personal: PersonalGame::default(),
+            personal_open: false,
+            menu_bounds: Rc::default(),
             adding_collection: false,
             collection_input: cx.new(|cx| EditableTextState::new(StringStorage::default(), cx)),
             load_task: None,
@@ -91,39 +92,20 @@ pub(super) fn format_last_played(timestamp: u64) -> String {
     let now = raesir_backend::util::unix_now();
     let elapsed = now.saturating_sub(timestamp);
     if elapsed < 3600 {
-        "Last played just now".into()
+        "Just now".into()
     } else if elapsed < 86_400 {
         let hours = elapsed / 3600;
-        format!("Last played {hours}h ago")
-    } else if elapsed < 86_400 * 14 {
+        format!("{hours}h ago")
+    } else if elapsed < 86_400 * 60 {
         let days = elapsed / 86_400;
-        format!("Last played {days}d ago")
+        format!("{days}d ago")
+    } else if elapsed < 86_400 * 730 {
+        let months = elapsed / (86_400 * 30);
+        format!("{months}mo ago")
     } else {
-        let date = raesir_backend::details::display_date(&timestamp.to_string());
-        if date.is_empty() {
-            String::new()
-        } else {
-            format!("Last played {date}")
-        }
+        let years = elapsed / (86_400 * 365);
+        format!("{years}y ago")
     }
-}
-
-fn primary_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(rems(0.45))
-        .h(rems(2.8))
-        .px(rems(1.1))
-        .rounded_full()
-        .cursor_pointer()
-        .font_weight(FontWeight::SEMIBOLD)
-        .bg(rgba(0xdcece4f2))
-        .text_color(rgb(0x181c1a))
-        .hover(|s| s.bg(rgba(0xf0f8f3ff)))
-        .child(label)
 }
 
 fn styled_input(
@@ -179,13 +161,12 @@ impl DetailsPage {
         let backend = self.backend.clone();
         let game = self.game.clone();
         self.extras.load_task = Some(cx.spawn(async move |this, cx| {
-            let (properties, notes, captures, pcgw, personal) = cx
+            let (properties, notes, captures, personal) = cx
                 .background_executor()
                 .spawn(async move {
                     let properties = backend.game_properties(&game);
                     let notes = backend.game_notes(&game);
                     let captures = backend.game_captures(&game);
-                    let pcgw = backend.pcgamingwiki_summary(&game).ok().flatten();
                     let personal = backend
                         .personal_games()
                         .remove(&game.key)
@@ -195,7 +176,7 @@ impl DetailsPage {
                             title: game.title.clone(),
                             ..Default::default()
                         });
-                    (properties, notes, captures, pcgw, personal)
+                    (properties, notes, captures, personal)
                 })
                 .await;
             this.update(cx, |this, cx| {
@@ -208,13 +189,17 @@ impl DetailsPage {
                 this.extras.properties = Some(properties);
                 this.extras.notes = Some(notes);
                 this.extras.captures = captures;
-                this.extras.pcgw = pcgw;
                 this.extras.personal = personal;
                 this.request_capture_thumbs(cx);
                 cx.notify();
             })
             .ok();
         }));
+    }
+
+    pub(crate) fn set_personal(&mut self, personal: PersonalGame, cx: &mut Context<Self>) {
+        self.extras.personal = personal;
+        cx.notify();
     }
 
     pub(super) fn mutate_personal(
@@ -247,235 +232,6 @@ impl DetailsPage {
             }
         })
         .detach();
-    }
-
-    pub(super) fn personal_library_panel(&self, cx: &mut Context<Self>) -> Div {
-        let pg = &self.extras.personal;
-        let fav = pg.favourite;
-        let hidden = pg.hidden;
-        let cur_status = pg.status.clone();
-        let cur_tier = pg.tier.clone();
-        let tags: Vec<String> = pg.tags.iter().cloned().collect();
-        let adding_col = self.extras.adding_collection;
-
-        panel()
-            .gap(rems(0.7))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(rems(0.5))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rems(0.4))
-                            .child(
-                                crate::views::choice_chip(
-                                    "details-fav-toggle",
-                                    if fav { "★ Favorite" } else { "☆ Favorite" },
-                                    fav,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mutate_personal(move |p| p.favourite = !fav, cx);
-                                })),
-                            )
-                            .children(COMPLETION_STATUSES.iter().enumerate().map(
-                                |(i, &(key, label))| {
-                                    let active = cur_status.as_deref() == Some(key);
-                                    crate::views::choice_chip(("details-status", i), label, active)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.mutate_personal(
-                                                move |p| {
-                                                    p.status = if active {
-                                                        None
-                                                    } else {
-                                                        Some(key.into())
-                                                    };
-                                                },
-                                                cx,
-                                            );
-                                        }))
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(rems(0.35))
-                            .children(TIER_GRADES.iter().enumerate().map(|(i, &grade)| {
-                                let active = cur_tier.as_deref() == Some(grade);
-                                crate::views::choice_chip(("details-tier", i), grade, active)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.mutate_personal(
-                                            move |p| {
-                                                p.tier = if active {
-                                                    None
-                                                } else {
-                                                    Some(grade.into())
-                                                };
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                            }))
-                            .child(
-                                crate::views::choice_chip(
-                                    "details-hide-toggle",
-                                    if hidden { "Hidden" } else { "Hide" },
-                                    hidden,
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.mutate_personal(move |p| p.hidden = !hidden, cx);
-                                })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(rems(0.4))
-                    .child(muted("Collections:"))
-                    .children(tags.into_iter().enumerate().map(|(i, tag)| {
-                        let tag_rm = tag.clone();
-                        crate::views::choice_chip(("details-tag", i), format!("{tag} ×"), true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let t = tag_rm.clone();
-                                this.mutate_personal(
-                                    move |p| {
-                                        p.tags.remove(&t);
-                                    },
-                                    cx,
-                                );
-                            }))
-                    }))
-                    .when(!adding_col, |d| {
-                        d.child(
-                            crate::views::choice_chip("details-add-col-open", "+ Collection", false)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.extras.adding_collection = true;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(adding_col, |d| {
-                        d.child(
-                            div()
-                                .w(rems(14.))
-                                .child(styled_input(
-                                    "details-col-input",
-                                    &self.extras.collection_input,
-                                    "Collection name…",
-                                )),
-                        )
-                        .child(
-                            primary_button("details-col-save", "Add").on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    let name = this
-                                        .extras
-                                        .collection_input
-                                        .read(cx)
-                                        .as_str()
-                                        .trim()
-                                        .to_owned();
-                                    this.extras.adding_collection = false;
-                                    this.extras
-                                        .collection_input
-                                        .update(cx, |s, cx| s.emplace("", cx));
-                                    if !name.is_empty() {
-                                        this.mutate_personal(
-                                            move |p| {
-                                                p.tags.insert(name);
-                                            },
-                                            cx,
-                                        );
-                                    }
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(text_button("details-col-cancel", "Cancel").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.extras.adding_collection = false;
-                                cx.notify();
-                            }),
-                        ))
-                    }),
-            )
-    }
-
-    pub(super) fn pcgamingwiki_panel(&self, cx: &mut Context<Self>) -> Div {
-        let summary = self.extras.pcgw.as_ref();
-        let url = summary
-            .map(|s| s.url.clone())
-            .unwrap_or_else(|| raesir_backend::pcgamingwiki::direct_search_url(&self.game.title));
-        let mut chips: Vec<(&'static str, String)> = Vec::new();
-        if let Some(s) = summary {
-            if let Some(v) = &s.ultrawide {
-                chips.push(("Ultrawide", v.clone()));
-            }
-            if let Some(v) = &s.hdr {
-                chips.push(("HDR", v.clone()));
-            }
-            if let Some(v) = &s.high_fps {
-                chips.push(("High FPS", v.clone()));
-            }
-            if let Some(v) = &s.borderless {
-                chips.push(("Borderless", v.clone()));
-            }
-            if let Some(v) = s.full_controller.as_ref().or(s.controller.as_ref()) {
-                chips.push(("Controller", v.clone()));
-            }
-        }
-        panel().child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(rems(0.65))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(rems(0.5))
-                        .child(heading("PCGamingWiki"))
-                        .children(chips.into_iter().map(|(label, val)| {
-                            let ok = val.eq_ignore_ascii_case("true")
-                                || val.eq_ignore_ascii_case("native");
-                            div()
-                                .px(rems(0.55))
-                                .py(rems(0.15))
-                                .rounded_full()
-                                .bg(if ok {
-                                    rgba(0x4ade8022)
-                                } else {
-                                    rgba(0xffffff14)
-                                })
-                                .text_color(if ok {
-                                    rgb(0x9ff4bc)
-                                } else {
-                                    rgb(0xdce6e1)
-                                })
-                                .child(format!("{label}: {val}"))
-                        })),
-                )
-                .child(
-                    text_button("open-pcgamingwiki", "Open fixes & tweaks").on_click(cx.listener(
-                        move |_, _, _, _| {
-                            let _ = raesir_backend::actions::open_url(&url);
-                        },
-                    )),
-                ),
-        )
     }
 
     fn request_capture_thumbs(&mut self, cx: &mut Context<Self>) {
@@ -516,7 +272,7 @@ impl DetailsPage {
         self.extras.specs_open || self.extras.active_capture.is_some() || self.live_stats.open
     }
 
-    pub(super) fn show_notes_and_captures(&self) -> bool {
+    pub(crate) fn show_notes_and_captures(&self) -> bool {
         if self.mod_context.is_some() {
             return false;
         }
@@ -575,130 +331,43 @@ impl DetailsPage {
         cx.notify();
     }
 
-    pub(super) fn install_fact_line(&self) -> Option<String> {
-        let props = self.extras.properties.as_ref()?;
-        let mut parts = Vec::new();
-        if let Some(bytes) = props.size_bytes {
-            parts.push(format_bytes(bytes));
-        }
-        if let Some(build) = &props.build_id {
-            parts.push(format!("Build {build}"));
-        }
-        (!parts.is_empty()).then(|| format!("Installed: {}", parts.join(" · ")))
-    }
-
-    pub(super) fn metacritic_bubble(&self, mc: &CriticScore) -> Stateful<Div> {
-        let url = mc.url.clone();
-        let score = mc.score;
-        let tip = format!("Metacritic {score}/100");
-        bubble()
-            .id("details-metacritic")
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(score.to_string()))
-            .child(muted("Metacritic"))
-            .when_some(url, |d, url| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-            })
-            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
-    }
-
-    pub(super) fn opencritic_bubble(&self, oc: &OpenCritic) -> Stateful<Div> {
-        let url = oc.url.clone();
-        let score = oc.score;
-        let label = if oc.tier.is_empty() {
-            "OpenCritic".to_owned()
-        } else {
-            oc.tier.clone()
-        };
-        let tip = match oc.percent_recommended {
-            Some(pct) => format!("OpenCritic {score}/100 · {pct}% of critics recommend"),
-            None => format!("OpenCritic {score}/100"),
-        };
-        bubble()
-            .id("details-opencritic")
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(score.to_string()))
-            .child(muted(label))
-            .when_some(url, |d, url| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
-                    .on_click(move |_, _, cx| cx.open_url(&url))
-            })
-            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
-    }
-
-    pub(super) fn online_players_bubble(
-        &self,
-        count: u64,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let label = format!("{} online", compact_count(count));
-        let clickable = self.resolved_steam_appid().is_some();
-        let tip = if clickable {
-            format!("{count} in game on Steam · click for charts")
-        } else {
-            format!("{count} players currently in game on Steam")
-        };
-        bubble()
-            .id("details-online-players")
-            .child(icon("eye"))
-            .child(label)
-            .when(clickable, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_online_stats(window, cx);
-                    }))
-            })
-            .tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into())
-    }
-
-    pub(super) fn genre_bubble(&self, data: &Details) -> Option<Stateful<Div>> {
-        let (labels, extra_tags) = genre_pill_content(data);
-        if labels.is_empty() {
-            return None;
-        }
-        let pill = bubble().id("details-genres").child(labels.join(" · "));
-        if extra_tags.is_empty() {
-            Some(pill)
-        } else {
-            let tip = extra_tags.join(" · ");
-            Some(pill.tooltip(move |_, cx| cx.new(|_| Tooltip(tip.clone())).into()))
-        }
-    }
-
     pub(super) fn about_metadata(&self, data: &Details) -> Option<Div> {
         let features = concise_features(data);
-        if features.is_empty() && data.disclosures.is_empty() {
+        let tags = genres_and_tags(data).1;
+        let show_tags = self.about_expanded && !tags.is_empty();
+        if features.is_empty() && data.disclosures.is_empty() && !show_tags {
             return None;
         }
-        let mut block = div().flex().flex_col().gap(rems(0.6));
-        if !features.is_empty() {
-            block = block.child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(rems(0.45))
-                    .children(features.into_iter().map(feature_pill)),
-            );
-        }
-        for disc in &data.disclosures {
-            block = block.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(rems(0.45))
-                    .text_color(rgb(0xe6c58d))
-                    .whitespace_normal()
-                    .child(icon("age").text_color(rgb(0xe6c58d)))
-                    .child(format!("{}: {}", disc.kind, disc.text)),
-            );
-        }
-        Some(block)
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.6))
+                .when(show_tags, |d| d.child(muted(tags.join(" · "))))
+                .when(!features.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(rems(0.45))
+                            .children(features.into_iter().map(feature_pill)),
+                    )
+                })
+                .children(data.disclosures.iter().map(|disc| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.45))
+                        .text_color(rgb(0xe6c58d))
+                        .whitespace_normal()
+                        .child(icon("age").text_color(rgb(0xe6c58d)))
+                        .child(format!("{}: {}", disc.kind, disc.text))
+                })),
+        )
     }
 
     pub(super) fn about_footer_actions(&self, data: &Details, cx: &mut Context<Self>) -> Div {
-        let mut row = div()
+        let row = div()
             .flex()
             .flex_wrap()
             .items_center()
@@ -723,10 +392,20 @@ impl DetailsPage {
                 })),
             );
 
-        let mut right = div().flex().flex_wrap().items_center().gap(rems(0.5));
-        let mut has_right = false;
+        let wiki = raesir_backend::pcgamingwiki::page_url(&self.game);
+        let mut right = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rems(0.5))
+            .when(self.mod_context.is_none(), |d| {
+                d.child(
+                    text_button("details-pcgamingwiki", "PCGamingWiki")
+                        .child(icon("external"))
+                        .on_click(move |_, _, cx| open_link(&wiki, cx)),
+                )
+            });
         if !data.languages.is_empty() {
-            has_right = true;
             let count = data.languages.len();
             let label = if count == 1 {
                 "1 language".to_owned()
@@ -735,11 +414,11 @@ impl DetailsPage {
             };
             right = right.child(
                 text_button("details-languages-btn", label)
+                    .child(icon("languages"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_specs(window, cx))),
             );
         }
         if !data.accessibility.is_empty() {
-            has_right = true;
             let count = data.accessibility.len();
             let label = if count == 1 {
                 "1 accessibility feature".to_owned()
@@ -748,13 +427,11 @@ impl DetailsPage {
             };
             right = right.child(
                 text_button("details-accessibility-btn", label)
+                    .child(icon("accessibility"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_specs(window, cx))),
             );
         }
-        if has_right {
-            row = row.child(right);
-        }
-        row
+        row.child(right)
     }
 
     pub(super) fn pc_fit_header(&self, fit: Option<&PerformanceFit>) -> Div {
@@ -783,6 +460,12 @@ impl DetailsPage {
             })
     }
 
+    pub(crate) fn edit_note(&mut self, cx: &mut Context<Self>) {
+        self.extras.note_editing = true;
+        self.extras.note_status = None;
+        cx.notify();
+    }
+
     pub(super) fn notes_and_captures_panel(&self, compact: bool, cx: &mut Context<Self>) -> Div {
         let notes = self.extras.notes.as_ref();
         let has_local = notes.is_some_and(|n| !n.local_text.is_empty());
@@ -803,11 +486,7 @@ impl DetailsPage {
                             if has_local { "Edit" } else { "Add note" },
                         )
                         .child(icon("edit"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.extras.note_editing = true;
-                            this.extras.note_status = None;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_note(cx))),
                     )
                 }),
         );
@@ -1361,7 +1040,7 @@ fn concise_features(data: &Details) -> Vec<String> {
         .collect()
 }
 
-fn genre_pill_content(data: &Details) -> (Vec<String>, Vec<String>) {
+pub(super) fn genres_and_tags(data: &Details) -> (Vec<String>, Vec<String>) {
     let mut all_tags = Vec::new();
     for tag in data.tags.iter().chain(data.poll_tags.iter()) {
         let norm = normalize_label(tag);
@@ -1386,7 +1065,7 @@ fn genre_pill_content(data: &Details) -> (Vec<String>, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{concise_features, genre_pill_content};
+    use super::{concise_features, genres_and_tags};
     use raesir_backend::details::Details;
 
     #[test]
@@ -1414,7 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn genre_pill_deduplicates_tags_into_tooltip_or_fallback() {
+    fn genres_and_tags_never_repeat_each_other() {
         let mut with_genres = Details::default();
         with_genres.genres = vec!["Action".into(), "RPG".into()];
         with_genres.tags = vec![
@@ -1422,7 +1101,7 @@ mod tests {
             "Open World Survival Craft".into(),
             "Survival".into(),
         ];
-        let (labels, extra) = genre_pill_content(&with_genres);
+        let (labels, extra) = genres_and_tags(&with_genres);
         assert_eq!(labels, vec!["Action", "RPG"]);
         assert_eq!(extra, vec!["Open World Survival Craft", "Survival"]);
 
@@ -1434,7 +1113,7 @@ mod tests {
             "Co-op".into(),
             "Base Building".into(),
         ];
-        let (labels, extra) = genre_pill_content(&tags_only);
+        let (labels, extra) = genres_and_tags(&tags_only);
         assert_eq!(labels, vec!["Survival", "Crafting", "Open World", "Co-op"]);
         assert_eq!(extra, vec!["Base Building"]);
     }

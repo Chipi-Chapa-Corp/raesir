@@ -32,6 +32,7 @@ mod friends_ui;
 mod game_activity;
 mod game_settings_ui;
 mod gamepad;
+mod lan_share_ui;
 mod launch_settings_ui;
 mod header;
 mod icons;
@@ -164,6 +165,9 @@ struct Launcher {
     sideload_modal: Option<sideload_ui::SideloadModal>,
     saves_modal: Option<saves_ui::SavesModalState>,
     sync_modal: Option<sync_ui::SyncModalState>,
+    lan_share_modal: Option<lan_share_ui::LanShareModalState>,
+    lan_share_pending: Vec<raesir_backend::lan_share::CommandJob>,
+    lan_share_watch_task: Option<Task<()>>,
     storage_modal: Option<storage_ui::StorageModalState>,
     periodic_saves: HashMap<String, raesir_backend::saves::periodic::PeriodicBackups>,
     nexus_account: nexus_account::NexusAccount,
@@ -552,6 +556,9 @@ impl Launcher {
             sideload_modal: None,
             saves_modal: None,
             sync_modal: None,
+            lan_share_modal: None,
+            lan_share_pending: Vec::new(),
+            lan_share_watch_task: None,
             storage_modal: None,
             periodic_saves: HashMap::new(),
             nexus_account: Default::default(),
@@ -700,6 +707,8 @@ impl Launcher {
             || self.sideload_modal.is_some()
             || self.saves_modal.is_some()
             || self.sync_modal.is_some()
+            || self.lan_share_modal.is_some()
+            || !self.lan_share_pending.is_empty()
             || self.storage_modal.is_some()
             || self.tierlist.is_some()
             || self.downloads_open
@@ -1137,7 +1146,10 @@ impl Launcher {
         if self.console_mode {
             self.desktop_pad.show();
             self.deck.shelf = console::deck_mode::DeckShelf::Home;
-            self.start_deck_status_polling(cx);
+            if self.backend.lan_share_status().running {
+            self.ensure_lan_share_approval_watcher(cx);
+        }
+        self.start_deck_status_polling(cx);
         } else {
             self.osk = None;
             self.pad_search_open = false;
@@ -1292,7 +1304,10 @@ impl Launcher {
                     self.console_mode = true;
                     self.deck.shelf = console::deck_mode::DeckShelf::Home;
                     self.desktop_pad.show();
-                    self.start_deck_status_polling(cx);
+                    if self.backend.lan_share_status().running {
+            self.ensure_lan_share_approval_watcher(cx);
+        }
+        self.start_deck_status_polling(cx);
                 }
                 cx.notify();
             }
@@ -1315,6 +1330,14 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.lan_share_pending.is_empty() {
+            match pad {
+                gamepad::Pad::A => self.approve_next_lan_command(cx),
+                gamepad::Pad::B => self.deny_next_lan_command(cx),
+                _ => {}
+            }
+            return;
+        }
         if let Some(osk) = self.osk.as_mut() {
             let action = osk.on_pad(pad);
             self.apply_osk_action(action, window, cx);
@@ -1389,17 +1412,22 @@ impl Launcher {
                 details::DetailsPadOutcome::OpenMods(key) => {
                     self.open_mods(&key, window, cx);
                 }
-                details::DetailsPadOutcome::OpenGameSettings(key) => {
-                    self.open_game_settings(&key, window, cx);
+                details::DetailsPadOutcome::OpenMenu(key, origin) => {
+                    self.open_game_menu(key, origin, cx);
+                    self.desktop_pad.enter_game_menu();
                 }
                 details::DetailsPadOutcome::Action(key, kind) => match kind {
-                    "mods" => self.open_mods(&key, window, cx),
                     "download" => {
                         if !self.primary_download_action(&key, cx) {
                             self.action(key, "install", cx);
                         }
                     }
-                    other => self.action(key, other, cx),
+                    other => {
+                        self.run_game_menu_action(key, other, window, cx);
+                        if self.confirm.is_some() {
+                            self.desktop_pad.enter_confirm();
+                        }
+                    }
                 },
             }
             return;
@@ -2216,8 +2244,7 @@ impl Launcher {
         .on_mouse_down(
             MouseButton::Right,
             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                this.game_menu = Some((menu_key.to_string(), event.position));
-                cx.notify();
+                this.open_game_menu(menu_key.to_string(), event.position, cx);
             }),
         )
     }
@@ -2433,6 +2460,8 @@ impl Render for Launcher {
             || self.sideload_modal.is_some()
             || self.saves_modal.is_some()
             || self.sync_modal.is_some()
+            || self.lan_share_modal.is_some()
+            || !self.lan_share_pending.is_empty()
             || self.storage_modal.is_some()
             || self.tierlist.is_some()
             || self.downloads_open
@@ -2463,46 +2492,11 @@ impl Render for Launcher {
                     && !(this.starting && this.games.is_empty())
                 {
                     if row == 1 {
-                        let all_sel = !this.visible.is_empty()
-                            && this.selected_keys.len() == this.visible.len();
                         return div()
                             .w_full()
                             .px(rems(1.5))
                             .pb(rems(0.4))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(0.75))
-                                    .px(rems(0.85))
-                                    .py(rems(0.35))
-                                    .text_color(rgb(theme::TEXT_DIM))
-                                    .child(
-                                        div()
-                                            .id("list-select-all")
-                                            .size(rems(1.65))
-                                            .flex_none()
-                                            .rounded(rems(0.4))
-                                            .border_1()
-                                            .border_color(rgba(0xffffff40))
-                                            .cursor_pointer()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(all_sel, |d| {
-                                                d.child(icon("check").size(rems(1.0)))
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.select_all_visible(cx);
-                                            })),
-                                    )
-                                    .child(div().w(rems(2.3)).flex_none())
-                                    .child(div().flex_1().min_w_0().child("Game"))
-                                    .child(div().w(rems(5.)).flex_none().text_right().child("Played"))
-                                    .child(div().w(rems(4.8)).flex_none().text_right().child("HLTB"))
-                                    .child(div().w(rems(2.2)).flex_none())
-                                    .child(div().w(rems(7.2)).flex_none()),
-                            )
+                            .child(this.list_header(cx))
                             .into_any_element();
                     }
                     let Some(&idx) = this.visible.get(row - 2) else {
@@ -2513,7 +2507,6 @@ impl Render for Launcher {
                     return div()
                         .w_full()
                         .px(rems(1.5))
-                        .pb(rems(0.35))
                         .child(this.render_list_row(idx, cx))
                         .into_any_element();
                 }
@@ -2723,6 +2716,11 @@ impl Render for Launcher {
                     cx.stop_propagation();
                     return;
                 }
+                if this.lan_share_modal.is_some() {
+                    this.close_lan_share_modal(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.storage_modal.is_some() {
                     this.close_storage_modal(cx);
                     cx.stop_propagation();
@@ -2752,14 +2750,13 @@ impl Render for Launcher {
                     cx.notify();
                     return;
                 }
-                if this.dismiss_details(window, cx) {
+                if this.game_menu.take().is_some() || this.dismiss_details(window, cx) {
                     cx.stop_propagation();
                     cx.notify();
                     return;
                 }
                 this.search.update(cx, |search, cx| search.emplace("", cx));
                 this.menu = false;
-                this.game_menu = None;
                 window.focus(&this.focus, cx);
                 cx.notify();
             }))
@@ -2976,8 +2973,18 @@ impl Render for Launcher {
                         cx.stop_propagation();
                         return;
                     }
+                    if this.lan_share_modal.is_some() {
+                        this.close_lan_share_modal(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
                     if this.storage_modal.is_some() {
                         this.close_storage_modal(cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.providers_open {
+                        this.close_providers(cx);
                         cx.stop_propagation();
                         return;
                     }
@@ -3006,14 +3013,13 @@ impl Render for Launcher {
                         cx.notify();
                         return;
                     }
-                    if this.dismiss_details(window, cx) {
+                    if this.game_menu.take().is_some() || this.dismiss_details(window, cx) {
                         cx.stop_propagation();
                         cx.notify();
                         return;
                     }
                     this.search.update(cx, |search, cx| search.emplace("", cx));
                     this.menu = false;
-                    this.game_menu = None;
                     window.focus(&this.focus, cx);
                     cx.notify();
                 }
@@ -3190,6 +3196,12 @@ impl Render for Launcher {
             .when(self.sync_modal.is_some(), |d| {
                 d.child(self.sync_modal_view(cx))
             })
+            .when(self.lan_share_modal.is_some(), |d| {
+                d.child(self.lan_share_modal_view(cx))
+            })
+            .when(!self.lan_share_pending.is_empty(), |d| {
+                d.child(self.render_lan_share_approval_overlay(cx))
+            })
             .when(self.storage_modal.is_some(), |d| {
                 d.child(self.storage_modal_view(cx))
             })
@@ -3200,7 +3212,7 @@ impl Render for Launcher {
             .when(self.friends_panel.open, |d| {
                 d.child(self.render_friends_panel(window, cx))
             })
-            .when(self.game_menu.is_some(), |d| d.child(self.game_actions(cx)))
+            .children(self.game_actions(cx))
             .when(self.confirm.is_some(), |d| {
                 d.child(self.confirm_uninstall(cx))
             })

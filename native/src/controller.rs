@@ -376,7 +376,7 @@ impl Launcher {
         }
     }
 
-    fn start_refresh(&mut self, full: bool, cx: &mut Context<Self>) {
+    pub(crate) fn start_refresh(&mut self, full: bool, cx: &mut Context<Self>) {
         if self.syncing || self.closing {
             return;
         }

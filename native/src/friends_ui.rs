@@ -2,7 +2,7 @@ use crate::{
     Launcher,
     icons::icon,
     theme,
-    views::input_container,
+    views::{input_container, secondary_button},
 };
 use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
@@ -158,26 +158,6 @@ fn primary_join_button(id: impl Into<ElementId>, label: &'static str) -> Statefu
         .gap(rems(0.4))
         .hover(|s| s.bg(rgb(0xffffff)))
         .child(icon("play").size(rems(1.0)).text_color(rgb(0x1a1c1e)))
-        .child(label)
-}
-
-fn secondary_pill_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex_none()
-        .h(rems(2.35))
-        .px(rems(0.95))
-        .rounded_full()
-        .bg(rgba(theme::INK_ELEVATED))
-        .text_color(rgb(theme::TEXT_HI))
-        .text_size(rems(TEXT_META))
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(rems(0.35))
-        .hover(|s| s.bg(rgba(0xffffff26)))
         .child(label)
 }
 
@@ -1149,7 +1129,7 @@ impl Launcher {
             )
             .when(joinable, |d| {
                 d.child(
-                    secondary_pill_button(("join-friend", fid as usize), "Join").on_click(
+                    secondary_button(("join-friend", fid as usize), "Join").on_click(
                         cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.join_steam_friend(fid, cx);
@@ -1167,7 +1147,7 @@ impl Launcher {
                     .unwrap_or_else(|| "your game".into());
                 d.child(
                     crate::header::button_tooltip(
-                        secondary_pill_button(("invite-friend", fid as usize), "Invite"),
+                        secondary_button(("invite-friend", fid as usize), "Invite"),
                         format!("Invite to {my_game}"),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1282,7 +1262,7 @@ impl Launcher {
                                     .unwrap_or_else(|| "your game".into());
                                 d.child(
                                     crate::header::button_tooltip(
-                                        secondary_pill_button("chat-invite-btn", "Invite")
+                                        secondary_button("chat-invite-btn", "Invite")
                                             .h(rems(2.05)),
                                         format!("Invite to {my_game}"),
                                     )
