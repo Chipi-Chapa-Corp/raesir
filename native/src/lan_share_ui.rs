@@ -113,7 +113,7 @@ impl Launcher {
         let queue_extra = self.lan_share_pending.len().saturating_sub(1);
         let family = self.gamepad_family;
         let is_root = job.as_root;
-        let cmd_text = job.command.clone();
+        let cmd_text = crate::details::wrap_long_words(&job.command);
         let title = match job.kind {
             JobKind::SshKey => "Allow SSH Access With This Key",
             JobKind::Command if is_root => "Approve Root Command",
@@ -223,7 +223,11 @@ impl Launcher {
                             )
                             .child(
                                 primary_button("lan-cmd-approve", "Approve")
-                                    .child(glyph_badge(family, Pad::A))
+                                    .child(
+                                        glyph_badge(family, Pad::A)
+                                            .bg(rgba(0x0000001f))
+                                            .text_color(rgb(theme::ON_PRIMARY)),
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.approve_next_lan_command(cx);
                                     })),

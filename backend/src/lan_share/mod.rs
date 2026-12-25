@@ -1149,6 +1149,8 @@ mod tests {
 
         let (_, job) = request_key(key);
         let id = job["id"].as_str().unwrap();
+        request_key(key);
+        assert_eq!(mgr.pending_commands()[0].id, id);
         assert!(mgr.approve_command(id));
         let finished = (0..40)
             .find_map(|_| {

@@ -140,6 +140,7 @@ impl JobStore {
     pub(super) fn pending(&self) -> Vec<CommandJob> {
         self.jobs
             .iter()
+            .rev()
             .filter(|j| j.state == CommandState::PendingApproval)
             .cloned()
             .collect()
