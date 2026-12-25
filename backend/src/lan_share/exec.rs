@@ -76,9 +76,17 @@ pub enum CommandState {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
+    Command,
+    SshKey,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CommandJob {
     pub id: String,
+    pub kind: JobKind,
     pub command: String,
     pub as_root: bool,
     pub state: CommandState,
@@ -470,9 +478,24 @@ pub fn validate_ssh_public_key(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-pub fn authorize_ssh_key(raw_key: &str) -> Result<(bool, usize), String> {
-    let home = platform::home().ok_or("Could not determine home directory")?;
-    authorize_ssh_key_in(&home, raw_key)
+pub(super) fn run_ssh_key_job(jobs: &Mutex<JobStore>, job: CommandJob, home: Option<&Path>) {
+    let started = Instant::now();
+    let result = home
+        .ok_or_else(|| "Could not determine home directory".to_owned())
+        .and_then(|home| authorize_ssh_key_in(home, &job.command));
+    let (exit_code, stdout, error) = match result {
+        Ok((true, total)) => (Some(0), format!("SSH key authorized ({total} total)"), None),
+        Ok((false, total)) => (
+            Some(0),
+            format!("SSH key already authorized ({total} total)"),
+            None,
+        ),
+        Err(err) => (None, String::new(), Some(err)),
+    };
+    let elapsed = started.elapsed().as_millis() as u64;
+    jobs.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .finish(&job.id, exit_code, stdout, String::new(), error, elapsed);
 }
 
 pub fn authorize_ssh_key_in(home: &Path, raw_key: &str) -> Result<(bool, usize), String> {
@@ -516,9 +539,17 @@ pub fn authorize_ssh_key_in(home: &Path, raw_key: &str) -> Result<(bool, usize),
     Ok((!already_present, count_authorized_keys(home)))
 }
 
+pub(super) fn new_ssh_key_job(public_key: String) -> CommandJob {
+    CommandJob {
+        kind: JobKind::SshKey,
+        ..new_job(public_key, false, CommandState::PendingApproval, None)
+    }
+}
+
 pub(super) fn new_job(command: String, as_root: bool, state: CommandState, error: Option<String>) -> CommandJob {
     CommandJob {
         id: uuid::Uuid::new_v4().to_string(),
+        kind: JobKind::Command,
         command,
         as_root,
         state,

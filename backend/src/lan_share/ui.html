@@ -405,7 +405,7 @@ function renderCommands() {
     const labelMap = {
       pending_approval: "Waiting for Deck approval…",
       running: "Running…",
-      completed: `Exit ${job.exit_code ?? 0}${job.duration_ms != null ? " · " + job.duration_ms + "ms" : ""}`,
+      completed: job.kind === "ssh_key" ? "Added" : `Exit ${job.exit_code ?? 0}${job.duration_ms != null ? " · " + job.duration_ms + "ms" : ""}`,
       denied: "Denied on device",
       blocked: "Blocked (Userspace Only)",
       failed: "Failed",
@@ -422,6 +422,19 @@ function renderCommands() {
       row.appendChild(pre);
     }
     box.appendChild(row);
+  }
+}
+
+async function followJob(id, pin) {
+  for (;;) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const res = await fetch(`/api/exec/${encodeURIComponent(id)}`, {
+      headers: { "X-Raesir-Pin": pin },
+    });
+    const job = await res.json();
+    if (!res.ok) return job;
+    await fetchState();
+    if (job.state !== "pending_approval" && job.state !== "running") return job;
   }
 }
 
@@ -445,19 +458,7 @@ async function submitCommand(command, asRoot) {
   }
   await fetchState();
   if (data.id && (data.state === "pending_approval" || data.state === "running")) {
-    const poll = setInterval(async () => {
-      try {
-        const r = await fetch(`/api/exec/${encodeURIComponent(data.id)}`, {
-          headers: { "X-Raesir-Pin": pin },
-        });
-        if (!r.ok) { clearInterval(poll); return; }
-        const j = await r.json();
-        await fetchState();
-        if (j.state !== "pending_approval" && j.state !== "running") {
-          clearInterval(poll);
-        }
-      } catch { clearInterval(poll); }
-    }, 500);
+    await followJob(data.id, pin);
   }
 }
 
@@ -489,11 +490,14 @@ $("ssh-key-form").onsubmit = async (e) => {
     body: JSON.stringify({ public_key: key }),
   });
   const data = await res.json();
-  $("ssh-msg").textContent = res.ok ? (data.message || "Authorized") : (data.error || "Failed");
-  if (res.ok) {
-    $("ssh-key-input").value = "";
-    fetchState();
+  if (!res.ok) {
+    $("ssh-msg").textContent = data.error;
+    return;
   }
+  $("ssh-key-input").value = "";
+  $("ssh-msg").textContent = "Approve the key on the device…";
+  const job = await followJob(data.id, pin);
+  $("ssh-msg").textContent = job.error || job.stdout;
 };
 
 $("ssh-enable-btn").onclick = async () => {

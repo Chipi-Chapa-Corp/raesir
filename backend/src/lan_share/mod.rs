@@ -1,7 +1,7 @@
 pub mod exec;
 pub mod server;
 
-pub use exec::{CommandJob, CommandState, ExecMode, SshStatus};
+pub use exec::{CommandJob, CommandState, ExecMode, JobKind, SshStatus};
 use crate::{emulation, platform, storage};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -418,6 +418,7 @@ pub fn hostname() -> String {
 
 struct SharedInner {
     data_dir: PathBuf,
+    ssh_home: Option<PathBuf>,
     config: Mutex<LanShareConfig>,
     events: Mutex<Vec<TransferEvent>>,
     jobs: Mutex<exec::JobStore>,
@@ -511,6 +512,10 @@ impl Manager {
     }
 
     pub fn new_with_autostart(data_dir: PathBuf, allow_autostart: bool) -> Self {
+        Self::with_ssh_home(data_dir, platform::home(), allow_autostart)
+    }
+
+    fn with_ssh_home(data_dir: PathBuf, ssh_home: Option<PathBuf>, allow_autostart: bool) -> Self {
         let cfg_path = data_dir.join("lan_share.json");
         let mut config: LanShareConfig = fs::read_to_string(&cfg_path)
             .ok()
@@ -526,6 +531,7 @@ impl Manager {
         let manager = Self {
             inner: Arc::new(SharedInner {
                 data_dir,
+                ssh_home,
                 config: Mutex::new(config),
                 events: Mutex::new(Vec::new()),
                 jobs: Mutex::new(exec::JobStore::default()),
@@ -740,7 +746,7 @@ impl Manager {
             return false;
         };
         self.inner.record_event(
-            TransferKind::Command,
+            job_event_kind(&job),
             format!(
                 "Approved {}{}",
                 if job.as_root { "[ROOT] " } else { "" },
@@ -755,7 +761,12 @@ impl Manager {
         let _ = thread::Builder::new()
             .name("raesir-lan-exec".into())
             .spawn(move || {
-                exec::run_job_sync(&inner.jobs, job, pw, &cwd);
+                match job.kind {
+                    JobKind::Command => exec::run_job_sync(&inner.jobs, job, pw, &cwd),
+                    JobKind::SshKey => {
+                        exec::run_ssh_key_job(&inner.jobs, job, inner.ssh_home.as_deref());
+                    }
+                }
                 inner.revision.fetch_add(1, Ordering::Relaxed);
             });
         true
@@ -769,10 +780,8 @@ impl Manager {
             .unwrap_or_else(|e| e.into_inner())
             .deny(id);
         if let Some(job) = denied {
-            self.inner.record_event(
-                TransferKind::Command,
-                format!("Denied: {}", job.command),
-            );
+            self.inner
+                .record_event(job_event_kind(&job), format!("Denied: {}", job.command));
             true
         } else {
             false
@@ -828,6 +837,13 @@ impl Manager {
             .clone();
         let root = resolve_target_dir(&cfg, ShareTarget::Share);
         list_entries(&root, Path::new("")).unwrap_or_default()
+    }
+}
+
+fn job_event_kind(job: &CommandJob) -> TransferKind {
+    match job.kind {
+        JobKind::Command => TransferKind::Command,
+        JobKind::SshKey => TransferKind::Ssh,
     }
 }
 
@@ -1089,6 +1105,63 @@ mod tests {
         let reopened = Manager::new_with_autostart(dir.path().to_path_buf(), true);
         assert!(!reopened.status().running);
         assert!(reopened.status().session_only);
+    }
+
+    #[test]
+    fn ssh_keys_are_added_only_after_approval_in_every_exec_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mgr = Manager::with_ssh_home(
+            dir.path().to_path_buf(),
+            Some(home.path().to_path_buf()),
+            false,
+        );
+        mgr.inner.config.lock().unwrap().port = 0;
+        let status = mgr.start().unwrap();
+        let authorized_keys = home.path().join(".ssh/authorized_keys");
+        let request_key = |key: &str| {
+            let body = serde_json::json!({ "public_key": key }).to_string();
+            let request = format!(
+                "POST /api/ssh/authorize-key HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Raesir-Pin: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                status.bound_port,
+                status.session_pin,
+                body.len()
+            );
+            let (code, _, response) = http_raw(status.bound_port, request.as_bytes());
+            let job: serde_json::Value = serde_json::from_slice(&response).unwrap();
+            (code, job)
+        };
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGDqy8WOF5bOKXpOLzsJUA62dSA787Y0QDdgQEp5zJsy pc";
+
+        assert_eq!(request_key("not a key").0, 400);
+        assert!(mgr.pending_commands().is_empty());
+
+        for mode in ExecMode::ALL {
+            mgr.set_exec_mode(mode).unwrap();
+            let (code, job) = request_key(key);
+            assert_eq!(code, 202);
+            assert_eq!(job["state"], "pending_approval");
+            assert_eq!(mgr.pending_commands()[0].kind, JobKind::SshKey);
+            assert!(mgr.deny_command(job["id"].as_str().unwrap()));
+            assert!(!mgr.approve_command(job["id"].as_str().unwrap()));
+            assert!(!authorized_keys.exists());
+        }
+
+        let (_, job) = request_key(key);
+        let id = job["id"].as_str().unwrap();
+        assert!(mgr.approve_command(id));
+        let finished = (0..40)
+            .find_map(|_| {
+                thread::sleep(std::time::Duration::from_millis(25));
+                let job = mgr.inner.jobs.lock().unwrap().get(id).unwrap();
+                (job.state != CommandState::Running).then_some(job)
+            })
+            .expect("key should be added after approval");
+        assert_eq!(finished.state, CommandState::Completed);
+        assert_eq!(
+            fs::read_to_string(&authorized_keys).unwrap().trim_end(),
+            key
+        );
     }
 
     #[test]

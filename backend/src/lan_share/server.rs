@@ -977,25 +977,19 @@ fn handle_ssh_authorize_key(
             return;
         }
     };
-    match exec::authorize_ssh_key(&req.public_key) {
-        Ok((added, total)) => {
-            let msg = if added {
-                format!("SSH key authorized ({total} total)")
-            } else {
-                format!("SSH key already authorized ({total} total)")
-            };
-            inner.record_event(TransferKind::Ssh, msg.clone());
-            let _ = write_json_response(
-                writer,
-                200,
-                &serde_json::json!({
-                    "ok": true,
-                    "added": added,
-                    "authorized_keys": total,
-                    "message": msg,
-                    "ssh": exec::read_ssh_status(),
-                }),
+    match exec::validate_ssh_public_key(&req.public_key) {
+        Ok(key) => {
+            let job = exec::new_ssh_key_job(key);
+            inner
+                .jobs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(job.clone(), None);
+            inner.record_event(
+                TransferKind::Ssh,
+                format!("Approval needed for SSH key {}", job.command),
             );
+            let _ = write_json_response(writer, 202, &job);
         }
         Err(err) => {
             let _ = write_json_response(writer, 400, &serde_json::json!({ "error": err }));

@@ -13,7 +13,7 @@ use gpui::{prelude::*, *};
 use gpui_ce_elements::editable_text::{EditableTextState, StringStorage, text_input};
 use raesir_backend::{
     downloads::format_bytes,
-    lan_share::{ExecMode, LanShareStatus, SharedFileEntry},
+    lan_share::{ExecMode, JobKind, LanShareStatus, SharedFileEntry},
 };
 use std::time::Duration;
 
@@ -76,7 +76,13 @@ impl Launcher {
         if let Some(state) = self.lan_share_modal.as_mut() {
             state.status = self.backend.lan_share_status();
         }
-        self.notice(format!("Approved: {}", job.command), cx);
+        self.notice(
+            match job.kind {
+                JobKind::Command => format!("Approved: {}", job.command),
+                JobKind::SshKey => "SSH key approved.".into(),
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -89,7 +95,14 @@ impl Launcher {
         if let Some(state) = self.lan_share_modal.as_mut() {
             state.status = self.backend.lan_share_status();
         }
-        self.notice("Remote command denied.".into(), cx);
+        self.notice(
+            match job.kind {
+                JobKind::Command => "Remote command denied.",
+                JobKind::SshKey => "SSH key denied.",
+            }
+            .into(),
+            cx,
+        );
         cx.notify();
     }
 
@@ -101,6 +114,11 @@ impl Launcher {
         let family = self.gamepad_family;
         let is_root = job.as_root;
         let cmd_text = job.command.clone();
+        let title = match job.kind {
+            JobKind::SshKey => "Allow SSH Access With This Key",
+            JobKind::Command if is_root => "Approve Root Command",
+            JobKind::Command => "Approve Remote Command",
+        };
 
         div()
             .id("lan-share-approval-scrim")
@@ -152,11 +170,7 @@ impl Launcher {
                                             .text_size(rems(1.25))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(theme::TEXT_HI))
-                                            .child(if is_root {
-                                                "Approve Root Command"
-                                            } else {
-                                                "Approve Remote Command"
-                                            }),
+                                            .child(title),
                                     ),
                             )
                             .when(is_root, |d| {
