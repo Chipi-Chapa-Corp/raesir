@@ -694,6 +694,119 @@ pub(crate) fn epic_cover(client: &Client, game: &LibraryGame) -> Result<String, 
     }
 }
 
+pub(crate) fn epic_hero_from_cms(data: &Value) -> (Option<String>, Option<String>) {
+    let hero = [
+        text(&data["hero"], "backgroundImageUrl"),
+        text(&data["hero"], "portraitBackgroundImageUrl"),
+        array(&data["carousel"], "items")
+            .first()
+            .map(|item| text(&item["image"], "src"))
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .find(|u| safe_url(u));
+    let logo = [
+        text(&data["hero"]["logoImage"], "src"),
+        text(&data["hero"], "logoImageUrl"),
+    ]
+    .into_iter()
+    .find(|u| safe_url(u));
+    (hero, logo)
+}
+
+pub(crate) fn epic_hero_from_offer(offer: &Value) -> (Option<String>, Option<String>) {
+    let images = array(offer, "keyImages");
+    let pick = |kinds: &[&str]| {
+        kinds.iter().find_map(|&kind| {
+            images.iter().find_map(|img| {
+                let url = text(img, "url");
+                (text(img, "type") == kind && safe_url(&url)).then_some(url)
+            })
+        })
+    };
+    let hero = pick(&[
+        "DieselGameBoxWide",
+        "OfferImageWide",
+        "DieselStoreFrontWide",
+        "featuredMedia",
+        "DieselGameBox",
+    ]);
+    let logo = pick(&["DieselGameBoxLogo", "ProductLogo"]);
+    (hero, logo)
+}
+
+pub(crate) fn epic_hero_assets(client: &Client, game: &LibraryGame) -> (Option<String>, Option<String>) {
+    match epic_product(client, game) {
+        Ok(EpicProduct::Cms { data, .. }) => epic_hero_from_cms(&data),
+        Ok(EpicProduct::Offer { offer, .. }) => epic_hero_from_offer(&offer),
+        Err(_) => (None, None),
+    }
+}
+
+pub(crate) fn gog_hero_assets(client: &Client, game: &LibraryGame) -> (Option<String>, Option<String>) {
+    let url = format!("https://api.gog.com/products/{}?expand=description", game.id);
+    let Ok(data) = get_json(client, &url) else {
+        return (None, None);
+    };
+    let fix = |raw: Option<&str>| {
+        raw.filter(|s| !s.is_empty()).map(|s| {
+            if let Some(rest) = s.strip_prefix("//") {
+                format!("https://{rest}")
+            } else {
+                s.to_owned()
+            }
+        })
+    };
+    let hero = fix(data["images"]["background"].as_str());
+    let logo = fix(data["images"]["logo2x"].as_str())
+        .or_else(|| fix(data["images"]["logo"].as_str()));
+    (hero, logo)
+}
+
+pub(crate) fn xbox_hero_from_catalog(value: &Value) -> (Option<String>, Option<String>) {
+    let Some(images) = value
+        .pointer("/Products/0/LocalizedProperties/0/Images")
+        .and_then(|v| v.as_array())
+    else {
+        return (None, None);
+    };
+    let pick = |purposes: &[&str]| {
+        purposes.iter().find_map(|&purpose| {
+            images.iter().find_map(|img| {
+                if img.get("ImagePurpose").and_then(|v| v.as_str()) != Some(purpose) {
+                    return None;
+                }
+                let uri = img.get("Uri").and_then(|v| v.as_str())?;
+                if uri.is_empty() {
+                    return None;
+                }
+                Some(if uri.starts_with("//") {
+                    format!("https:{uri}")
+                } else {
+                    uri.to_owned()
+                })
+            })
+        })
+    };
+    let hero = pick(&["SuperHeroArt", "TitledHeroArt", "BrandedKeyArt"]);
+    let logo = pick(&["Logo"]);
+    (hero, logo)
+}
+
+pub(crate) fn xbox_hero_assets(client: &Client, game: &LibraryGame) -> (Option<String>, Option<String>) {
+    if game.id.len() != 12 {
+        return (None, None);
+    }
+    let url = format!(
+        "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds={}&market=US&languages=en-US",
+        crate::catalog::encode(&game.id)
+    );
+    match get_json(client, &url) {
+        Ok(value) => xbox_hero_from_catalog(&value),
+        Err(_) => (None, None),
+    }
+}
+
 pub(super) fn epic(client: &Client, game: &LibraryGame, out: &mut Details) -> Result<(), String> {
     let namespace = match epic_product(client, game)? {
         EpicProduct::Cms {

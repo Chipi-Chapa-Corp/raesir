@@ -73,6 +73,17 @@ pub enum GlyphFamily {
 }
 
 impl GlyphFamily {
+    pub fn host_default() -> Self {
+        #[cfg(target_os = "linux")]
+        if let Ok(product) = std::fs::read_to_string("/sys/devices/virtual/dmi/id/product_name") {
+            let p = product.trim();
+            if p.eq_ignore_ascii_case("Jupiter") || p.eq_ignore_ascii_case("Galileo") {
+                return Self::SteamDeck;
+            }
+        }
+        Self::Xbox
+    }
+
     pub fn detect(name: &str, vendor_id: Option<u16>) -> Self {
         match vendor_id {
             Some(0x054c) => return Self::PlayStation,
@@ -127,6 +138,12 @@ impl GlyphFamily {
             (Self::PlayStation, Pad::RT) => "R2",
             (Self::PlayStation, Pad::Start) => "Options",
             (Self::PlayStation, Pad::Select) => "Share",
+            (Self::SteamDeck, Pad::LB) => "L1",
+            (Self::SteamDeck, Pad::RB) => "R1",
+            (Self::SteamDeck, Pad::LT) => "L2",
+            (Self::SteamDeck, Pad::RT) => "R2",
+            (Self::SteamDeck, Pad::Start) => "≡",
+            (Self::SteamDeck, Pad::Select) => "⋯",
             (Self::Nintendo, Pad::A) => "A",
             (Self::Nintendo, Pad::B) => "B",
             (Self::Nintendo, Pad::X) => "Y",
@@ -145,8 +162,8 @@ impl GlyphFamily {
             (_, Pad::RB) => "RB",
             (_, Pad::LT) => "LT",
             (_, Pad::RT) => "RT",
-            (_, Pad::Start) => "Menu",
-            (_, Pad::Select) => "View",
+            (_, Pad::Start) => "≡",
+            (_, Pad::Select) => "⋯",
             (_, Pad::Up) => "↑",
             (_, Pad::Down) => "↓",
             (_, Pad::Left) => "←",
@@ -425,6 +442,8 @@ pub fn pad_from_key(ks: &Keystroke) -> Option<Pad> {
         "y" | "/" => Pad::Y,
         "[" | "pageup" => Pad::LB,
         "]" | "pagedown" => Pad::RB,
+        "," => Pad::LT,
+        "." => Pad::RT,
         "m" | "tab" => Pad::Start,
         "v" => Pad::Select,
         _ => return None,
@@ -467,7 +486,12 @@ mod tests {
     #[test]
     fn glyph_labels_match_each_controller_family() {
         assert_eq!(GlyphFamily::Xbox.button_label(Pad::A), "A");
-        assert_eq!(GlyphFamily::Xbox.button_label(Pad::Start), "Menu");
+        assert_eq!(GlyphFamily::Xbox.button_label(Pad::Start), "≡");
+        assert_eq!(GlyphFamily::Xbox.button_label(Pad::Select), "⋯");
+        assert_eq!(GlyphFamily::SteamDeck.button_label(Pad::LB), "L1");
+        assert_eq!(GlyphFamily::SteamDeck.button_label(Pad::RT), "R2");
+        assert_eq!(GlyphFamily::SteamDeck.button_label(Pad::Start), "≡");
+        assert_eq!(GlyphFamily::SteamDeck.button_label(Pad::Select), "⋯");
         assert_eq!(GlyphFamily::PlayStation.button_label(Pad::A), "✕");
         assert_eq!(GlyphFamily::PlayStation.button_label(Pad::B), "○");
         assert_eq!(GlyphFamily::PlayStation.button_label(Pad::X), "□");

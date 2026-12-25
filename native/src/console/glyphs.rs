@@ -4,31 +4,110 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 
-pub const FOCUS_BORDER: u32 = 0xffffff55;
-pub const FOCUS_BG: u32 = 0xffffff28;
+pub const FOCUS_BORDER: u32 = 0xd88876e6;
+pub const FOCUS_BG: u32 = 0xd8887628;
 
 pub fn glyph_badge(family: GlyphFamily, pad: Pad) -> Div {
+    render_glyph(family, pad, false)
+}
+
+pub fn glyph_badge_compact(family: GlyphFamily, pad: Pad) -> Div {
+    render_glyph(family, pad, true)
+}
+
+fn render_glyph(family: GlyphFamily, pad: Pad, compact: bool) -> Div {
     let label = family.button_label(pad);
-    let (bg, fg) = match pad {
-        Pad::A => (rgba(0xdcece4f2), rgb(0x202020)),
-        Pad::B => (rgba(0xffffff26), rgb(0xf0f8f3)),
-        Pad::X | Pad::Y => (rgba(0xffffff22), rgb(0xf0f8f3)),
-        _ => (rgba(0xffffff1a), rgb(0xdbe8e1)),
-    };
-    let wide = label.chars().count() > 1;
-    div()
+    let bg = rgba(0xffffff20);
+    let fg = rgb(0xf0f8f3);
+    let border = rgba(0xffffff2c);
+    let text_sz = rems(crate::CARD_TITLE_FONT_SIZE);
+    let base = div()
         .flex()
         .items_center()
         .justify_center()
         .flex_none()
-        .h(rems(1.65))
-        .when(wide, |d| d.px(rems(0.45)).rounded(rems(0.45)))
-        .when(!wide, |d| d.w(rems(1.65)).rounded_full())
         .bg(bg)
         .text_color(fg)
-        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-        .font_weight(FontWeight::BOLD)
-        .child(label)
+        .text_size(text_sz)
+        .font_weight(FontWeight::BOLD);
+
+    let (h_sh, px_sh, h_face) = if compact {
+        (1.38, 0.42, 1.45)
+    } else {
+        (1.6, 0.55, 1.65)
+    };
+
+    match pad {
+        Pad::LB => base
+            .h(rems(h_sh))
+            .px(rems(px_sh))
+            .rounded_tl(rems(0.85))
+            .rounded_tr(rems(0.28))
+            .rounded_bl(rems(0.32))
+            .rounded_br(rems(0.32))
+            .border_1()
+            .border_color(border)
+            .child(label),
+        Pad::RB => base
+            .h(rems(h_sh))
+            .px(rems(px_sh))
+            .rounded_tl(rems(0.28))
+            .rounded_tr(rems(0.85))
+            .rounded_bl(rems(0.32))
+            .rounded_br(rems(0.32))
+            .border_1()
+            .border_color(border)
+            .child(label),
+        Pad::LT => base
+            .h(rems(h_sh))
+            .px(rems(px_sh))
+            .rounded_tl(rems(0.32))
+            .rounded_tr(rems(0.32))
+            .rounded_bl(rems(0.85))
+            .rounded_br(rems(0.28))
+            .border_1()
+            .border_color(border)
+            .child(label),
+        Pad::RT => base
+            .h(rems(h_sh))
+            .px(rems(px_sh))
+            .rounded_tl(rems(0.32))
+            .rounded_tr(rems(0.32))
+            .rounded_bl(rems(0.28))
+            .rounded_br(rems(0.85))
+            .border_1()
+            .border_color(border)
+            .child(label),
+        Pad::Start => base
+            .size(rems(h_face))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(0xffffff22))
+            .child(
+                crate::icons::icon("menu-lines")
+                    .size(rems(if compact { 0.85 } else { 0.95 }))
+                    .text_color(fg),
+            ),
+        Pad::Select => base
+            .size(rems(h_face))
+            .rounded_full()
+            .border_1()
+            .border_color(rgba(0xffffff22))
+            .child(
+                crate::icons::icon("achievement-more")
+                    .size(rems(if compact { 0.9 } else { 1.0 }))
+                    .text_color(fg),
+            ),
+        _ => {
+            let wide = label.chars().count() > 1;
+            base.h(rems(h_face))
+                .border_1()
+                .border_color(rgba(0xffffff22))
+                .when(wide, |d| d.px(rems(px_sh)).rounded(rems(0.45)))
+                .when(!wide, |d| d.w(rems(h_face)).rounded_full())
+                .child(label)
+        }
+    }
 }
 
 pub fn controls_pill(

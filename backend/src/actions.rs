@@ -32,6 +32,7 @@ pub fn perform(report: &Report, key: &str, kind: &str) -> Result<String, String>
         }
     }
     if kind == "launch" && matches!(action.target, ActionTarget::Command { .. }) {
+        crate::emulation::sync_controller_for_launch(&action.client);
         #[cfg(target_os = "linux")]
         match crate::runtime::prepare_proton_launch(&action.target)? {
             crate::runtime::PreparedLaunch::Direct(target) => launch_watched(&target)?,

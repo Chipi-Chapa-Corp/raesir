@@ -19,6 +19,12 @@ pub struct Artwork {
     pub title: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeroAssets {
+    pub hero: Option<String>,
+    pub logo: Option<String>,
+}
+
 fn stem(game: &LibraryGame) -> String {
     let mut hash = std::collections::hash_map::DefaultHasher::new();
     game.key.hash(&mut hash);
@@ -506,6 +512,296 @@ fn save(root: &Path, key: &str, bytes: &[u8], title: Option<String>) -> Result<A
     })
 }
 
+fn steam_appid_for_hero(game: &LibraryGame) -> Option<String> {
+    if let Some(appid) = game.metadata_steam_appid {
+        return Some(appid.to_string());
+    }
+    if game.store == "steam" && !game.id.is_empty() && game.id.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(game.id.clone());
+    }
+    None
+}
+
+fn scan_steam_hero_dir(dir: &Path, out: &mut HeroAssets) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if out.hero.is_none()
+            && matches!(
+                lower.as_str(),
+                "library_hero.jpg" | "library_hero.jpeg" | "library_hero.png" | "library_hero.webp"
+            )
+        {
+            out.hero = Some(path.to_string_lossy().into_owned());
+        } else if out.logo.is_none() && matches!(lower.as_str(), "logo.png" | "logo.webp") {
+            out.logo = Some(path.to_string_lossy().into_owned());
+        }
+    }
+    if out.hero.is_some() && out.logo.is_some() {
+        return;
+    }
+    for sub in subdirs {
+        let Ok(nested) = fs::read_dir(sub) else {
+            continue;
+        };
+        for entry in nested.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if out.hero.is_none()
+                && matches!(
+                    lower.as_str(),
+                    "library_hero.jpg"
+                        | "library_hero.jpeg"
+                        | "library_hero.png"
+                        | "library_hero.webp"
+                )
+            {
+                out.hero = Some(path.to_string_lossy().into_owned());
+            } else if out.logo.is_none() && matches!(lower.as_str(), "logo.png" | "logo.webp") {
+                out.logo = Some(path.to_string_lossy().into_owned());
+            }
+        }
+        if out.hero.is_some() && out.logo.is_some() {
+            break;
+        }
+    }
+}
+
+fn find_local_steam_hero_assets(steam_roots: &[PathBuf], appid: &str) -> HeroAssets {
+    let mut assets = HeroAssets::default();
+    for root in steam_roots {
+        let dir = root.join("appcache").join("librarycache").join(appid);
+        if dir.is_dir() {
+            scan_steam_hero_dir(&dir, &mut assets);
+            if assets.hero.is_some() && assets.logo.is_some() {
+                break;
+            }
+        }
+    }
+    assets
+}
+
+fn local_steam_roots(game: &LibraryGame) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for inst in &game.installations {
+        if let Some(root) = crate::runtime::steam_client_root(Path::new(&inst.library))
+            && !roots.contains(&root)
+        {
+            roots.push(root);
+        }
+    }
+    for source in crate::platform::local_sources() {
+        let path = PathBuf::from(source.path);
+        if !roots.contains(&path) {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
+fn cached_or_fetch_hero_file(
+    heroes_dir: &Path,
+    filename: &str,
+    url: &str,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    let path = heroes_dir.join(filename);
+    if path.is_file() {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    if crate::http::network_disabled() || cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let missing = heroes_dir.join(format!("{filename}.missing"));
+    if fs::metadata(&missing)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| SystemTime::now().duration_since(t).ok())
+        .is_some_and(|d| d < Duration::from_secs(86400))
+    {
+        return None;
+    }
+    if fs::create_dir_all(heroes_dir).is_err() {
+        return None;
+    }
+    match image(url, cancel) {
+        Ok(bytes) => {
+            if let Ok(mut temp) = tempfile::NamedTempFile::new_in(heroes_dir)
+                && temp.write_all(&bytes).is_ok()
+                && temp.persist(&path).is_ok()
+            {
+                return Some(path.to_string_lossy().into_owned());
+            }
+            None
+        }
+        Err(_) => {
+            if !cancel.load(Ordering::Relaxed) {
+                let _ = fs::write(&missing, []);
+            }
+            None
+        }
+    }
+}
+
+fn hero_cache_stem(game: &LibraryGame) -> String {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    game.key.hash(&mut hash);
+    game.metadata_steam_appid.hash(&mut hash);
+    "hero-v2".hash(&mut hash);
+    format!("{:016x}", hash.finish())
+}
+
+fn cached_steam_match(heroes_dir: &Path, key: &str, game: &LibraryGame) -> Option<String> {
+    let marker = heroes_dir.join(format!("{key}-steam.txt"));
+    if let Ok(text) = fs::read_to_string(&marker) {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if crate::http::network_disabled() || game.title.trim().is_empty() {
+        return None;
+    }
+    static HTTP: crate::http::Shared = std::sync::LazyLock::new(|| {
+        crate::http::build(reqwest::blocking::Client::builder(), Duration::from_secs(7))
+    });
+    let http = crate::http::shared(&HTTP).ok()?;
+    let found = crate::details::matching_steam_app(http, &game.title);
+    let _ = fs::create_dir_all(heroes_dir);
+    let _ = fs::write(&marker, found.as_deref().unwrap_or(""));
+    found
+}
+
+pub fn hero_assets(game: &LibraryGame, root: &Path) -> HeroAssets {
+    let heroes_dir = root.join("heroes");
+    let cancel = AtomicBool::new(false);
+
+    if let Some(appid) = steam_appid_for_hero(game) {
+        let mut assets = find_local_steam_hero_assets(&local_steam_roots(game), &appid);
+        if assets.hero.is_none() {
+            let url = format!(
+                "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg"
+            );
+            assets.hero = cached_or_fetch_hero_file(
+                &heroes_dir,
+                &format!("{appid}-hero.img"),
+                &url,
+                &cancel,
+            );
+        }
+        if assets.logo.is_none() {
+            let url = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/logo.png");
+            assets.logo = cached_or_fetch_hero_file(
+                &heroes_dir,
+                &format!("{appid}-logo.img"),
+                &url,
+                &cancel,
+            );
+        }
+        return assets;
+    }
+
+    let key = hero_cache_stem(game);
+    let hero_file = format!("{key}-hero.img");
+    let logo_file = format!("{key}-logo.img");
+    let mut assets = HeroAssets {
+        hero: heroes_dir
+            .join(&hero_file)
+            .is_file()
+            .then(|| heroes_dir.join(&hero_file).to_string_lossy().into_owned()),
+        logo: heroes_dir
+            .join(&logo_file)
+            .is_file()
+            .then(|| heroes_dir.join(&logo_file).to_string_lossy().into_owned()),
+    };
+    if assets.hero.is_some() && assets.logo.is_some() {
+        return assets;
+    }
+    if crate::http::network_disabled() {
+        return assets;
+    }
+
+    static HTTP: crate::http::Shared = std::sync::LazyLock::new(|| {
+        crate::http::build(reqwest::blocking::Client::builder(), Duration::from_secs(7))
+    });
+    if let Ok(http) = crate::http::shared(&HTTP) {
+        let (store_hero, store_logo) = match game.store.as_str() {
+            "xbox" => crate::details::xbox_hero_assets(http, game),
+            "epic" | "epic_v2" => crate::details::epic_hero_assets(http, game),
+            "gog" => crate::details::gog_hero_assets(http, game),
+            _ => (None, None),
+        };
+        if assets.hero.is_none()
+            && let Some(url) = store_hero
+        {
+            assets.hero = cached_or_fetch_hero_file(&heroes_dir, &hero_file, &url, &cancel);
+        }
+        if assets.logo.is_none()
+            && let Some(url) = store_logo
+        {
+            assets.logo = cached_or_fetch_hero_file(&heroes_dir, &logo_file, &url, &cancel);
+        }
+    }
+
+    if (assets.hero.is_none() || assets.logo.is_none())
+        && !matches!(game.store.as_str(), "emulated" | "media")
+        && let Some(appid) = cached_steam_match(&heroes_dir, &key, game)
+    {
+        let local = find_local_steam_hero_assets(&local_steam_roots(game), &appid);
+        if assets.hero.is_none() {
+            assets.hero = local.hero.or_else(|| {
+                let url = format!(
+                    "https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/library_hero.jpg"
+                );
+                cached_or_fetch_hero_file(&heroes_dir, &hero_file, &url, &cancel)
+            });
+        }
+        if assets.logo.is_none() {
+            assets.logo = local.logo.or_else(|| {
+                let url =
+                    format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{appid}/logo.png");
+                cached_or_fetch_hero_file(&heroes_dir, &logo_file, &url, &cancel)
+            });
+        }
+    }
+
+    if (assets.hero.is_none() || assets.logo.is_none())
+        && matches!(game.store.as_str(), "emulated" | "sideload" | "epic" | "epic_v2" | "xbox" | "gog" | "ea" | "ubisoft" | "wargaming")
+    {
+        let platform = (game.store == "emulated")
+            .then(|| crate::sideload::emulated_platform_hint(game))
+            .flatten();
+        let (lb_hero, lb_logo) = portraits::launchbox_hero_and_logo(&game.title, platform, &cancel);
+        if assets.hero.is_none()
+            && let Some(url) = lb_hero
+        {
+            assets.hero = cached_or_fetch_hero_file(&heroes_dir, &hero_file, &url, &cancel);
+        }
+        if assets.logo.is_none()
+            && let Some(url) = lb_logo
+        {
+            assets.logo = cached_or_fetch_hero_file(&heroes_dir, &logo_file, &url, &cancel);
+        }
+    }
+
+    assets
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +902,52 @@ mod tests {
             fetch(&game, dir.path()).unwrap().path,
             local.to_string_lossy()
         );
+    }
+
+    #[test]
+    fn finds_local_steam_hero_and_logo_in_flat_and_hashed_subdirectories() {
+        let dir = tempfile::tempdir().unwrap();
+        let flat = dir.path().join("appcache/librarycache/881100");
+        fs::create_dir_all(&flat).unwrap();
+        fs::write(flat.join("library_hero_blur.jpg"), b"blur").unwrap();
+        fs::write(flat.join("library_hero.jpg"), b"hero").unwrap();
+        fs::write(flat.join("logo.png"), b"logo").unwrap();
+
+        let found = find_local_steam_hero_assets(&[dir.path().to_path_buf()], "881100");
+        assert!(found.hero.as_deref().unwrap().ends_with("library_hero.jpg"));
+        assert!(found.logo.as_deref().unwrap().ends_with("logo.png"));
+
+        let hashed_hero = dir.path().join("appcache/librarycache/892970/aaaa1111");
+        let hashed_logo = dir.path().join("appcache/librarycache/892970/bbbb2222");
+        fs::create_dir_all(&hashed_hero).unwrap();
+        fs::create_dir_all(&hashed_logo).unwrap();
+        fs::write(hashed_hero.join("library_hero_blur.jpg"), b"blur").unwrap();
+        fs::write(hashed_hero.join("library_hero.jpg"), b"hero").unwrap();
+        fs::write(hashed_logo.join("logo.png"), b"logo").unwrap();
+
+        let hashed = find_local_steam_hero_assets(&[dir.path().to_path_buf()], "892970");
+        assert!(hashed.hero.as_deref().unwrap().ends_with("aaaa1111/library_hero.jpg"));
+        assert!(hashed.logo.as_deref().unwrap().ends_with("bbbb2222/logo.png"));
+    }
+
+    #[test]
+    fn non_steam_hero_parsers_extract_hero_and_logo_urls() {
+        let xbox = serde_json::json!({"Products":[{"LocalizedProperties":[{"Images":[
+            {"ImagePurpose":"Poster","Uri":"//img.xbox/poster.jpg"},
+            {"ImagePurpose":"SuperHeroArt","Uri":"//img.xbox/hero.jpg"},
+            {"ImagePurpose":"Logo","Uri":"//img.xbox/logo.png"}
+        ]}]}]});
+        let (xh, xl) = crate::details::xbox_hero_from_catalog(&xbox);
+        assert_eq!(xh.as_deref(), Some("https://img.xbox/hero.jpg"));
+        assert_eq!(xl.as_deref(), Some("https://img.xbox/logo.png"));
+
+        let epic = serde_json::json!({"keyImages":[
+            {"type":"OfferImageTall","url":"https://cdn.epic/tall.jpg"},
+            {"type":"DieselGameBoxWide","url":"https://cdn.epic/wide.jpg"},
+            {"type":"DieselGameBoxLogo","url":"https://cdn.epic/logo.png"}
+        ]});
+        let (eh, el) = crate::details::epic_hero_from_offer(&epic);
+        assert_eq!(eh.as_deref(), Some("https://cdn.epic/wide.jpg"));
+        assert_eq!(el.as_deref(), Some("https://cdn.epic/logo.png"));
     }
 }

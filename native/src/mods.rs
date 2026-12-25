@@ -169,6 +169,8 @@ pub struct ModBrowser {
     installing: Option<String>,
     install_blockers: HashMap<String, String>,
     error: Option<String>,
+    filters_open: bool,
+    filters_focus: usize,
     profiles_open: bool,
     profile_bounds: std::rc::Rc<std::cell::Cell<Bounds<Pixels>>>,
     overwrite: raesir_backend::mods::OverwriteSummary,
@@ -265,6 +267,8 @@ impl Launcher {
                 installing: None,
                 install_blockers: HashMap::new(),
                 error: None,
+                filters_open: false,
+                filters_focus: 0,
                 profiles_open: false,
                 profile_bounds: Default::default(),
                 overwrite: Default::default(),
@@ -300,6 +304,14 @@ impl Launcher {
         self.game_menu = None;
         cx.notify();
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModPadOutcome {
+    Handled,
+    Close,
+    LaunchModded(String),
+    OpenOsk(crate::console::osk::OskTarget),
 }
 
 impl ModBrowser {
@@ -341,18 +353,22 @@ impl ModBrowser {
     pub(crate) fn on_pad(
         &mut self,
         pad: crate::gamepad::Pad,
+        console_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<crate::console::osk::OskTarget> {
+    ) -> ModPadOutcome {
         use crate::gamepad::Pad;
         if let Some(details) = self.details.clone() {
-            details.update(cx, |page, cx| page.on_pad(pad, window, cx));
-            return None;
+            let outcome = details.update(cx, |page, cx| page.on_pad(pad, window, cx));
+            if matches!(outcome, crate::details::DetailsPadOutcome::Close) {
+                self.close_mod_details(window, cx);
+            }
+            return ModPadOutcome::Handled;
         }
         if self.pad_search_open && pad == Pad::B {
             self.set_search_query("", cx);
             self.close_pad_search(window, cx);
-            return None;
+            return ModPadOutcome::Handled;
         }
         if self.dialog.is_some() {
             match pad {
@@ -365,14 +381,36 @@ impl ModBrowser {
                         Some(profile_ui::Dialog::Create | profile_ui::Dialog::Rename { .. })
                     ) =>
                 {
-                    return Some(crate::console::osk::OskTarget::ModProfileName);
+                    return ModPadOutcome::OpenOsk(crate::console::osk::OskTarget::ModProfileName);
                 }
                 Pad::A => {
                     self.submit_dialog(cx);
                 }
                 _ => {}
             }
-            return None;
+            return ModPadOutcome::Handled;
+        }
+        if self.filters_open {
+            let count = self.mods_filter_items().len().max(1);
+            match pad {
+                Pad::Left | Pad::Up => {
+                    self.filters_focus = (self.filters_focus + count - 1) % count;
+                    cx.notify();
+                }
+                Pad::Right | Pad::Down => {
+                    self.filters_focus = (self.filters_focus + 1) % count;
+                    cx.notify();
+                }
+                Pad::A => {
+                    self.activate_mods_filter_item(self.filters_focus, cx);
+                }
+                Pad::B | Pad::X => {
+                    self.filters_open = false;
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return ModPadOutcome::Handled;
         }
         if self.profiles_open {
             let count = self
@@ -400,7 +438,7 @@ impl ModBrowser {
                 }
                 Pad::X => {
                     self.open_profile_dialog(profile_ui::Dialog::Create, window, cx);
-                    return Some(crate::console::osk::OskTarget::ModProfileName);
+                    return ModPadOutcome::OpenOsk(crate::console::osk::OskTarget::ModProfileName);
                 }
                 Pad::B | Pad::Start => {
                     self.profiles_open = false;
@@ -408,7 +446,7 @@ impl ModBrowser {
                 }
                 _ => {}
             }
-            return None;
+            return ModPadOutcome::Handled;
         }
 
         let total = self.rows.len();
@@ -417,7 +455,7 @@ impl ModBrowser {
         match pad {
             Pad::Up | Pad::Down | Pad::Left | Pad::Right => {
                 if total == 0 {
-                    return None;
+                    return ModPadOutcome::Handled;
                 }
                 let next = match pad {
                     Pad::Left => cur.saturating_sub(1),
@@ -463,7 +501,11 @@ impl ModBrowser {
                 }
             }
             Pad::X => {
-                if let Some(&row_idx) = self.rows.get(cur)
+                if console_mode {
+                    self.filters_open = !self.filters_open;
+                    self.filters_focus = 0;
+                    cx.notify();
+                } else if let Some(&row_idx) = self.rows.get(cur)
                     && let Some(row) = self.all_rows.get(row_idx)
                 {
                     let id = row.id.clone();
@@ -477,9 +519,8 @@ impl ModBrowser {
             }
             Pad::Y => {
                 self.pad_search_open = true;
-                self.focus_search(window, cx);
                 cx.notify();
-                return Some(crate::console::osk::OskTarget::ModSearch);
+                return ModPadOutcome::OpenOsk(crate::console::osk::OskTarget::ModSearch);
             }
             Pad::LB | Pad::RB => {
                 if self.shows_installation_filter() {
@@ -529,23 +570,14 @@ impl ModBrowser {
                 }
             }
             Pad::Select => {
-                if let Some(owner) = self.owner.upgrade() {
-                    let key = self.game.key.clone();
-                    owner.update(cx, |this, cx| this.action(key, "launch-modded", cx));
-                }
+                return ModPadOutcome::LaunchModded(self.game.key.clone());
             }
             Pad::B => {
-                if let Some(owner) = self.owner.upgrade() {
-                    owner.update(cx, |this, cx| {
-                        this.mods = None;
-                        window.focus(&this.focus, cx);
-                        cx.notify();
-                    });
-                }
+                return ModPadOutcome::Close;
             }
             _ => {}
         }
-        None
+        ModPadOutcome::Handled
     }
 
     pub(crate) fn dismiss_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -1750,6 +1782,7 @@ impl ModBrowser {
         let drag_id = id.clone();
         let drag_title = title.clone();
         let hover_id = id.clone();
+        let pad_focused = self.pad_focus == Some(i);
         ArtworkCard {
             width,
             ratio,
@@ -1762,6 +1795,19 @@ impl ModBrowser {
         }
         .render(format!("mod-poster-{id}"), badges, Some(actions), self.zoom)
         .id(format!("mod-card-{id}"))
+        .when(pad_focused, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(rems(width / self.zoom * 0.18))
+                    .right(rems(width / self.zoom * 0.18))
+                    .h(px(3.5))
+                    .rounded_full()
+                    .bg(rgb(crate::theme::ACCENT))
+                    .shadow(crate::theme::accent_glow(10.)),
+            )
+        })
         .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
             let rect = move_bounds.get();
@@ -2007,11 +2053,19 @@ impl ModBrowser {
     fn header(&self, viewport: f32, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let owner = self.owner.clone();
         let queue_owner = self.owner.clone();
-        let (settings_open, settings_bounds) =
-            self.owner.upgrade().map_or((false, None), |owner| {
-                let owner = owner.read(cx);
-                (owner.menu, Some(owner.settings_bounds.clone()))
-            });
+        let (settings_open, settings_bounds, console_mode, pad_family) =
+            self.owner.upgrade().map_or(
+                (false, None, false, crate::gamepad::GlyphFamily::default()),
+                |owner| {
+                    let owner = owner.read(cx);
+                    (
+                        owner.menu,
+                        Some(owner.settings_bounds.clone()),
+                        owner.console_mode,
+                        owner.gamepad_family,
+                    )
+                },
+            );
         let queue = self.owner.upgrade().and_then(|o| {
             let owner = o.read(cx);
             owner
@@ -2034,6 +2088,12 @@ impl ModBrowser {
                             .tooltip(move |_, cx| {
                                 cx.new(|_| crate::header::Tooltip(heading.clone())).into()
                             })
+                            .when(console_mode, |d| {
+                                d.child(crate::console::glyphs::glyph_badge(
+                                    pad_family,
+                                    crate::gamepad::Pad::B,
+                                ))
+                            })
                             .child(
                                 div()
                                     .min_w_0()
@@ -2041,7 +2101,7 @@ impl ModBrowser {
                                     .whitespace_nowrap()
                                     .overflow_hidden()
                                     .text_ellipsis()
-                                    .when(viewport / self.zoom >= 41., |d| {
+                                    .when(!console_mode && viewport / self.zoom >= 41., |d| {
                                         d.child(format!("{game} ·"))
                                     }),
                             )
@@ -2065,67 +2125,130 @@ impl ModBrowser {
                     }),
             )
             .child({
-                let pad_controls = self.owner.upgrade().and_then(|o| {
-                    let owner = o.read(cx);
-                    let search_focused = self.search.focus_handle(cx).is_focused(window);
-                    ((owner.console_mode || owner.desktop_pad.visible)
-                        && !self.pad_search_open
-                        && !search_focused)
-                        .then_some(owner.gamepad_family)
-                });
-                if let Some(family) = pad_controls {
-                    use crate::gamepad::Pad;
-                    let hints: &[(Pad, &'static str)] = &[
-                        (Pad::A, "Details"),
-                        (Pad::X, "Install"),
-                        (Pad::Y, "Search"),
-                        (Pad::B, "Back"),
-                    ];
-                    crate::console::glyphs::controls_pill(
-                        "mods-pad-controls-pill",
-                        family,
-                        hints,
-                        2.9,
-                        28.,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.pad_search_open = true;
-                        this.focus_search(window, cx);
-                        if let Some(owner) = this.owner.upgrade() {
-                            let query = this.current_query(cx);
-                            owner.update(cx, |owner, cx| {
-                                if owner.console_mode {
-                                    owner.open_osk(
-                                        "Search mods",
-                                        crate::console::osk::OskTarget::ModSearch,
-                                        &query,
-                                        cx,
-                                    );
-                                }
-                            });
-                        }
-                        cx.notify();
-                    }))
+                if console_mode {
+                    let has_mod_filters = self.order != CatalogOrder::All
+                        || self.filter != 0
+                        || self.kind_filter != ModKindFilter::Mods
+                        || self.source_filter.is_some();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.55))
+                        .child(
+                            pill()
+                                .id("mods-deck-search")
+                                .h(rems(header::BAR_HEIGHT))
+                                .px(rems(0.75))
+                                .gap(rems(0.45))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgba(crate::theme::BAR_BG_ACTIVE)))
+                                .child(icon("search").size(rems(1.2)))
+                                .when(!self.query.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .max_w(rems(14.))
+                                            .truncate()
+                                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                            .child(self.query.clone()),
+                                    )
+                                })
+                                .child(crate::console::glyphs::glyph_badge(
+                                    pad_family,
+                                    crate::gamepad::Pad::Y,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.pad_search_open = true;
+                                    if let Some(owner) = this.owner.upgrade() {
+                                        let query = this.current_query(cx);
+                                        owner.update(cx, |owner, cx| {
+                                            owner.open_osk(
+                                                "Search mods",
+                                                crate::console::osk::OskTarget::ModSearch,
+                                                &query,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            pill()
+                                .id("mods-deck-filters")
+                                .h(rems(header::BAR_HEIGHT))
+                                .px(rems(0.7))
+                                .gap(rems(0.45))
+                                .cursor_pointer()
+                                .when(self.filters_open || has_mod_filters, |d| {
+                                    d.bg(rgba(crate::theme::ACCENT_SOFT))
+                                        .border_1()
+                                        .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                                })
+                                .hover(|s| s.bg(rgba(crate::theme::BAR_BG_ACTIVE)))
+                                .child(icon("filters").size(rems(1.2)).when(has_mod_filters, |i| {
+                                    i.text_color(rgb(crate::theme::ACCENT_HI))
+                                }))
+                                .child(crate::console::glyphs::glyph_badge(
+                                    pad_family,
+                                    crate::gamepad::Pad::X,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.filters_open = !this.filters_open;
+                                    this.filters_focus = 0;
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
                 } else {
-                    header::search_field(
-                        "mods-search-pill",
-                        "search-mods",
-                        &self.search,
-                        self.search_size,
-                        "Search mods",
-                        window,
-                        cx,
-                    )
-                    .on_prepaint(cx.listener(
-                        |this, paint: &InteractivityPrepaint, window, cx| {
-                            let width = paint.bounds.size.width / window.rem_size();
-                            let size = SearchSize::for_width(width);
-                            if this.search_size != size {
-                                this.search_size = size;
-                                cx.notify();
-                            }
-                        },
-                    ))
+                    let pad_controls = self.owner.upgrade().and_then(|o| {
+                        let owner = o.read(cx);
+                        let search_focused = self.search.focus_handle(cx).is_focused(window);
+                        (owner.desktop_pad.visible && !self.pad_search_open && !search_focused)
+                            .then_some(owner.gamepad_family)
+                    });
+                    if let Some(family) = pad_controls {
+                        use crate::gamepad::Pad;
+                        let hints: &[(Pad, &'static str)] = &[
+                            (Pad::A, "Details"),
+                            (Pad::X, "Install"),
+                            (Pad::Y, "Search"),
+                            (Pad::B, "Back"),
+                        ];
+                        crate::console::glyphs::controls_pill(
+                            "mods-pad-controls-pill",
+                            family,
+                            hints,
+                            2.9,
+                            28.,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pad_search_open = true;
+                            this.focus_search(window, cx);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                    } else {
+                        header::search_field(
+                            "mods-search-pill",
+                            "search-mods",
+                            &self.search,
+                            self.search_size,
+                            "Search mods",
+                            window,
+                            cx,
+                        )
+                        .on_prepaint(cx.listener(
+                            |this, paint: &InteractivityPrepaint, window, cx| {
+                                let width = paint.bounds.size.width / window.rem_size();
+                                let size = SearchSize::for_width(width);
+                                if this.search_size != size {
+                                    this.search_size = size;
+                                    cx.notify();
+                                }
+                            },
+                        ))
+                        .into_any_element()
+                    }
                 }
             })
             .child(
@@ -2151,7 +2274,7 @@ impl ModBrowser {
                             }),
                         )
                     })
-                    .when(!self.compact_profile_header(viewport), |d| {
+                    .when(!console_mode && !self.compact_profile_header(viewport), |d| {
                         d.child(self.order_filters(cx))
                             .when(self.shows_installation_filter(), |d| {
                                 d.child(self.installation_filters(cx))
@@ -2184,7 +2307,7 @@ impl ModBrowser {
                                 settings_bounds,
                             )),
                     )
-                    .when(crate::client_titlebar(window), |d| {
+                    .when(crate::client_titlebar(window) && !console_mode, |d| {
                         d.child(header::window_controls(
                             self.owner.clone(),
                             header::BUTTON_WIDTH,
@@ -2309,7 +2432,11 @@ impl Render for ModBrowser {
         .w_full();
         let profile_bounds = self.profile_bounds.get();
         let overwrite_bounds = self.overwrite_bounds.get();
-        let compact = self.compact_profile_header(viewport);
+        let console_mode = self
+            .owner
+            .upgrade()
+            .is_some_and(|owner| owner.read(cx).console_mode);
+        let compact = !console_mode && self.compact_profile_header(viewport);
         let import_deadlock = raesir_backend::mods::can_install_gamebanana(&self.game);
         let import = ((self.can_install_nexus() && self.nexus_url().is_some())
             || self.can_install_modde())
@@ -2341,6 +2468,7 @@ impl Render for ModBrowser {
             .absolute()
             .inset_0()
             .occlude()
+            .bg(rgb(0x000000))
             .pt(rems(if has_top_controls || self.filter == 3 {
                 4.5
             } else {
@@ -2482,6 +2610,7 @@ impl Render for ModBrowser {
                 )
             })
             .child(self.header(viewport, window, cx))
+            .when(self.filters_open, |d| d.child(self.mods_filters_popover(cx)))
             .when(self.profiles_open, |d| {
                 d.child(self.profile_menu(profile_bounds, cx))
             })
@@ -2489,6 +2618,311 @@ impl Render for ModBrowser {
                 d.child(self.overwrite_menu(overwrite_bounds, cx))
             })
             .when(self.dialog.is_some(), |d| d.child(self.profile_dialog(cx)))
+            .into_any_element()
+    }
+}
+
+const MOD_SOURCES: [&str; 7] = [
+    "Raesir",
+    "Nexus Mods",
+    "GameBanana",
+    "Steam Workshop",
+    "Thunderstore",
+    "Hexium",
+    "ModWorkshop",
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModFilterItem {
+    Order(CatalogOrder),
+    Install(u8),
+    Kind(ModKindFilter),
+    Source(Option<&'static str>),
+}
+
+impl ModBrowser {
+    fn mods_filter_items(&self) -> Vec<ModFilterItem> {
+        let mut items = vec![ModFilterItem::Order(CatalogOrder::All)];
+        if raesir_backend::mods::can_discover_mods(&self.game) {
+            items.push(ModFilterItem::Order(CatalogOrder::Trending));
+        }
+        items.push(ModFilterItem::Order(CatalogOrder::Downloads));
+        if self.shows_installation_filter() {
+            items.push(ModFilterItem::Install(0));
+            items.push(ModFilterItem::Install(1));
+            items.push(ModFilterItem::Install(2));
+            if raesir_backend::mods::is_bethesda_game(&self.game) {
+                items.push(ModFilterItem::Install(3));
+            }
+        }
+        if self.manages_profiles() {
+            items.push(ModFilterItem::Kind(ModKindFilter::All));
+            items.push(ModFilterItem::Kind(ModKindFilter::Mods));
+            items.push(ModFilterItem::Kind(ModKindFilter::Dependencies));
+        }
+        items.push(ModFilterItem::Source(None));
+        for source in MOD_SOURCES {
+            items.push(ModFilterItem::Source(Some(source)));
+        }
+        items
+    }
+
+    fn activate_mods_filter_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let items = self.mods_filter_items();
+        let Some(&item) = items.get(idx) else {
+            return;
+        };
+        match item {
+            ModFilterItem::Order(order) => {
+                if self.order != order {
+                    self.order = order;
+                    self.rebuild_rows(cx);
+                    if self.filter != 1 {
+                        self.load_discovery(None, false, false, cx);
+                    }
+                }
+            }
+            ModFilterItem::Install(filter) => {
+                if self.filter != filter {
+                    let was_local_only = self.filter == 1 || self.filter == 3;
+                    self.filter = filter;
+                    if filter == 1 || filter == 3 {
+                        self.catalog_task = None;
+                        self.refresh_mod_management(cx);
+                    } else if was_local_only {
+                        self.load_discovery(None, false, false, cx);
+                    }
+                    self.filter_rows(cx);
+                }
+            }
+            ModFilterItem::Kind(kind) => {
+                if self.kind_filter != kind {
+                    self.kind_filter = kind;
+                    self.filter_rows(cx);
+                }
+            }
+            ModFilterItem::Source(source) => {
+                self.source_filter = match source {
+                    None => None,
+                    Some(s) => (self.source_filter != Some(s)).then_some(s),
+                };
+                self.filter_rows(cx);
+            }
+        }
+    }
+
+    fn mods_filters_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let items = self.mods_filter_items();
+        let focused_item = items.get(self.filters_focus).copied();
+        let ring = |d: Stateful<Div>, item: ModFilterItem| {
+            d.when(focused_item == Some(item), |d| {
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
+        let section = |label: &'static str, content: Div| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(rems(0.45))
+                .child(
+                    div()
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(crate::theme::TEXT_DIM))
+                        .child(label),
+                )
+                .child(content)
+        };
+
+        let online = raesir_backend::mods::can_discover_mods(&self.game);
+        let order_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rems(0.25))
+            .children(
+                [
+                    ("all", "Default order", CatalogOrder::All, true),
+                    ("trending", "Trending", CatalogOrder::Trending, online),
+                    ("install", "Most downloaded", CatalogOrder::Downloads, true),
+                ]
+                .into_iter()
+                .enumerate()
+                .filter(|(_, (_, _, _, show))| *show)
+                .map(|(i, (name, label, order, _))| {
+                    ring(
+                        filter_button(("pop-mod-order", i), name, self.order == order, label),
+                        ModFilterItem::Order(order),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.order != order {
+                            this.order = order;
+                            this.rebuild_rows(cx);
+                            if this.filter != 1 {
+                                this.load_discovery(None, false, false, cx);
+                            }
+                        }
+                    }))
+                }),
+            );
+
+        let bethesda = raesir_backend::mods::is_bethesda_game(&self.game);
+        let mut install_choices: Vec<(&'static str, &'static str, u8)> = vec![
+            ("all", "All mods", 0),
+            ("installed", "Installed", 1),
+            ("not-installed", "Not installed", 2),
+        ];
+        if bethesda {
+            install_choices.push(("mods", "Plugins", 3));
+        }
+        let install_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rems(0.25))
+            .children(
+                install_choices
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, label, filter))| {
+                        ring(
+                            filter_button(
+                                ("pop-mod-filter", i),
+                                name,
+                                self.filter == filter,
+                                label,
+                            ),
+                            ModFilterItem::Install(filter),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.filter != filter {
+                                let was_local_only = this.filter == 1 || this.filter == 3;
+                                this.filter = filter;
+                                if filter == 1 || filter == 3 {
+                                    this.catalog_task = None;
+                                    this.refresh_mod_management(cx);
+                                } else if was_local_only {
+                                    this.load_discovery(None, false, false, cx);
+                                }
+                                this.filter_rows(cx);
+                            }
+                        }))
+                    }),
+            );
+
+        let kind_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rems(0.25))
+            .children(
+                [
+                    ("all", "All", ModKindFilter::All),
+                    ("mods", "Mods", ModKindFilter::Mods),
+                    (
+                        "cogged-wheel-system-symbolic",
+                        "Dependencies",
+                        ModKindFilter::Dependencies,
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (name, label, kind))| {
+                    ring(
+                        filter_button(("pop-mod-kind", i), name, self.kind_filter == kind, label),
+                        ModFilterItem::Kind(kind),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.kind_filter != kind {
+                            this.kind_filter = kind;
+                            this.filter_rows(cx);
+                        }
+                    }))
+                }),
+            );
+
+        let source_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(rems(0.25))
+            .child(
+                ring(
+                    filter_button(
+                        "pop-mod-src-all",
+                        "all",
+                        self.source_filter.is_none(),
+                        "All mod sources",
+                    ),
+                    ModFilterItem::Source(None),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.source_filter = None;
+                    this.filter_rows(cx);
+                })),
+            )
+            .children(MOD_SOURCES.into_iter().enumerate().map(|(i, source)| {
+                ring(
+                    header::button_tooltip(
+                        header::button_shell(
+                            ("pop-mod-src", i),
+                            self.source_filter == Some(source),
+                        ),
+                        source,
+                    )
+                    .child(crate::icons::mod_source_icon(source)),
+                    ModFilterItem::Source(Some(source)),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.source_filter = (this.source_filter != Some(source)).then_some(source);
+                    this.filter_rows(cx);
+                }))
+            }));
+
+        div()
+            .id("mods-filters-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(rgba(crate::theme::SCRIM))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.filters_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                crate::theme::ink_panel()
+                    .id("mods-filters-popover")
+                    .occlude()
+                    .absolute()
+                    .top(rems(4.3))
+                    .left(rems(28.))
+                    .w(rems(28.))
+                    .rounded(rems(1.25))
+                    .p(rems(1.1))
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.85))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(rems(1.25))
+                            .text_color(rgb(crate::theme::TEXT_HI))
+                            .child("Filters & Sort"),
+                    )
+                    .child(section("Sort", order_row))
+                    .when(self.shows_installation_filter(), |d| {
+                        d.child(section("Install", install_row))
+                    })
+                    .when(self.manages_profiles(), |d| {
+                        d.child(section("Type", kind_row))
+                    })
+                    .child(section("Source", source_row)),
+            )
             .into_any_element()
     }
 }

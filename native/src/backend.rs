@@ -2559,6 +2559,15 @@ impl Backend {
         Ok(self.set((*report).clone()))
     }
 
+    pub fn hero_assets(&self, game: &LibraryGame) -> artwork::HeroAssets {
+        if self.fixture.is_some()
+            && std::env::var_os("RAESIR_ARTWORK_NETWORK_FIXTURE").is_none()
+        {
+            return artwork::HeroAssets::default();
+        }
+        artwork::hero_assets(game, &self.cache.join("artwork"))
+    }
+
     pub fn artwork_cancelable(
         &self,
         game: &LibraryGame,

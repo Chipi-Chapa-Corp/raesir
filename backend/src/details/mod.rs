@@ -16,7 +16,12 @@ mod extras;
 pub mod live_stats;
 pub mod media;
 mod providers;
-pub(crate) use providers::{ea_cover, epic_cover, steam_parent, steam_product};
+pub(crate) use providers::{
+    ea_cover, epic_cover, epic_hero_assets, gog_hero_assets, steam_parent, steam_product,
+    xbox_hero_assets,
+};
+#[cfg(test)]
+pub(crate) use providers::{epic_hero_from_offer, xbox_hero_from_catalog};
 pub mod reviews;
 pub mod rich;
 

@@ -160,7 +160,15 @@ impl Launcher {
         .detach();
     }
 
-    fn update_launch_defaults(
+    pub(crate) fn show_anti_lag_setting(&self) -> bool {
+        let gpus = self.backend.detected_gpus();
+        gpus.is_empty()
+            || gpus
+                .iter()
+                .any(|g| matches!(g.vendor, GpuVendor::Amd | GpuVendor::Intel))
+    }
+
+    pub(crate) fn update_launch_defaults(
         &mut self,
         mutate: impl FnOnce(&mut GlobalLaunchDefaults),
         cx: &mut Context<Self>,
@@ -260,6 +268,24 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .gap(rems(0.35))
+                    .when(console_active, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.4))
+                                .pl(rems(0.35))
+                                .pb(rems(0.25))
+                                .child(crate::console::glyphs::glyph_badge(
+                                    self.gamepad_family,
+                                    crate::gamepad::Pad::LB,
+                                ))
+                                .child(crate::console::glyphs::glyph_badge(
+                                    self.gamepad_family,
+                                    crate::gamepad::Pad::RB,
+                                )),
+                        )
+                    })
                     .children(sections.into_iter().enumerate().map(|(idx, section)| {
                         let selected = section == active;
                         div()
@@ -378,7 +404,13 @@ impl Launcher {
                             .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .text_color(rgb(theme::TEXT_DIM))
                             .hover(|s| s.text_color(rgb(theme::TEXT_HI)))
-                            .child("Esc")
+                            .when(console_active, |d| {
+                                d.child(crate::console::glyphs::glyph_badge(
+                                    self.gamepad_family,
+                                    crate::gamepad::Pad::B,
+                                ))
+                            })
+                            .when(!console_active, |d| d.child("Esc"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.menu = false;
                                 cx.notify();
@@ -471,11 +503,14 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                switch_row(
-                    "close-to-tray-setting",
-                    "Close to tray",
-                    "Keep Raesir resident for instant game launch",
-                    self.backend.close_to_tray(),
+                focus_row(
+                    2,
+                    switch_row(
+                        "close-to-tray-setting",
+                        "Close to tray",
+                        "Keep Raesir resident for instant game launch",
+                        self.backend.close_to_tray(),
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_close_to_tray(cx);
@@ -483,11 +518,14 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                switch_row(
-                    "start-with-system-setting",
-                    "Start with system",
-                    "Launch silently in the background on login",
-                    self.backend.start_with_system(),
+                focus_row(
+                    3,
+                    switch_row(
+                        "start-with-system-setting",
+                        "Start with system",
+                        "Launch silently in the background on login",
+                        self.backend.start_with_system(),
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_start_with_system(cx);
@@ -495,11 +533,14 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                switch_row(
-                    "mod-uri-handlers-setting",
-                    "Handle nxm:// & ror2mm:// links",
-                    "Send one-click mod downloads straight to Raesir",
-                    self.uri_handlers_registered,
+                focus_row(
+                    4,
+                    switch_row(
+                        "mod-uri-handlers-setting",
+                        "Handle nxm:// & ror2mm:// links",
+                        "Send one-click mod downloads straight to Raesir",
+                        self.uri_handlers_registered,
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_uri_handlers(cx);
@@ -508,20 +549,23 @@ impl Launcher {
     }
 
     fn settings_performance_view(&self, cx: &mut Context<Self>) -> Div {
+        let focused = self.desktop_pad.focused_settings();
+        let focus_row = |idx: usize, d: Stateful<Div>| {
+            d.when(focused == Some(idx), |d| {
+                d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
         let defaults = self.backend.launch_defaults();
         let gm_state = self.backend.gamemode_state();
         let gm_busy = self.gamemode_busy;
-        let gpus = self.backend.detected_gpus();
-        let show_anti_lag = gpus.is_empty()
-            || gpus
-                .iter()
-                .any(|g| matches!(g.vendor, GpuVendor::Amd | GpuVendor::Intel));
+        let show_anti_lag = self.show_anti_lag_setting();
+        let idx_after_antilag = |base: usize| if show_anti_lag { base } else { base - 1 };
 
         div()
             .flex()
             .flex_col()
             .child(
-                row_shell("global-gamemode-row")
+                focus_row(0, row_shell("global-gamemode-row"))
                     .child(row_copy(
                         "GameMode",
                         "Request performance CPU governor during gameplay",
@@ -573,11 +617,14 @@ impl Launcher {
             )
             .when(show_anti_lag, |d| {
                 d.child(divider()).child(
-                    switch_row(
-                        "global-antilag-setting",
-                        "Mesa Anti-Lag",
-                        "Lower frame queue latency on AMD and Intel GPUs",
-                        defaults.anti_lag,
+                    focus_row(
+                        1,
+                        switch_row(
+                            "global-antilag-setting",
+                            "Mesa Anti-Lag",
+                            "Lower frame queue latency on AMD and Intel GPUs",
+                            defaults.anti_lag,
+                        ),
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.update_launch_defaults(|d| d.anti_lag = !d.anti_lag, cx);
@@ -586,11 +633,14 @@ impl Launcher {
             })
             .child(divider())
             .child(
-                switch_row(
-                    "global-wayland-setting",
-                    "Native Wayland (Proton)",
-                    "Prefer native Wayland driver for supported Proton builds",
-                    defaults.wayland,
+                focus_row(
+                    idx_after_antilag(2),
+                    switch_row(
+                        "global-wayland-setting",
+                        "Native Wayland (Proton)",
+                        "Prefer native Wayland driver for supported Proton builds",
+                        defaults.wayland,
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.update_launch_defaults(|d| d.wayland = !d.wayland, cx);
@@ -598,11 +648,14 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                switch_row(
-                    "global-low-latency-setting",
-                    "Low-Latency Queue (DXVK)",
-                    "Limit swapchain buffering to cut input lag",
-                    defaults.low_latency,
+                focus_row(
+                    idx_after_antilag(3),
+                    switch_row(
+                        "global-low-latency-setting",
+                        "Low-Latency Queue (DXVK)",
+                        "Limit swapchain buffering to cut input lag",
+                        defaults.low_latency,
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.update_launch_defaults(|d| d.low_latency = !d.low_latency, cx);
@@ -610,7 +663,7 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                row_shell("manage-proton-row")
+                focus_row(idx_after_antilag(4), row_shell("manage-proton-row"))
                     .cursor_pointer()
                     .child(row_copy("Proton", "Manage GE-Proton and custom runtime builds"))
                     .child(action_link("manage-proton-setting", "Manage"))
@@ -620,7 +673,7 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                row_shell("configure-mangohud-row")
+                focus_row(idx_after_antilag(5), row_shell("configure-mangohud-row"))
                     .cursor_pointer()
                     .child(row_copy("MangoHud", "Frame pacing, FPS counter, and GPU thermals"))
                     .child(action_link("configure-mangohud-setting", "Configure"))
@@ -631,12 +684,18 @@ impl Launcher {
     }
 
     fn settings_overlay_view(&self, cx: &mut Context<Self>) -> Div {
+        let focused = self.desktop_pad.focused_settings();
+        let focus_row = |idx: usize, d: Stateful<Div>| {
+            d.when(focused == Some(idx), |d| {
+                d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
         let overlay_enabled = self.backend.overlay_config().enabled;
         div()
             .flex()
             .flex_col()
             .child(
-                row_shell("in-game-overlay-row")
+                focus_row(0, row_shell("in-game-overlay-row"))
                     .child(row_copy(
                         "In-game overlay",
                         "Instant HUD for audio mixer, media, and tools",
@@ -668,7 +727,7 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                row_shell("configure-replay-row")
+                focus_row(1, row_shell("configure-replay-row"))
                     .cursor_pointer()
                     .child(row_copy(
                         "Instant Replay",
@@ -683,15 +742,23 @@ impl Launcher {
 
     fn settings_library_view(&self, cx: &mut Context<Self>) -> Div {
         let focused = self.desktop_pad.focused_settings();
+        let focus_row = |idx: usize, d: Stateful<Div>| {
+            d.when(focused == Some(idx), |d| {
+                d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
         div()
             .flex()
             .flex_col()
             .child(
-                switch_row(
-                    "always-show-drive-filter-setting",
-                    "Always show drive filter",
-                    "Keep dual-boot partition switcher visible in the header",
-                    self.backend.always_show_drive_filter(),
+                focus_row(
+                    0,
+                    switch_row(
+                        "always-show-drive-filter-setting",
+                        "Always show drive filter",
+                        "Keep dual-boot partition switcher visible in the header",
+                        self.backend.always_show_drive_filter(),
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
@@ -704,11 +771,14 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                switch_row(
-                    "always-show-linux-compatibility-setting",
-                    "Always show Linux compatibility",
-                    "Display ProtonDB ratings on posters and header filters",
-                    self.backend.always_show_linux_compatibility(),
+                focus_row(
+                    1,
+                    switch_row(
+                        "always-show-linux-compatibility-setting",
+                        "Always show Linux compatibility",
+                        "Display ProtonDB ratings on posters and header filters",
+                        self.backend.always_show_linux_compatibility(),
+                    ),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
@@ -723,15 +793,15 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                switch_row(
-                    "console-on-connect-setting",
-                    "Open Console Mode on controller connect",
-                    "Enter fullscreen gamepad UI automatically",
-                    self.backend.console_on_connect(),
+                focus_row(
+                    2,
+                    switch_row(
+                        "console-on-connect-setting",
+                        "Open Console Mode on controller connect",
+                        "Enter fullscreen gamepad UI automatically",
+                        self.backend.console_on_connect(),
+                    ),
                 )
-                .when(focused == Some(2), |d| {
-                    d.bg(rgba(crate::console::glyphs::FOCUS_BG))
-                })
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend.clone();
                     backend.set_console_on_connect(!backend.console_on_connect());
@@ -743,11 +813,8 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                row_shell("configure-providers-row")
+                focus_row(3, row_shell("configure-providers-row"))
                     .cursor_pointer()
-                    .when(focused == Some(3), |d| {
-                        d.bg(rgba(crate::console::glyphs::FOCUS_BG))
-                    })
                     .child(row_copy("Providers", "Connected storefronts, clients, and emulators"))
                     .child(action_link("configure-providers-setting", "Configure"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -756,7 +823,7 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                row_shell("inspect-storage-row")
+                focus_row(4, row_shell("inspect-storage-row"))
                     .cursor_pointer()
                     .child(row_copy("Storage", "Inspect disk usage and clean caches across drives"))
                     .child(action_link("inspect-storage-setting", "Inspect"))
@@ -766,7 +833,7 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                row_shell("open-statistics-row")
+                focus_row(5, row_shell("open-statistics-row"))
                     .cursor_pointer()
                     .child(row_copy("Statistics", "Playtime trends, genres, and library overview"))
                     .child(action_link("open-statistics-setting", "Open"))
@@ -784,6 +851,9 @@ impl Launcher {
             .child(
                 row_shell("configure-sync-row")
                     .cursor_pointer()
+                    .when(focused == Some(0), |d| {
+                        d.bg(rgba(crate::console::glyphs::FOCUS_BG))
+                    })
                     .child(row_copy("Sync & Backups", "Cloud save snapshots and cross-device sync"))
                     .child(action_link("configure-sync-setting", "Configure"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -796,7 +866,7 @@ impl Launcher {
                         .rounded(rems(0.75))
                         .px(rems(0.65))
                         .py(rems(0.45))
-                        .when(focused == Some(4), |d| {
+                        .when(focused == Some(1), |d| {
                             d.bg(rgba(crate::console::glyphs::FOCUS_BG))
                         })
                         .child(self.nexus_account_settings(cx)),

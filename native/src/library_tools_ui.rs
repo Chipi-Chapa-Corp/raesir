@@ -1933,7 +1933,7 @@ impl Launcher {
                     .gap(rems(0.6))
                     .child(search_pill)
                     .child(export_pill)
-                    .when(crate::client_titlebar(window), |d| {
+                    .when(crate::client_titlebar(window) && !self.console_mode, |d| {
                         d.child(header::window_controls(
                             cx.weak_entity(),
                             header::BUTTON_WIDTH,
@@ -2689,7 +2689,140 @@ impl Launcher {
         cx.notify();
     }
 
+    fn filter_controls(&self) -> Vec<FilterControl> {
+        let mut out = Vec::new();
+        if !self.header_state.active_extra_filters().is_empty() {
+            out.push(FilterControl::Reset);
+        }
+        if self.in_discounts_mode() {
+            out.push(FilterControl::Wishlist);
+        }
+        let visible_stores = self.backend.visible_stores();
+        if visible_stores.len() > 1 {
+            out.push(FilterControl::StoreAll);
+            for s in visible_stores {
+                out.push(FilterControl::Store(s));
+            }
+        }
+        if self.show_linux_compatibility() {
+            out.push(FilterControl::VerAll);
+            for badge in crate::library::CompatibilityBadge::ALL {
+                out.push(FilterControl::Ver(badge));
+            }
+        }
+        if !self.in_store_mode() {
+            if self.os == 0 {
+                for i in 0..3u8 {
+                    out.push(FilterControl::Status(i));
+                }
+            }
+            if self.show_drive_filter() {
+                for i in 0..4u8 {
+                    out.push(FilterControl::Os(i));
+                }
+            }
+            for s in LibrarySort::ALL {
+                out.push(FilterControl::Sort(s));
+            }
+            out.push(FilterControl::CompletionAll);
+            for &(key, _) in COMPLETION_STATUSES {
+                out.push(FilterControl::Completion(key));
+            }
+            out.push(FilterControl::Favorites);
+            out.push(FilterControl::Hidden);
+            out.push(FilterControl::SyncSteam);
+            let collections = raesir_backend::sync::all_collections(&self.personal_games);
+            if !collections.is_empty() {
+                out.push(FilterControl::CollectionAll);
+                for col in collections.into_iter().take(16) {
+                    out.push(FilterControl::Collection(col));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn filters_item_count(&self) -> usize {
+        self.filter_controls().len()
+    }
+
+    pub(crate) fn activate_filters_item(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let controls = self.filter_controls();
+        let Some(control) = controls.get(idx).cloned() else {
+            return;
+        };
+        match control {
+            FilterControl::Reset => self.reset_extra_filters(cx),
+            FilterControl::Wishlist => {
+                self.personal_filters.wishlist_only = !self.personal_filters.wishlist_only;
+                self.filter(cx);
+            }
+            FilterControl::StoreAll => {
+                self.store = None;
+                self.filter(cx);
+            }
+            FilterControl::Store(i) => {
+                self.store = Some(i);
+                self.filter(cx);
+            }
+            FilterControl::VerAll => {
+                self.verification = None;
+                self.filter(cx);
+            }
+            FilterControl::Ver(badge) => {
+                self.verification = Some(badge);
+                self.filter(cx);
+            }
+            FilterControl::Status(i) => {
+                self.status = i;
+                self.filter(cx);
+            }
+            FilterControl::Os(i) => self.select_os_filter(i, cx),
+            FilterControl::Sort(s) => self.cycle_sort(s, cx),
+            FilterControl::CompletionAll => {
+                self.personal_filters.completion_status = None;
+                self.filter(cx);
+            }
+            FilterControl::Completion(key) => {
+                let sel = self.personal_filters.completion_status.as_deref() == Some(key);
+                self.personal_filters.completion_status = if sel { None } else { Some(key.into()) };
+                self.filter(cx);
+            }
+            FilterControl::Favorites => {
+                self.personal_filters.favorites_only = !self.personal_filters.favorites_only;
+                self.filter(cx);
+            }
+            FilterControl::Hidden => {
+                self.personal_filters.show_hidden = !self.personal_filters.show_hidden;
+                self.filter(cx);
+            }
+            FilterControl::SyncSteam => self.sync_steam_collections_now(cx),
+            FilterControl::CollectionAll => {
+                self.personal_filters.collection = None;
+                self.filter(cx);
+            }
+            FilterControl::Collection(col) => {
+                let sel = self.personal_filters.collection.as_deref() == Some(col.as_str());
+                self.personal_filters.collection = if sel { None } else { Some(col) };
+                self.filter(cx);
+            }
+        }
+    }
+
     pub(crate) fn filters_popover(&self, cx: &mut Context<Self>) -> AnyElement {
+        let controls = self.filter_controls();
+        let focused_control = self
+            .desktop_pad
+            .focused_filters()
+            .and_then(|idx| controls.get(idx))
+            .cloned();
+        let ring = |d: Stateful<Div>, target: FilterControl| {
+            d.when(focused_control.as_ref() == Some(&target), |d| {
+                d.border_1()
+                    .border_color(rgba(crate::console::glyphs::FOCUS_BORDER))
+                    .bg(rgba(crate::console::glyphs::FOCUS_BG))
+            })
+        };
         let bounds = self.filters_bounds.get();
         let margin = self.zoom * 1.1;
         let width = (self.zoom * 29.).min((self.header_state.viewport - margin * 2.).max(0.));
@@ -2770,18 +2903,21 @@ impl Launcher {
                     )
                     .when(has_active, |d| {
                         d.child(
-                            div()
-                                .id("filters-popover-reset")
-                                .px(rems(0.65))
-                                .py(rems(0.2))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_color(rgb(theme::ACCENT))
-                                .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)))
-                                .child("Reset")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.reset_extra_filters(cx);
-                                })),
+                            ring(
+                                div()
+                                    .id("filters-popover-reset")
+                                    .px(rems(0.65))
+                                    .py(rems(0.2))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme::ACCENT))
+                                    .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)))
+                                    .child("Reset"),
+                                FilterControl::Reset,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reset_extra_filters(cx);
+                            })),
                         )
                     }),
             );
@@ -2793,10 +2929,13 @@ impl Launcher {
                     .items_center()
                     .justify_between()
                     .child(
-                        choice_chip(
-                            "pop-wishlist-only",
-                            "♥ Wishlist only",
-                            self.personal_filters.wishlist_only,
+                        ring(
+                            choice_chip(
+                                "pop-wishlist-only",
+                                "♥ Wishlist only",
+                                self.personal_filters.wishlist_only,
+                            ),
+                            FilterControl::Wishlist,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.personal_filters.wishlist_only =
@@ -2814,11 +2953,14 @@ impl Launcher {
                 .items_center()
                 .gap(rems(0.25))
                 .child(
-                    icon_pill(
-                        "pop-store-all".into(),
-                        "all",
-                        self.store.is_none(),
-                        "All platforms",
+                    ring(
+                        icon_pill(
+                            "pop-store-all".into(),
+                            "all",
+                            self.store.is_none(),
+                            "All platforms",
+                        ),
+                        FilterControl::StoreAll,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.store = None;
@@ -2826,11 +2968,14 @@ impl Launcher {
                     })),
                 )
                 .children(visible_stores.into_iter().map(|i| {
-                    icon_pill(
-                        ("pop-store", i).into(),
-                        STORES[i],
-                        self.store == Some(i),
-                        STORE_NAMES[i],
+                    ring(
+                        icon_pill(
+                            ("pop-store", i).into(),
+                            STORES[i],
+                            self.store == Some(i),
+                            STORE_NAMES[i],
+                        ),
+                        FilterControl::Store(i),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.store = Some(i);
@@ -2847,11 +2992,14 @@ impl Launcher {
                 .items_center()
                 .gap(rems(0.25))
                 .child(
-                    icon_pill(
-                        "pop-ver-all".into(),
-                        "all",
-                        self.verification.is_none(),
-                        "All compatibility ratings",
+                    ring(
+                        icon_pill(
+                            "pop-ver-all".into(),
+                            "all",
+                            self.verification.is_none(),
+                            "All compatibility ratings",
+                        ),
+                        FilterControl::VerAll,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.verification = None;
@@ -2859,14 +3007,17 @@ impl Launcher {
                     })),
                 )
                 .children(crate::library::CompatibilityBadge::ALL.into_iter().enumerate().map(|(i, badge)| {
-                    button_tooltip(
-                        crate::header::button_shell(
-                            ("pop-ver", i),
-                            self.verification == Some(badge),
-                        )
-                        .hover(|s| s.bg(rgba(0xffffff29)))
-                        .child(badge.icon()),
-                        badge.label(),
+                    ring(
+                        button_tooltip(
+                            crate::header::button_shell(
+                                ("pop-ver", i),
+                                self.verification == Some(badge),
+                            )
+                            .hover(|s| s.bg(rgba(0xffffff29)))
+                            .child(badge.icon()),
+                            badge.label(),
+                        ),
+                        FilterControl::Ver(badge),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.verification = Some(badge);
@@ -2897,11 +3048,14 @@ impl Launcher {
                             .into_iter()
                             .enumerate()
                             .map(|(i, (glyph, label))| {
-                                let b = icon_pill(
-                                    ("pop-status", i).into(),
-                                    glyph,
-                                    self.status == i as u8,
-                                    label,
+                                let b = ring(
+                                    icon_pill(
+                                        ("pop-status", i).into(),
+                                        glyph,
+                                        self.status == i as u8,
+                                        label,
+                                    ),
+                                    FilterControl::Status(i as u8),
                                 );
                                 if status_locked {
                                     b.cursor_default()
@@ -2933,11 +3087,14 @@ impl Launcher {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(i, (glyph, label))| {
-                                    icon_pill(
-                                        ("pop-os", i).into(),
-                                        glyph,
-                                        self.os == i as u8,
-                                        label,
+                                    ring(
+                                        icon_pill(
+                                            ("pop-os", i).into(),
+                                            glyph,
+                                            self.os == i as u8,
+                                            label,
+                                        ),
+                                        FilterControl::Os(i as u8),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_os_filter(i as u8, cx);
@@ -2956,10 +3113,13 @@ impl Launcher {
                         .flex_wrap()
                         .gap(rems(0.35))
                         .children(LibrarySort::ALL.into_iter().enumerate().map(|(i, s)| {
-                            choice_chip(("pop-sort", i), s.label(), self.library_sort == s)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.cycle_sort(s, cx);
-                                }))
+                            ring(
+                                choice_chip(("pop-sort", i), s.label(), self.library_sort == s),
+                                FilterControl::Sort(s),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cycle_sort(s, cx);
+                            }))
                         })),
                 ))
                 .child(section(
@@ -2969,10 +3129,13 @@ impl Launcher {
                         .flex_wrap()
                         .gap(rems(0.35))
                         .child(
-                            choice_chip(
-                                "pop-comp-all",
-                                "All",
-                                self.personal_filters.completion_status.is_none(),
+                            ring(
+                                choice_chip(
+                                    "pop-comp-all",
+                                    "All",
+                                    self.personal_filters.completion_status.is_none(),
+                                ),
+                                FilterControl::CompletionAll,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.personal_filters.completion_status = None;
@@ -2983,16 +3146,18 @@ impl Launcher {
                             |(i, &(key, label))| {
                                 let sel = self.personal_filters.completion_status.as_deref()
                                     == Some(key);
-                                choice_chip(("pop-comp", i), label, sel).on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.personal_filters.completion_status = if sel {
-                                            None
-                                        } else {
-                                            Some(key.into())
-                                        };
-                                        this.filter(cx);
-                                    },
-                                ))
+                                ring(
+                                    choice_chip(("pop-comp", i), label, sel),
+                                    FilterControl::Completion(key),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.personal_filters.completion_status = if sel {
+                                        None
+                                    } else {
+                                        Some(key.into())
+                                    };
+                                    this.filter(cx);
+                                }))
                             },
                         )),
                 ))
@@ -3009,10 +3174,13 @@ impl Launcher {
                                 .items_center()
                                 .gap(rems(0.35))
                                 .child(
-                                    choice_chip(
-                                        "pop-fav",
-                                        "★ Favorites",
-                                        self.personal_filters.favorites_only,
+                                    ring(
+                                        choice_chip(
+                                            "pop-fav",
+                                            "★ Favorites",
+                                            self.personal_filters.favorites_only,
+                                        ),
+                                        FilterControl::Favorites,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.personal_filters.favorites_only =
@@ -3021,10 +3189,13 @@ impl Launcher {
                                     })),
                                 )
                                 .child(
-                                    choice_chip(
-                                        "pop-hidden",
-                                        "Hidden",
-                                        self.personal_filters.show_hidden,
+                                    ring(
+                                        choice_chip(
+                                            "pop-hidden",
+                                            "Hidden",
+                                            self.personal_filters.show_hidden,
+                                        ),
+                                        FilterControl::Hidden,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.personal_filters.show_hidden =
@@ -3034,22 +3205,25 @@ impl Launcher {
                                 ),
                         )
                         .child(
-                            div()
-                                .id("pop-sync-steam")
-                                .px(rems(0.65))
-                                .py(rems(0.28))
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_color(rgb(theme::ACCENT))
-                                .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)))
-                                .child(if self.steam_collections_syncing {
-                                    "Syncing…"
-                                } else {
-                                    "Sync Steam"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_steam_collections_now(cx);
-                                })),
+                            ring(
+                                div()
+                                    .id("pop-sync-steam")
+                                    .px(rems(0.65))
+                                    .py(rems(0.28))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme::ACCENT))
+                                    .hover(|s| s.bg(rgba(theme::ACCENT_SOFT)))
+                                    .child(if self.steam_collections_syncing {
+                                        "Syncing…"
+                                    } else {
+                                        "Sync Steam"
+                                    }),
+                                FilterControl::SyncSteam,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_steam_collections_now(cx);
+                            })),
                         ),
                 );
 
@@ -3062,23 +3236,27 @@ impl Launcher {
                         .flex_wrap()
                         .gap(rems(0.35))
                         .child(
-                            choice_chip("pop-col-all", "All", active_col.is_none()).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.personal_filters.collection = None;
-                                    this.filter(cx);
-                                }),
-                            ),
+                            ring(
+                                choice_chip("pop-col-all", "All", active_col.is_none()),
+                                FilterControl::CollectionAll,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.personal_filters.collection = None;
+                                this.filter(cx);
+                            })),
                         )
                         .children(collections.into_iter().take(16).enumerate().map(|(i, col)| {
                             let sel = active_col.as_deref() == Some(col.as_str());
                             let c = col.clone();
-                            choice_chip(("pop-col", i), col, sel).on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.personal_filters.collection =
-                                        if sel { None } else { Some(c.clone()) };
-                                    this.filter(cx);
-                                },
-                            ))
+                            ring(
+                                choice_chip(("pop-col", i), col.clone(), sel),
+                                FilterControl::Collection(col),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.personal_filters.collection =
+                                    if sel { None } else { Some(c.clone()) };
+                                this.filter(cx);
+                            }))
                         })),
                 ));
             }
@@ -3098,6 +3276,26 @@ impl Launcher {
             .child(panel)
             .into_any_element()
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FilterControl {
+    Reset,
+    Wishlist,
+    StoreAll,
+    Store(usize),
+    VerAll,
+    Ver(crate::library::CompatibilityBadge),
+    Status(u8),
+    Os(u8),
+    Sort(LibrarySort),
+    CompletionAll,
+    Completion(&'static str),
+    Favorites,
+    Hidden,
+    SyncSteam,
+    CollectionAll,
+    Collection(String),
 }
 
 #[cfg(test)]

@@ -763,6 +763,34 @@ fn spawn_worker(lane: Lane, job: impl FnOnce() + Send + 'static) {
     };
     let _ = pool.send(Box::new(job));
 }
+#[derive(Clone, Default)]
+pub(crate) struct HeroImages {
+    pub hero: Option<Arc<RenderImage>>,
+    pub logo: Option<Arc<RenderImage>>,
+}
+
+fn decode_scaled(path: &str, max_width: u32) -> Option<Arc<RenderImage>> {
+    let bytes = fs::read(path).ok()?;
+    let decoded = image_codec::load_from_memory(&bytes).ok()?;
+    let scaled = if decoded.width() > max_width {
+        let height = ((decoded.height() as f64 * max_width as f64) / decoded.width() as f64)
+            .round()
+            .max(1.) as u32;
+        decoded.resize_exact(max_width, height, image_codec::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    Some(render(scaled.into_rgba8()))
+}
+
+pub(crate) fn load_hero(backend: &Backend, game: &LibraryGame) -> HeroImages {
+    let assets = backend.hero_assets(game);
+    HeroImages {
+        hero: assets.hero.as_deref().and_then(|p| decode_scaled(p, 1280)),
+        logo: assets.logo.as_deref().and_then(|p| decode_scaled(p, 520)),
+    }
+}
+
 fn render(mut pixels: image_codec::RgbaImage) -> Arc<RenderImage> {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);

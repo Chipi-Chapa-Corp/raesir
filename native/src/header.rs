@@ -34,6 +34,10 @@ pub struct HeaderState {
     pub add_modal_open: bool,
     pub focused: Option<crate::desktop_pad::HeaderTarget>,
     pub controls_pill: Option<crate::gamepad::GlyphFamily>,
+    pub console_mode: bool,
+    pub deck_shelf: crate::console::deck_mode::DeckShelf,
+    pub system_status: raesir_backend::overlay::system::SystemStatus,
+    pub gamepad_family: crate::gamepad::GlyphFamily,
     pub zoom: f32,
     pub viewport: f32,
 }
@@ -75,7 +79,6 @@ fn pill_width(buttons: usize) -> f32 {
 
 #[derive(Debug)]
 struct HeaderLayout {
-    rows: u8,
     search_width: f32,
     search_gap: f32,
     top_button_width: f32,
@@ -84,10 +87,6 @@ struct HeaderLayout {
 }
 
 impl HeaderState {
-    pub fn show_stores(&self) -> bool {
-        self.visible_stores.len() > 1
-    }
-
     pub fn active_extra_filters(&self) -> Vec<&'static str> {
         let mut active = Vec::new();
         if let Some(store) = self.store
@@ -173,7 +172,6 @@ impl HeaderState {
                 (7. + available.max(0.), BUTTON_WIDTH + delta, gap, gap, true)
             };
         HeaderLayout {
-            rows: 1,
             search_width: search_width.min(MAX_SEARCH_WIDTH),
             search_gap,
             top_button_width,
@@ -229,7 +227,7 @@ pub(crate) fn back_button(id: &'static str) -> Stateful<Div> {
     pill()
         .id(id)
         .h(rems(BAR_HEIGHT))
-        .gap(rems(0.4))
+        .gap(rems(0.45))
         .px(rems(0.65))
         .cursor_pointer()
         .child(icon("back"))
@@ -660,6 +658,18 @@ pub(crate) fn search_field(
 
 impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.state.console_mode {
+            return crate::console::deck_mode::render_deck_topbar(
+                self.state.deck_shelf,
+                self.state.gamepad_family,
+                &self.state.system_status,
+                self.state.downloads.clone(),
+                self.state.filters_open,
+                !self.state.active_extra_filters().is_empty(),
+                self.filters_bounds.clone(),
+                self.owner.clone(),
+            );
+        }
         let show_controls = crate::client_titlebar(window);
         let layout = self.state.layout();
         let top_button_width = layout.top_button_width;

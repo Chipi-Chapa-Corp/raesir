@@ -255,6 +255,7 @@ struct Launcher {
     row_height: f32,
     card_tilt: views::CardTilt,
     console_mode: bool,
+    deck: console::deck_mode::DeckState,
     pad_search_open: bool,
     desktop_pad: desktop_pad::DesktopPadState,
     osk: Option<console::osk::OskState>,
@@ -296,6 +297,7 @@ impl Launcher {
         cx.on_release_in(window, |this, window, _| {
             this.card_tilt.drop_all(window);
             this.artwork_cache.clear(window);
+            this.deck.clear_textures(window);
         })
         .detach();
         let focus = cx.focus_handle();
@@ -345,6 +347,10 @@ impl Launcher {
             add_modal_open: false,
             focused: None,
             controls_pill: start_console.then_some(gamepad::GlyphFamily::default()),
+            console_mode: start_console,
+            deck_shelf: console::deck_mode::DeckShelf::Home,
+            system_status: raesir_backend::overlay::system::SystemStatus::default(),
+            gamepad_family: gamepad::GlyphFamily::host_default(),
             zoom,
             viewport: f32::from(window.viewport_size().width),
         };
@@ -637,6 +643,7 @@ impl Launcher {
             row_height: 0.,
             card_tilt: views::CardTilt::default(),
             console_mode: start_console,
+            deck: console::deck_mode::DeckState::default(),
             pad_search_open: false,
             desktop_pad: {
                 let mut pad = desktop_pad::DesktopPadState::default();
@@ -646,10 +653,13 @@ impl Launcher {
                 pad
             },
             osk: None,
-            gamepad_family: gamepad::GlyphFamily::default(),
+            gamepad_family: gamepad::GlyphFamily::host_default(),
             gamepad_reader,
             _gamepad_task: gamepad_task,
         };
+        if start_console {
+            launcher.start_deck_status_polling(cx);
+        }
         if std::env::var_os("RAESIR_EAC_FIXTURE").is_some() {
             launcher.open_eac_setup(cx);
         }
@@ -1126,9 +1136,13 @@ impl Launcher {
         self.console_mode = !self.console_mode;
         if self.console_mode {
             self.desktop_pad.show();
+            self.deck.shelf = console::deck_mode::DeckShelf::Home;
+            self.start_deck_status_polling(cx);
         } else {
             self.osk = None;
             self.pad_search_open = false;
+            self.deck.menu_open = false;
+            self.deck.power_confirm = None;
             self.desktop_pad.hide();
         }
         window.focus(&self.focus, cx);
@@ -1137,8 +1151,8 @@ impl Launcher {
 
     pub(crate) fn open_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pad_search_open = true;
-        window.focus(&self.search.focus_handle(cx), cx);
         if self.console_mode {
+            window.focus(&self.focus, cx);
             let current = self.query.clone();
             self.open_osk(
                 if self.in_store_mode() {
@@ -1150,6 +1164,8 @@ impl Launcher {
                 &current,
                 cx,
             );
+        } else {
+            window.focus(&self.search.focus_handle(cx), cx);
         }
         cx.notify();
     }
@@ -1222,10 +1238,11 @@ impl Launcher {
                         }
                     }
                     OskTarget::ModProfileName => {
+                        let console_mode = self.console_mode;
                         if let Some(mods) = &self.mods {
                             mods.update(cx, |m, cx| {
                                 m.set_profile_name(&text, cx);
-                                m.on_pad(gamepad::Pad::A, window, cx);
+                                m.on_pad(gamepad::Pad::A, console_mode, window, cx);
                             });
                         }
                     }
@@ -1273,7 +1290,9 @@ impl Launcher {
                 self.gamepad_family = family;
                 if plugged && self.backend.console_on_connect() && !self.console_mode {
                     self.console_mode = true;
+                    self.deck.shelf = console::deck_mode::DeckShelf::Home;
                     self.desktop_pad.show();
+                    self.start_deck_status_polling(cx);
                 }
                 cx.notify();
             }
@@ -1301,29 +1320,92 @@ impl Launcher {
             self.apply_osk_action(action, window, cx);
             return;
         }
+        if self.console_mode && pad == gamepad::Pad::Select {
+            if self.active_running_game().is_none() {
+                self.toggle_deck_qam(cx);
+            } else {
+                self.toggle_overlay_window(cx);
+            }
+            return;
+        }
+        if self.console_mode && self.deck.qam_open {
+            self.on_deck_qam_pad(pad, window, cx);
+            return;
+        }
+        if self.console_mode && self.deck.menu_open {
+            self.on_deck_menu_pad(pad, window, cx);
+            return;
+        }
         if self.handle_modal_pad(pad, window, cx) {
             return;
         }
+        if self.console_mode && pad == gamepad::Pad::Start && self.mods.is_none() {
+            self.deck.menu_open = true;
+            self.deck.menu_focus = 0;
+            self.deck.power_confirm = None;
+            cx.notify();
+            return;
+        }
         if let Some(mods) = self.mods.clone() {
-            let osk_req = mods.update(cx, |m, cx| m.on_pad(pad, window, cx));
-            if self.console_mode
-                && let Some(target) = osk_req
-            {
-                let (title, initial) = match target {
-                    console::osk::OskTarget::ModSearch => {
-                        ("Search mods", mods.read(cx).current_query(cx))
+            let console_mode = self.console_mode;
+            match mods.update(cx, |m, cx| m.on_pad(pad, console_mode, window, cx)) {
+                mods::ModPadOutcome::Handled => {}
+                mods::ModPadOutcome::Close => {
+                    self.mods = None;
+                    window.focus(&self.focus, cx);
+                    cx.notify();
+                }
+                mods::ModPadOutcome::LaunchModded(key) => {
+                    self.action(key, "launch-modded", cx);
+                }
+                mods::ModPadOutcome::OpenOsk(target) => {
+                    if self.console_mode {
+                        let (title, initial) = match target {
+                            console::osk::OskTarget::ModSearch => {
+                                ("Search mods", mods.read(cx).current_query(cx))
+                            }
+                            console::osk::OskTarget::ModProfileName => {
+                                ("Profile name", mods.read(cx).current_profile_name(cx))
+                            }
+                            console::osk::OskTarget::LibrarySearch => {
+                                ("Search library", self.query.clone())
+                            }
+                        };
+                        self.open_osk(title, target, &initial, cx);
+                    } else if target == console::osk::OskTarget::ModSearch {
+                        mods.update(cx, |m, cx| m.focus_search(window, cx));
                     }
-                    console::osk::OskTarget::ModProfileName => {
-                        ("Profile name", mods.read(cx).current_profile_name(cx))
-                    }
-                    console::osk::OskTarget::LibrarySearch => ("Search library", self.query.clone()),
-                };
-                self.open_osk(title, target, &initial, cx);
+                }
             }
             return;
         }
         if let Some(details) = self.details.clone() {
-            details.update(cx, |page, cx| page.on_pad(pad, window, cx));
+            match details.update(cx, |page, cx| page.on_pad(pad, window, cx)) {
+                details::DetailsPadOutcome::Handled => {}
+                details::DetailsPadOutcome::Close => {
+                    self.details = None;
+                    cx.notify();
+                }
+                details::DetailsPadOutcome::OpenMods(key) => {
+                    self.open_mods(&key, window, cx);
+                }
+                details::DetailsPadOutcome::OpenGameSettings(key) => {
+                    self.open_game_settings(&key, window, cx);
+                }
+                details::DetailsPadOutcome::Action(key, kind) => match kind {
+                    "mods" => self.open_mods(&key, window, cx),
+                    "download" => {
+                        if !self.primary_download_action(&key, cx) {
+                            self.action(key, "install", cx);
+                        }
+                    }
+                    other => self.action(key, other, cx),
+                },
+            }
+            return;
+        }
+        if self.console_mode && self.deck.shelf == console::deck_mode::DeckShelf::Home {
+            self.on_deck_home_pad(pad, window, cx);
             return;
         }
         self.on_desktop_pad(pad, window, cx);
@@ -1891,10 +1973,16 @@ impl Launcher {
                     )
                 },
             );
+        let pad_focused = self
+            .desktop_pad
+            .focused_grid()
+            .and_then(|pos| self.visible.get(pos).copied())
+            == Some(i);
+        let deck_focused = self.console_mode && pad_focused;
         let actions =
             (can_uninstall || show_modded || has_primary || store_card_action.is_some()).then(|| {
                 div()
-                    .when(can_uninstall, |d| {
+                    .when(can_uninstall && !self.console_mode, |d| {
                         d.child(
                             action_button(("uninstall", i), "trash", "Uninstall")
                                 .size(rems(header::BUTTON_WIDTH))
@@ -1904,7 +1992,7 @@ impl Launcher {
                                 })),
                         )
                     })
-                    .when(show_modded, |d| {
+                    .when(show_modded && !self.console_mode, |d| {
                         d.child(
                             game_action_button(
                                 ("launch-modded", i),
@@ -1921,6 +2009,50 @@ impl Launcher {
                         )
                     })
                     .when(has_primary, |d| {
+                    if deck_focused {
+                        let fam = self.gamepad_family;
+                        let glyph = if playable { "play" } else { "install" };
+                        d.child(
+                            div()
+                                .id((play_button.map_or("action", PlayButton::element_id), i))
+                                .h(rems(header::BUTTON_WIDTH))
+                                .px(rems(0.55))
+                                .gap(rems(0.35))
+                                .rounded_full()
+                                .bg(rgb(theme::TEXT_HI))
+                                .text_color(rgb(0x141618))
+                                .shadow(theme::floating_shadow())
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .size(rems(1.5))
+                                        .rounded_full()
+                                        .bg(rgb(0x141618))
+                                        .text_color(rgb(theme::TEXT_HI))
+                                        .text_size(rems(CARD_TITLE_FONT_SIZE))
+                                        .font_weight(FontWeight::BOLD)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(fam.button_label(gamepad::Pad::A)),
+                                )
+                                .child(icon(glyph).size(rems(1.15)).text_color(rgb(0x141618)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    match play_button {
+                                        Some(button) if button.can_quit() => {
+                                            this.action(key.to_string(), "quit", cx)
+                                        }
+                                        None if !this.primary_download_action(&key, cx) => {
+                                            this.action(key.to_string(), action, cx);
+                                        }
+                                        _ => {}
+                                    }
+                                })),
+                        )
+                    } else {
                         d.child(
                             game_action_button(
                                 (play_button.map_or("action", PlayButton::element_id), i),
@@ -1943,7 +2075,8 @@ impl Launcher {
                                 }
                             })),
                         )
-                    })
+                    }
+                })
                     .when_some(store_card_action, |d, card_action| match card_action {
                         StoreCardAction::SteamFreeInstall {
                             offer_key,
@@ -2045,6 +2178,19 @@ impl Launcher {
         }
         .render(("poster", i), Some(badges), actions, self.zoom)
         .id(("card", i))
+        .when(pad_focused, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left(rems(width / self.zoom * 0.2))
+                    .right(rems(width / self.zoom * 0.2))
+                    .h(px(3.5))
+                    .rounded_full()
+                    .bg(rgb(theme::ACCENT))
+                    .shadow(theme::accent_glow(10.)),
+            )
+        })
         .on_prepaint(move |paint, _, _| bounds.set(paint.bounds))
         .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, window, cx| {
             let rect = move_bounds.get();
@@ -2237,6 +2383,10 @@ impl Render for Launcher {
             add_modal_open: self.sideload_modal.is_some(),
             focused: self.active_header_target(),
             controls_pill: show_controls_pill.then_some(self.gamepad_family),
+            console_mode: self.console_mode,
+            deck_shelf: self.deck.shelf,
+            system_status: self.deck.system_status.clone(),
+            gamepad_family: self.gamepad_family,
             zoom: self.zoom,
             viewport,
         };
@@ -2425,6 +2575,15 @@ impl Render for Launcher {
         .size_full();
         let checking_verification =
             self.active_verification().is_some() && self.compatibility.checking();
+        let deck_home_active = self.console_mode
+            && self.deck.shelf == console::deck_mode::DeckShelf::Home
+            && self.details.is_none()
+            && self.mods.is_none();
+        let deck_home_view = deck_home_active.then(|| self.render_deck_home(window, cx));
+        let deck_menu_view = (self.console_mode && self.deck.menu_open)
+            .then(|| self.render_deck_menu(cx));
+        let deck_qam_view = (self.console_mode && self.deck.qam_open)
+            .then(|| self.render_deck_qam(cx));
         let this = cx.weak_entity();
         let scroll_input = canvas(
             |_, _, _| (),
@@ -2872,11 +3031,13 @@ impl Render for Launcher {
                     cx.notify();
                 }
             }))
-            .when(self.details.is_none(), |d| {
+            .when(self.details.is_none() && !deck_home_active, |d| {
                 d.child(scroll_input).child(rows)
             })
+            .when_some(deck_home_view, |d, view| d.child(view))
             .when(
                 self.details.is_none()
+                    && !deck_home_active
                     && !self.starting
                     && self.visible.is_empty()
                     && !(self.in_store_mode() && self.store_loading),
@@ -2935,11 +3096,15 @@ impl Render for Launcher {
                     )
                 },
             )
-            .when(self.details.is_none(), |d| d.child(self.header.clone()))
+            .when(self.details.is_none() && self.mods.is_none(), |d| {
+                d.child(self.header.clone())
+            })
             .when(self.mods.is_none(), |d| {
                 d.when_some(self.details.clone(), |d, page| d.child(page))
             })
             .when_some(self.mods.clone(), |d, mods| d.child(mods))
+            .when_some(deck_menu_view, |d, menu| d.child(menu))
+            .when_some(deck_qam_view, |d, qam| d.child(qam))
             .when(client_titlebar(window) && !window.is_fullscreen(), |d| {
                 let drag_area = div().absolute().top_0().w_full().h(rems(0.6));
                 #[cfg(windows)]
@@ -2979,7 +3144,7 @@ impl Render for Launcher {
                         )
                         .absolute()
                         .top(rems(0.7))
-                        .right(rems(9.55))
+                        .right(rems(if self.console_mode { 1.1 } else { 9.55 }))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_downloads(cx))),
                     )
                 })

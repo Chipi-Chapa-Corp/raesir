@@ -324,7 +324,11 @@ impl Launcher {
         };
         div()
             .w_full()
-            .pt(rems(self.header_state.bottom() + BANNER_GAP))
+            .pt(rems(
+                self.header_state.bottom()
+                    + BANNER_GAP
+                    + if self.console_mode { 0.55 } else { 0. },
+            ))
             .px(rems(1.5))
             .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() && app_update.is_none() && diagnostic_banner.is_none() { 0. } else { BANNER_GAP }))
             .flex()

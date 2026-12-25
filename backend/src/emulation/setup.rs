@@ -208,9 +208,9 @@ pub(crate) fn inspect_setup_in(
         status.firmware_installed = Some(fw_dir.is_some_and(|dir| dir_has_nca_files(&dir)));
         if def_id == "eden" {
             let ini = eden_config_dir(home).join("qt-config.ini");
-            let ready = fs::read_to_string(&ini)
-                .ok()
-                .is_some_and(|text| text.contains("player_0_connected=true"));
+            let ready = fs::read_to_string(&ini).ok().is_some_and(|text| {
+                text.contains("player_0_connected=true") && text.contains("player_0_lstick=")
+            });
             status.controller_ready = Some(ready);
         }
     } else if def_id == "cemu" {
@@ -252,6 +252,17 @@ pub(crate) fn configure_emulator_in(
     deck_mode: bool,
     physical_abxy: bool,
 ) -> Result<Vec<String>, String> {
+    let controller = active_sdl_controller();
+    configure_emulator_with_controller(home, def_id, deck_mode, physical_abxy, &controller)
+}
+
+fn configure_emulator_with_controller(
+    home: &Path,
+    def_id: &str,
+    deck_mode: bool,
+    physical_abxy: bool,
+    controller: &SdlController,
+) -> Result<Vec<String>, String> {
     let mut applied = Vec::new();
     match def_id {
         "cemu" => {
@@ -267,9 +278,12 @@ pub(crate) fn configure_emulator_in(
                 let profiles_dir = cfg_dir.join("controllerProfiles");
                 fs::create_dir_all(&profiles_dir).map_err(|e| e.to_string())?;
                 let ctrl_path = profiles_dir.join("controller0.xml");
-                let xml = cemu_steam_deck_controller_xml(physical_abxy);
+                let xml = cemu_steam_deck_controller_xml_for(physical_abxy, controller);
                 write_atomic(&ctrl_path, xml.as_bytes())?;
-                applied.push("Cemu Steam Deck controller profile configured".into());
+                applied.push(format!(
+                    "Cemu Steam Deck controller profile configured ({})",
+                    controller.display_name
+                ));
             }
         }
         "eden" => {
@@ -277,10 +291,14 @@ pub(crate) fn configure_emulator_in(
             fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
             let ini_path = cfg_dir.join("qt-config.ini");
             let existing = fs::read_to_string(&ini_path).ok();
-            let patched = patch_eden_qt_config(existing.as_deref(), deck_mode);
+            let patched =
+                patch_eden_qt_config_for(existing.as_deref(), deck_mode, physical_abxy, controller);
             write_atomic(&ini_path, patched.as_bytes())?;
             if deck_mode {
-                applied.push("Eden Vulkan, Handheld mode & Steam Deck controller configured".into());
+                applied.push(format!(
+                    "Eden Vulkan, Handheld mode & controller configured ({})",
+                    controller.display_name
+                ));
             } else {
                 applied.push("Eden Vulkan & async shader defaults configured".into());
             }
@@ -406,15 +424,242 @@ fn upsert_xml_tag(section: &str, tag: &str, value: &str) -> String {
     section.to_owned()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdlController {
+    pub guid: String,
+    pub display_name: String,
+}
+
+impl SdlController {
+    pub fn steam_virtual_gamepad() -> Self {
+        Self {
+            guid: "030079f6de280000ff11000001000000".into(),
+            display_name: "Steam Virtual Gamepad".into(),
+        }
+    }
+}
+
+fn sdl_crc16(bytes: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &b in bytes {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xA001;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
+
+pub fn sdl_joystick_guid(
+    bustype: u16,
+    vendor: u16,
+    product: u16,
+    version: u16,
+    name: &str,
+) -> String {
+    let crc = if name.is_empty() {
+        0
+    } else {
+        sdl_crc16(name.as_bytes())
+    };
+    let mut bytes = [0u8; 16];
+    bytes[0..2].copy_from_slice(&bustype.to_le_bytes());
+    bytes[2..4].copy_from_slice(&crc.to_le_bytes());
+    bytes[4..6].copy_from_slice(&vendor.to_le_bytes());
+    bytes[8..10].copy_from_slice(&product.to_le_bytes());
+    bytes[12..14].copy_from_slice(&version.to_le_bytes());
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn sysfs_key_has_btn_south(cap_hex: &str) -> bool {
+    const BTN_SOUTH_BIT: usize = 0x130;
+    let words: Vec<u64> = cap_hex
+        .split_whitespace()
+        .filter_map(|w| u64::from_str_radix(w, 16).ok())
+        .collect();
+    let word_bits = usize::BITS as usize;
+    let idx_from_right = BTN_SOUTH_BIT / word_bits;
+    let bit = BTN_SOUTH_BIT % word_bits;
+    if idx_from_right >= words.len() {
+        return false;
+    }
+    let word = words[words.len() - 1 - idx_from_right];
+    (word & (1u64 << bit)) != 0
+}
+
+pub fn detect_active_sdl_controller(sys_input: &Path) -> Option<SdlController> {
+    let entries = fs::read_dir(sys_input).ok()?;
+    let mut candidates: Vec<(u8, String, SdlController)> = Vec::new();
+    for entry in entries.flatten() {
+        let entry_name = entry.file_name().to_string_lossy().into_owned();
+        if !entry_name.starts_with("event") {
+            continue;
+        }
+        let dev = entry.path().join("device");
+        let cap_key = fs::read_to_string(dev.join("capabilities/key")).unwrap_or_default();
+        if !sysfs_key_has_btn_south(&cap_key) {
+            continue;
+        }
+        let read_hex = |file: &str| {
+            fs::read_to_string(dev.join("id").join(file))
+                .ok()
+                .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
+        };
+        let (Some(bustype), Some(vendor), Some(product), Some(version)) = (
+            read_hex("bustype"),
+            read_hex("vendor"),
+            read_hex("product"),
+            read_hex("version"),
+        ) else {
+            continue;
+        };
+        let raw_name = fs::read_to_string(dev.join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let guid = sdl_joystick_guid(bustype, vendor, product, version, &raw_name);
+        let (priority, display_name) = if vendor == 0x28de && product == 0x11ff {
+            (0u8, "Steam Virtual Gamepad".to_owned())
+        } else if vendor == 0x28de && product == 0x1205 {
+            (
+                1u8,
+                if raw_name.is_empty() {
+                    "Steam Deck".to_owned()
+                } else {
+                    raw_name
+                },
+            )
+        } else {
+            (
+                2u8,
+                if raw_name.is_empty() {
+                    "Gamepad".to_owned()
+                } else {
+                    raw_name
+                },
+            )
+        };
+        candidates.push((
+            priority,
+            entry_name,
+            SdlController { guid, display_name },
+        ));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().next().map(|(_, _, ctrl)| ctrl)
+}
+
+fn active_sdl_controller() -> SdlController {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(ctrl) = detect_active_sdl_controller(Path::new("/sys/class/input")) {
+            return ctrl;
+        }
+    }
+    SdlController::steam_virtual_gamepad()
+}
+
+pub fn sync_controller_for_launch(client: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(home) = platform::home() else {
+            return;
+        };
+        let Some(controller) = detect_active_sdl_controller(Path::new("/sys/class/input")) else {
+            return;
+        };
+        let _ = sync_controller_for_launch_in(&home, client, &controller);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = client;
+    }
+}
+
+pub(crate) fn sync_controller_for_launch_in(
+    home: &Path,
+    client: &str,
+    controller: &SdlController,
+) -> Result<bool, String> {
+    let lower = client.to_ascii_lowercase();
+    if lower.contains("cemu") {
+        let ctrl_path = cemu_config_dir(home).join("controllerProfiles/controller0.xml");
+        let Ok(xml) = fs::read_to_string(&ctrl_path) else {
+            return Ok(false);
+        };
+        if !xml.contains("<profile>SteamDeck</profile>") {
+            return Ok(false);
+        }
+        let target_uuid = format!("0_{}", controller.guid);
+        let updated = upsert_xml_tag(&xml, "uuid", &target_uuid);
+        let updated = upsert_xml_tag(&updated, "display_name", &controller.display_name);
+        if updated != xml {
+            write_atomic(&ctrl_path, updated.as_bytes())?;
+            return Ok(true);
+        }
+    } else if lower.contains("eden") {
+        let ini_path = eden_config_dir(home).join("qt-config.ini");
+        let Ok(text) = fs::read_to_string(&ini_path) else {
+            return Ok(false);
+        };
+        let updated = replace_eden_sdl_guid(&text, &controller.guid);
+        if updated != text {
+            write_atomic(&ini_path, updated.as_bytes())?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn replace_eden_sdl_guid(ini: &str, new_guid: &str) -> String {
+    let mut out = String::with_capacity(ini.len());
+    for line in ini.split_inclusive('\n') {
+        if line.contains("engine:sdl")
+            && let Some(start) = line.find("guid:")
+        {
+            let rest = &line[start + 5..];
+            let end_rel = rest
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(rest.len());
+            if end_rel == 32 {
+                out.push_str(&line[..start + 5]);
+                out.push_str(new_guid);
+                out.push_str(&rest[end_rel..]);
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// Cemu's `EmulatedController::load` overwrites `m_mappings` with the last
 /// `<controller>` block, so emitting strictly one Steam Virtual Gamepad block
 /// guarantees Gaming Mode input works reliably on Steam Deck.
 pub fn cemu_steam_deck_controller_xml(physical_abxy: bool) -> String {
+    cemu_steam_deck_controller_xml_for(physical_abxy, &SdlController::steam_virtual_gamepad())
+}
+
+pub fn cemu_steam_deck_controller_xml_for(
+    physical_abxy: bool,
+    controller: &SdlController,
+) -> String {
     let (btn_a, btn_b, btn_x, btn_y) = if physical_abxy {
         (0, 1, 2, 3)
     } else {
         (1, 0, 3, 2)
     };
+    let guid = &controller.guid;
+    let display_name = &controller.display_name;
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <emulated_controller>
@@ -422,8 +667,8 @@ pub fn cemu_steam_deck_controller_xml(physical_abxy: bool) -> String {
     <profile>SteamDeck</profile>
     <controller>
         <api>SDLController</api>
-        <uuid>0_030079f6de280000ff11000001000000</uuid>
-        <display_name>Steam Virtual Gamepad</display_name>
+        <uuid>0_{guid}</uuid>
+        <display_name>{display_name}</display_name>
         <rumble>0</rumble>
         <axis>
             <deadzone>0.25</deadzone>
@@ -469,54 +714,101 @@ pub fn cemu_steam_deck_controller_xml(physical_abxy: bool) -> String {
     )
 }
 
+#[cfg(test)]
 fn patch_eden_qt_config(existing: Option<&str>, deck_mode: bool) -> String {
+    patch_eden_qt_config_for(
+        existing,
+        deck_mode,
+        true,
+        &SdlController::steam_virtual_gamepad(),
+    )
+}
+
+fn patch_eden_qt_config_for(
+    existing: Option<&str>,
+    deck_mode: bool,
+    physical_abxy: bool,
+    controller: &SdlController,
+) -> String {
     let mut lines: Vec<String> = existing
         .unwrap_or("")
         .lines()
         .map(str::to_owned)
         .collect();
 
-    let mut renderer_kv = vec![
-        ("backend\\default", "false"),
-        ("backend", "1"),
-        ("use_asynchronous_shaders\\default", "false"),
-        ("use_asynchronous_shaders", "true"),
+    let mut renderer_kv: Vec<(&str, String)> = vec![
+        ("backend\\default", "false".into()),
+        ("backend", "1".into()),
+        ("use_asynchronous_shaders\\default", "false".into()),
+        ("use_asynchronous_shaders", "true".into()),
     ];
-    let mut system_kv = Vec::new();
-    let mut controls_kv = vec![
-        ("player_0_connected\\default", "false"),
-        ("player_0_connected", "true"),
-        ("player_0_type\\default", "false"),
-        ("player_0_type", "0"),
+    let mut system_kv: Vec<(&str, String)> = Vec::new();
+    let mut controls_kv: Vec<(&str, String)> = vec![
+        ("player_0_connected\\default", "false".into()),
+        ("player_0_connected", "true".into()),
+        ("player_0_type\\default", "false".into()),
+        ("player_0_type", "0".into()),
     ];
     if deck_mode {
-        system_kv.push(("use_docked_mode\\default", "false"));
-        system_kv.push(("use_docked_mode", "false"));
-        renderer_kv.push(("resolution_setup\\default", "false"));
-        renderer_kv.push(("resolution_setup", "2"));
-        controls_kv.push((
-            "player_0_button_a",
-            "\"button:0,guid:030079f6de280000ff11000001000000,port:0,engine:sdl\"",
-        ));
-        controls_kv.push((
-            "player_0_button_b",
-            "\"button:1,guid:030079f6de280000ff11000001000000,port:0,engine:sdl\"",
-        ));
-        controls_kv.push((
-            "player_0_button_x",
-            "\"button:2,guid:030079f6de280000ff11000001000000,port:0,engine:sdl\"",
-        ));
-        controls_kv.push((
-            "player_0_button_y",
-            "\"button:3,guid:030079f6de280000ff11000001000000,port:0,engine:sdl\"",
-        ));
+        system_kv.push(("use_docked_mode\\default", "false".into()));
+        system_kv.push(("use_docked_mode", "false".into()));
+        renderer_kv.push(("resolution_setup\\default", "false".into()));
+        renderer_kv.push(("resolution_setup", "2".into()));
+
+        let guid = &controller.guid;
+        let (btn_a, btn_b, btn_x, btn_y) = if physical_abxy {
+            (0, 1, 2, 3)
+        } else {
+            (1, 0, 3, 2)
+        };
+        let sdl_btn = |b: u8| format!("\"button:{b},engine:sdl,guid:{guid},port:0\"");
+        let sdl_hat =
+            |dir: &str| format!("\"direction:{dir},engine:sdl,guid:{guid},hat:0,port:0\"");
+        let sdl_trigger = |axis: u8| {
+            format!("\"axis:{axis},direction:+,engine:sdl,guid:{guid},port:0,threshold:0.500000\"")
+        };
+        let sdl_stick = |ax: u8, ay: u8| {
+            format!(
+                "\"axis_x:{ax},axis_y:{ay},deadzone:0.150000,engine:sdl,guid:{guid},invert_x:+,invert_y:+,offset_x:0.000000,offset_y:0.000000,port:0,range:0.950000,threshold:0.500000\""
+            )
+        };
+
+        let bindings: [(&str, &str, String); 18] = [
+            ("player_0_button_a\\default", "player_0_button_a", sdl_btn(btn_a)),
+            ("player_0_button_b\\default", "player_0_button_b", sdl_btn(btn_b)),
+            ("player_0_button_x\\default", "player_0_button_x", sdl_btn(btn_x)),
+            ("player_0_button_y\\default", "player_0_button_y", sdl_btn(btn_y)),
+            ("player_0_button_l\\default", "player_0_button_l", sdl_btn(4)),
+            ("player_0_button_r\\default", "player_0_button_r", sdl_btn(5)),
+            ("player_0_button_zl\\default", "player_0_button_zl", sdl_trigger(2)),
+            ("player_0_button_zr\\default", "player_0_button_zr", sdl_trigger(5)),
+            ("player_0_button_minus\\default", "player_0_button_minus", sdl_btn(6)),
+            ("player_0_button_plus\\default", "player_0_button_plus", sdl_btn(7)),
+            ("player_0_button_home\\default", "player_0_button_home", sdl_btn(8)),
+            ("player_0_button_lstick\\default", "player_0_button_lstick", sdl_btn(9)),
+            ("player_0_button_rstick\\default", "player_0_button_rstick", sdl_btn(10)),
+            ("player_0_button_dup\\default", "player_0_button_dup", sdl_hat("up")),
+            ("player_0_button_ddown\\default", "player_0_button_ddown", sdl_hat("down")),
+            ("player_0_button_dleft\\default", "player_0_button_dleft", sdl_hat("left")),
+            ("player_0_button_dright\\default", "player_0_button_dright", sdl_hat("right")),
+            ("player_0_lstick\\default", "player_0_lstick", sdl_stick(0, 1)),
+        ];
+        for (def_key, key, val) in bindings {
+            controls_kv.push((def_key, "false".into()));
+            controls_kv.push((key, val));
+        }
+        controls_kv.push(("player_0_rstick\\default", "false".into()));
+        controls_kv.push(("player_0_rstick", sdl_stick(3, 4)));
     }
 
-    patch_ini_section(&mut lines, "Renderer", &renderer_kv);
-    if !system_kv.is_empty() {
-        patch_ini_section(&mut lines, "System", &system_kv);
+    fn as_refs<'a>(pairs: &'a [(&'static str, String)]) -> Vec<(&'static str, &'a str)> {
+        pairs.iter().map(|(k, v)| (*k, v.as_str())).collect()
     }
-    patch_ini_section(&mut lines, "Controls", &controls_kv);
+    patch_ini_section(&mut lines, "Renderer", &as_refs(&renderer_kv));
+    if !system_kv.is_empty() {
+        patch_ini_section(&mut lines, "System", &as_refs(&system_kv));
+    }
+    patch_ini_section(&mut lines, "Controls", &as_refs(&controls_kv));
 
     let mut out = lines.join("\n");
     if !out.ends_with('\n') {
@@ -986,6 +1278,71 @@ mod tests {
         assert!(patched.contains("backend=1"));
         assert!(patched.contains("use_docked_mode=false"));
         assert!(patched.contains("player_0_connected=true"));
+        assert!(patched.contains("player_0_button_a\\default=false"));
+        assert!(patched.contains("player_0_button_zl\\default=false"));
+        assert!(patched.contains("player_0_button_dup\\default=false"));
+        assert!(patched.contains("player_0_lstick\\default=false"));
+        assert!(patched.contains("player_0_rstick\\default=false"));
+        assert!(patched.contains("player_0_lstick=\"axis_x:0,axis_y:1"));
+        assert!(patched.contains("player_0_rstick=\"axis_x:3,axis_y:4"));
+        assert!(patched.contains("player_0_button_zl=\"axis:2,direction:+"));
+        assert!(patched.contains("player_0_button_zr=\"axis:5,direction:+"));
+    }
+
+    #[test]
+    fn sdl_guid_matches_steam_virtual_gamepad_and_live_controller_sync_updates_configs() {
+        assert_eq!(
+            sdl_joystick_guid(0x0003, 0x28de, 0x11ff, 0x0001, "Microsoft X-Box 360 pad 0"),
+            "030079f6de280000ff11000001000000"
+        );
+
+        let sys = tempfile::tempdir().unwrap();
+        let make_pad = |ev: &str, vid: &str, pid: &str, name: &str| {
+            let dev = sys.path().join(ev).join("device");
+            fs::create_dir_all(dev.join("id")).unwrap();
+            fs::create_dir_all(dev.join("capabilities")).unwrap();
+            fs::write(dev.join("id/bustype"), "0003\n").unwrap();
+            fs::write(dev.join("id/vendor"), format!("{vid}\n")).unwrap();
+            fs::write(dev.join("id/product"), format!("{pid}\n")).unwrap();
+            fs::write(dev.join("id/version"), "0001\n").unwrap();
+            fs::write(dev.join("name"), format!("{name}\n")).unwrap();
+            fs::write(dev.join("capabilities/key"), "1000000000000 0 0 0 0\n").unwrap();
+        };
+        make_pad("event5", "045e", "028e", "Xbox 360 Controller");
+        make_pad("event6", "28de", "1205", "Steam Deck");
+        let detected = detect_active_sdl_controller(sys.path()).unwrap();
+        assert_eq!(detected.display_name, "Steam Deck");
+
+        let home = tempfile::tempdir().unwrap();
+        configure_emulator_with_controller(
+            home.path(),
+            "cemu",
+            true,
+            true,
+            &SdlController::steam_virtual_gamepad(),
+        )
+        .unwrap();
+        configure_emulator_with_controller(
+            home.path(),
+            "eden",
+            true,
+            true,
+            &SdlController::steam_virtual_gamepad(),
+        )
+        .unwrap();
+
+        assert!(sync_controller_for_launch_in(home.path(), "Cemu", &detected).unwrap());
+        assert!(sync_controller_for_launch_in(home.path(), "Eden", &detected).unwrap());
+
+        let cemu_xml =
+            fs::read_to_string(home.path().join(".config/Cemu/controllerProfiles/controller0.xml"))
+                .unwrap();
+        assert!(cemu_xml.contains(&format!("<uuid>0_{}</uuid>", detected.guid)));
+        assert!(cemu_xml.contains("<display_name>Steam Deck</display_name>"));
+
+        let eden_ini = fs::read_to_string(home.path().join(".config/eden/qt-config.ini")).unwrap();
+        assert!(eden_ini.contains(&format!("guid:{}", detected.guid)));
+        assert!(!eden_ini.contains("030079f6de280000ff11000001000000"));
     }
 
     #[test]

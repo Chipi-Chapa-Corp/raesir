@@ -20,9 +20,10 @@ pub use install::{
 };
 pub use scan::{ScannedRom, clean_rom_title, scan_directory};
 pub use setup::{
-    EmulatorSetupStatus, ImportGamesReport, SwitchKeysReport, auto_configure_emulator,
-    configure_emulator, import_games, inspect_setup, install_switch_firmware, install_switch_keys,
-    is_steam_deck,
+    EmulatorSetupStatus, ImportGamesReport, SdlController, SwitchKeysReport,
+    auto_configure_emulator, configure_emulator, import_games, inspect_setup,
+    install_switch_firmware, install_switch_keys, is_steam_deck, sdl_joystick_guid,
+    sync_controller_for_launch,
 };
 pub use srm::{SrmParser, SrmScan, default_config_paths, find_config_file, load_config, parse_config_json};
 pub use steam_sync::{SteamShortcut, SteamSyncReport, compute_shortcut_appid, sync_emulated_to_steam};

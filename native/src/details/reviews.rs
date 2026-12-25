@@ -955,6 +955,53 @@ impl DetailsPage {
         }
     }
 
+    pub(super) fn available_lower_tabs(&self, data: Option<&Details>) -> Vec<super::extras::LowerTab> {
+        use super::extras::LowerTab;
+        let mut tabs = vec![LowerTab::Reviews];
+        if self.review_state.proton_available {
+            tabs.push(LowerTab::Proton);
+        }
+        if let Some(d) = data {
+            if !d.news.is_empty() {
+                tabs.push(LowerTab::News);
+            }
+            if !d.dlcs.is_empty() {
+                tabs.push(LowerTab::Dlc);
+            }
+            if !d.community.is_empty() {
+                tabs.push(LowerTab::Community);
+            }
+        }
+        tabs
+    }
+
+    pub(super) fn step_lower_tab(
+        &mut self,
+        delta: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::extras::LowerTab;
+        let tabs = self.available_lower_tabs(self.data.as_deref());
+        if tabs.len() <= 1 {
+            return;
+        }
+        let active = self.active_lower_tab(self.data.as_deref());
+        let idx = tabs.iter().position(|&t| t == active).unwrap_or(0) as isize;
+        let tab = tabs[(idx + delta).rem_euclid(tabs.len() as isize) as usize];
+        self.extras.tab = tab;
+        self.review_state.show_proton = tab == LowerTab::Proton;
+        if self.filter_menu.is_some() {
+            self.close_filter(window, cx);
+        }
+        if tab == LowerTab::Proton && !self.review_state.proton.loaded {
+            self.request_proton_reviews(false, false, cx);
+        }
+        self.pad_focus = Some(super::DetailsPadFocus::ReviewFilter(0));
+        self.scroll_to_reviews(window, cx);
+        cx.notify();
+    }
+
     fn review_heading(&self, data: Option<&Details>, cx: &mut Context<Self>) -> Div {
         use super::extras::LowerTab;
         let mut tabs: Vec<(LowerTab, String)> = vec![(LowerTab::Reviews, "Player Reviews".into())];
@@ -981,9 +1028,24 @@ impl DetailsPage {
         if tabs.len() == 1 {
             return heading("Player Reviews");
         }
+        let pad_family = self
+            .owner
+            .upgrade()
+            .filter(|o| o.read(cx).console_mode)
+            .map(|o| o.read(cx).gamepad_family);
         let active = self.active_lower_tab(data);
-        pill().self_start().p(rems(0.25)).gap(rems(0.25)).children(
-            tabs.into_iter().enumerate().map(|(idx, (tab, label))| {
+        pill()
+            .self_start()
+            .px(rems(0.55))
+            .py(rems(0.3))
+            .gap(rems(0.4))
+            .when_some(pad_family, |d, fam| {
+                d.child(crate::console::glyphs::glyph_badge(
+                    fam,
+                    crate::gamepad::Pad::LB,
+                ))
+            })
+            .children(tabs.into_iter().enumerate().map(|(idx, (tab, label))| {
                 let selected = tab == active;
                 text_button(("details-lower-tab", idx), label)
                     .rounded_full()
@@ -1006,8 +1068,13 @@ impl DetailsPage {
                             cx.notify();
                         }
                     }))
-            }),
-        )
+            }))
+            .when_some(pad_family, |d, fam| {
+                d.child(crate::console::glyphs::glyph_badge(
+                    fam,
+                    crate::gamepad::Pad::RB,
+                ))
+            })
     }
 
     fn steam_column<'a>(&'a self, page: &'a Page, recent: bool) -> ReviewColumn<'a> {

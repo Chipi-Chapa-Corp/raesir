@@ -25,6 +25,7 @@ use raesir_backend::{
             GamepadButton, InputOptions, OverlayEvent, OverlayToast, ToastKind, ToastQueue,
             diff_unlocked_achievements,
         },
+        system::{self, SystemStatus},
     },
     player_stats::PlayerStats,
     replay::backend::{ActiveSession, ReplayStatus},
@@ -35,8 +36,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-const CAPSULE_WIDTH: f32 = 368.;
-const CAPSULE_HEIGHT: f32 = 640.;
+const CAPSULE_WIDTH: f32 = 400.;
+const CAPSULE_HEIGHT: f32 = 680.;
 const TOAST_WIDTH: f32 = 340.;
 const TOAST_HEIGHT: f32 = 240.;
 
@@ -62,6 +63,8 @@ pub(crate) struct OverlayCapsule {
     audio: Option<AudioState>,
     media: Option<MediaPlayer>,
     controllers: Vec<ConnectedController>,
+    system: SystemStatus,
+    focus_row: usize,
     fps_limit_index: usize,
     mangohud_hidden: bool,
     replay_paused_session: bool,
@@ -81,7 +84,7 @@ impl OverlayCapsule {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        window.set_rem_size(px(14.));
+        window.set_rem_size(px(16.));
         let note_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let chat_input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let initial_social = backend.social_snapshot();
@@ -91,7 +94,7 @@ impl OverlayCapsule {
             loop {
                 let p = pids.clone();
                 let sb = poll_backend.clone();
-                let (audio_state, media_player, pads, snap) = cx
+                let (audio_state, media_player, pads, snap, sys) = cx
                     .background_executor()
                     .spawn(async move {
                         (
@@ -99,6 +102,7 @@ impl OverlayCapsule {
                             media::active_player(),
                             read_batteries(),
                             sb.social_snapshot(),
+                            system::read_system_status(),
                         )
                     })
                     .await;
@@ -108,6 +112,7 @@ impl OverlayCapsule {
                         this.media = media_player;
                         this.controllers = pads;
                         this.social = snap;
+                        this.system = sys;
                         cx.notify();
                     })
                     .is_ok();
@@ -125,6 +130,8 @@ impl OverlayCapsule {
             audio: None,
             media: None,
             controllers: Vec::new(),
+            system: system::read_system_status(),
+            focus_row: 0,
             fps_limit_index: 0,
             mangohud_hidden: false,
             replay_paused_session: false,
@@ -226,6 +233,29 @@ impl OverlayCapsule {
                             .child(title),
                     ),
             )
+            .when_some(self.system.battery_percent, |d, pct| {
+                let label = if self.system.battery_charging {
+                    format!("{pct}%⚡")
+                } else {
+                    format!("{pct}%")
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.25))
+                        .rounded_full()
+                        .bg(rgba(0xffffff14))
+                        .px(rems(0.55))
+                        .py(rems(0.22))
+                        .text_color(if pct <= 20 && !self.system.battery_charging {
+                            rgb(0xffa7a7)
+                        } else {
+                            rgb(0xdcece4)
+                        })
+                        .child(label),
+                )
+            })
             .when_some(battery, |d, bat| {
                 let label = if bat.charging {
                     format!("{}%⚡", bat.percent)
@@ -973,12 +1003,141 @@ impl OverlayCapsule {
         let owner_replay = self.owner.clone();
         let owner_shot = self.owner.clone();
 
+        let has_running_game = !self.context.pids.is_empty() && self.context.game.is_some();
+        let row_focus = |row: usize| self.tab == OverlayTab::Controls && self.focus_row == row;
+        let wifi_on = self.system.wifi_connected;
+        let bt_on = self.system.bluetooth_powered.unwrap_or(false);
+        let brightness = self.system.brightness_percent;
+        let running_key = self.context.game.as_ref().map(|g| g.key.clone());
+
+        let system_card = pill()
+            .w_full()
+            .rounded(rems(1.3))
+            .p(rems(0.85))
+            .border_1()
+            .border_color(if row_focus(0) {
+                rgb(theme::ACCENT)
+            } else {
+                rgba(0xffffff16)
+            })
+            .when(row_focus(0), |d| d.bg(rgba(theme::ACCENT_SOFT)))
+            .flex_col()
+            .items_stretch()
+            .gap(rems(0.55))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.4))
+                    .child(
+                        chip_button(
+                            "ov-wifi-toggle",
+                            if wifi_on { "Wi-Fi On" } else { "Wi-Fi Off" },
+                            wifi_on,
+                        )
+                        .flex_1()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let next = !wifi_on;
+                            this.system.wifi_connected = next;
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = system::toggle_wifi(next);
+                                })
+                                .detach();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        chip_button("ov-bt-toggle", if bt_on { "BT On" } else { "BT Off" }, bt_on)
+                            .flex_1()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let next = !bt_on;
+                                this.system.bluetooth_powered = Some(next);
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = system::toggle_bluetooth(next);
+                                    })
+                                    .detach();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(brightness, |d, pct| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(rems(0.4))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.4))
+                                .text_color(rgb(theme::TEXT_HI))
+                                .child(icon("sun").size(rems(1.1)))
+                                .child(format!("{pct}%")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(rems(0.3))
+                                .child(chip_button("ov-bright-dn", "−", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let next = pct.saturating_sub(10).max(5);
+                                        this.system.brightness_percent = Some(next);
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                let _ = system::set_brightness_percent(next);
+                                            })
+                                            .detach();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(chip_button("ov-bright-up", "+", false).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        let next = (pct + 10).min(100);
+                                        this.system.brightness_percent = Some(next);
+                                        cx.background_executor()
+                                            .spawn(async move {
+                                                let _ = system::set_brightness_percent(next);
+                                            })
+                                            .detach();
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
+                )
+            })
+            .when(has_running_game, |d| {
+                let key = running_key.clone().unwrap_or_default();
+                let owner_quit = self.owner.clone();
+                d.child(
+                    chip_button("ov-quit-game", "Quit Running Game", row_focus(6))
+                        .w_full()
+                        .text_color(rgb(theme::DANGER))
+                        .on_click(move |_, _, cx| {
+                            owner_quit
+                                .update(cx, |launcher, cx| {
+                                    launcher.quit_running_game(key.clone(), cx);
+                                    launcher.close_overlay_window(cx);
+                                })
+                                .ok();
+                        }),
+                )
+            });
+
         let actions_card = pill()
             .w_full()
             .rounded(rems(1.3))
             .p(rems(0.85))
             .border_1()
-            .border_color(rgba(0xffffff16))
+            .border_color(if row_focus(4) || row_focus(5) {
+                rgb(theme::ACCENT)
+            } else {
+                rgba(0xffffff16)
+            })
+            .when(row_focus(4) || row_focus(5), |d| d.bg(rgba(theme::ACCENT_SOFT)))
             .flex_col()
             .items_stretch()
             .gap(rems(0.6))
@@ -1076,12 +1235,22 @@ impl OverlayCapsule {
             .flex()
             .flex_col()
             .gap(rems(0.65))
+            .child(system_card)
             .child(actions_card)
-            .child(audio_card)
+            .child(audio_card.when(row_focus(1), |d| {
+                d.border_color(rgb(theme::ACCENT))
+                    .bg(rgba(theme::ACCENT_SOFT))
+            }))
             .when_some(media_card, |d, card| d.child(card));
 
         #[cfg(target_os = "linux")]
-        let stack = stack.child(self.render_linux_perf_card(cx));
+        let stack = stack.child(
+            self.render_linux_perf_card(cx)
+                .when(row_focus(2) || row_focus(3), |d| {
+                    d.border_color(rgb(theme::ACCENT))
+                        .bg(rgba(theme::ACCENT_SOFT))
+                }),
+        );
 
         stack
     }
@@ -1456,6 +1625,205 @@ impl OverlayCapsule {
             )
     }
 
+    pub(crate) fn on_gamepad(&mut self, button: GamepadButton, cx: &mut Context<Self>) {
+        match button {
+            GamepadButton::B => {
+                if self.tab == OverlayTab::Friends && self.chat_friend.is_some() {
+                    self.chat_friend = None;
+                    cx.notify();
+                    return;
+                }
+                self.owner
+                    .update(cx, |launcher, cx| launcher.close_overlay_window(cx))
+                    .ok();
+                return;
+            }
+            GamepadButton::LB => {
+                self.tab = match self.tab {
+                    OverlayTab::Controls => OverlayTab::Achievements,
+                    OverlayTab::Friends => OverlayTab::Controls,
+                    OverlayTab::Achievements => OverlayTab::Friends,
+                };
+                if self.tab == OverlayTab::Friends {
+                    self.social = self.backend.social_snapshot();
+                }
+                cx.notify();
+                return;
+            }
+            GamepadButton::RB => {
+                self.tab = match self.tab {
+                    OverlayTab::Controls => OverlayTab::Friends,
+                    OverlayTab::Friends => OverlayTab::Achievements,
+                    OverlayTab::Achievements => OverlayTab::Controls,
+                };
+                if self.tab == OverlayTab::Friends {
+                    self.social = self.backend.social_snapshot();
+                }
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
+
+        if self.tab != OverlayTab::Controls {
+            return;
+        }
+
+        let max_row = if !self.context.pids.is_empty() && self.context.game.is_some() {
+            6
+        } else {
+            5
+        };
+        match button {
+            GamepadButton::Up => {
+                self.focus_row = if self.focus_row == 0 {
+                    max_row
+                } else {
+                    self.focus_row - 1
+                };
+                cx.notify();
+            }
+            GamepadButton::Down => {
+                self.focus_row = if self.focus_row >= max_row {
+                    0
+                } else {
+                    self.focus_row + 1
+                };
+                cx.notify();
+            }
+            GamepadButton::Left | GamepadButton::Right => {
+                let delta: i8 = if button == GamepadButton::Right { 1 } else { -1 };
+                match self.focus_row {
+                    0 => {
+                        if let Some(pct) = self.system.brightness_percent {
+                            let next = (pct as i16 + i16::from(delta) * 10).clamp(5, 100) as u8;
+                            self.system.brightness_percent = Some(next);
+                            cx.background_executor()
+                                .spawn(async move {
+                                    let _ = system::set_brightness_percent(next);
+                                })
+                                .detach();
+                            cx.notify();
+                        }
+                    }
+                    1 => {
+                        let step = delta * 5;
+                        if let Some(a) = &mut self.audio {
+                            a.volume = (a.volume as i16 + i16::from(step)).clamp(0, 150) as u16;
+                            a.muted = false;
+                        }
+                        cx.background_executor()
+                            .spawn(async move {
+                                audio::step_master_volume(step);
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                    2 => {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let next = if delta > 0 {
+                                (self.fps_limit_index + 1).min(FPS_LIMIT_PRESETS.len() - 1)
+                            } else {
+                                self.fps_limit_index.saturating_sub(1)
+                            };
+                            if next != self.fps_limit_index {
+                                self.fps_limit_index = next;
+                                let limit = FPS_LIMIT_PRESETS[next];
+                                let pids = self.context.pids.clone();
+                                let hidden = self.mangohud_hidden;
+                                cx.background_executor()
+                                    .spawn(async move {
+                                        let _ = set_live_fps_limit(&pids, limit, hidden);
+                                    })
+                                    .detach();
+                                cx.notify();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            GamepadButton::A => match self.focus_row {
+                0 => {
+                    let next = !self.system.wifi_connected;
+                    self.system.wifi_connected = next;
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = system::toggle_wifi(next);
+                        })
+                        .detach();
+                    cx.notify();
+                }
+                1 => {
+                    if let Some(a) = &mut self.audio {
+                        let next = !a.muted;
+                        a.muted = next;
+                        cx.background_executor()
+                            .spawn(async move { audio::set_master_muted(next) })
+                            .detach();
+                        cx.notify();
+                    }
+                }
+                2 => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.fps_limit_index = (self.fps_limit_index + 1) % FPS_LIMIT_PRESETS.len();
+                        let limit = FPS_LIMIT_PRESETS[self.fps_limit_index];
+                        let pids = self.context.pids.clone();
+                        let hidden = self.mangohud_hidden;
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = set_live_fps_limit(&pids, limit, hidden);
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                }
+                3 => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.mangohud_hidden = !self.mangohud_hidden;
+                        let hidden = self.mangohud_hidden;
+                        let limit = FPS_LIMIT_PRESETS[self.fps_limit_index];
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = set_mangohud_override(Some(&MangoHudOverride {
+                                    hidden,
+                                    fps_limit: (limit > 0).then_some(limit),
+                                }));
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                }
+                4 => {
+                    self.owner
+                        .update(cx, |launcher, cx| launcher.trigger_screenshot(cx))
+                        .ok();
+                }
+                5 => {
+                    self.owner
+                        .update(cx, |launcher, cx| launcher.trigger_save_replay(cx))
+                        .ok();
+                }
+                6 => {
+                    if let Some(game) = &self.context.game {
+                        let key = game.key.clone();
+                        self.owner
+                            .update(cx, |launcher, cx| {
+                                launcher.quit_running_game(key, cx);
+                                launcher.close_overlay_window(cx);
+                            })
+                            .ok();
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
     fn render_achievements(&self) -> Div {
         let Some(stats) = &self.context.stats else {
             return pill()
@@ -1547,10 +1915,16 @@ impl Render for OverlayCapsule {
             .flex_col()
             .gap(rems(0.55))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                if ev.keystroke.key == "escape" {
-                    this.owner
-                        .update(cx, |launcher, cx| launcher.close_overlay_window(cx))
-                        .ok();
+                match ev.keystroke.key.as_str() {
+                    "escape" => this.on_gamepad(GamepadButton::B, cx),
+                    "up" => this.on_gamepad(GamepadButton::Up, cx),
+                    "down" => this.on_gamepad(GamepadButton::Down, cx),
+                    "left" => this.on_gamepad(GamepadButton::Left, cx),
+                    "right" => this.on_gamepad(GamepadButton::Right, cx),
+                    "enter" => this.on_gamepad(GamepadButton::A, cx),
+                    "[" => this.on_gamepad(GamepadButton::LB, cx),
+                    "]" => this.on_gamepad(GamepadButton::RB, cx),
+                    _ => {}
                 }
             }))
             .child(self.render_header(cx))
@@ -1583,7 +1957,7 @@ impl OverlayToastView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        window.set_rem_size(px(14.));
+        window.set_rem_size(px(16.));
         let tick_queue = queue.clone();
         let ticker = cx.spawn(async move |this, cx| {
             loop {
@@ -1693,6 +2067,7 @@ impl Render for OverlayToastView {
 
 pub(crate) struct OverlayRuntime {
     pub capsule_window: Option<AnyWindowHandle>,
+    pub capsule_entity: Option<Entity<OverlayCapsule>>,
     pub toast_window: Option<AnyWindowHandle>,
     pub toasts: Arc<Mutex<ToastQueue>>,
     pub watcher: Option<InputWatcher>,
@@ -1705,6 +2080,7 @@ impl Default for OverlayRuntime {
     fn default() -> Self {
         Self {
             capsule_window: None,
+            capsule_entity: None,
             toast_window: None,
             toasts: Arc::new(Mutex::new(ToastQueue::default())),
             watcher: None,
@@ -1725,8 +2101,26 @@ fn open_overlay_surface<V: Render + 'static>(
     build: impl FnOnce(&mut Window, &mut Context<V>) -> V,
 ) -> Result<WindowHandle<V>, String> {
     let mut build = Some(build);
+    let display_bounds = cx
+        .primary_display()
+        .map(|d| d.bounds())
+        .unwrap_or_else(|| Bounds {
+            origin: point(px(0.), px(0.)),
+            size: size(px(1280.), px(800.)),
+        });
+    let fallback_origin = match edge {
+        OverlayEdge::Right => point(
+            (display_bounds.origin.x + display_bounds.size.width - px(width + 16.))
+                .max(display_bounds.origin.x + px(16.)),
+            display_bounds.origin.y + px(60.),
+        ),
+        OverlayEdge::Left => point(
+            display_bounds.origin.x + px(16.),
+            display_bounds.origin.y + px(60.),
+        ),
+    };
     let bounds = Bounds {
-        origin: point(px(24.), px(24.)),
+        origin: fallback_origin,
         size: size(px(width), px(height)),
     };
 
@@ -1912,7 +2306,13 @@ impl Launcher {
                                                 })
                                                 .detach();
                                         }
-                                        OverlayEvent::Navigate(_) => {}
+                                        OverlayEvent::Navigate(button) => {
+                                            if let Some(capsule) = this.overlay.capsule_entity.clone() {
+                                                capsule.update(cx, |cap, cx| {
+                                                    cap.on_gamepad(button, cx);
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                             })
@@ -1976,6 +2376,10 @@ impl Launcher {
     }
 
     pub(crate) fn toggle_overlay_window(&mut self, cx: &mut Context<Self>) {
+        if self.console_mode && self.active_running_game().is_none() {
+            self.toggle_deck_qam(cx);
+            return;
+        }
         if self.overlay.capsule_window.is_some() {
             self.close_overlay_window(cx);
         } else {
@@ -2015,6 +2419,7 @@ impl Launcher {
             move |window, cx| OverlayCapsule::new(backend, owner, context, window, cx),
         ) {
             Ok(handle) => {
+                self.overlay.capsule_entity = handle.entity(cx).ok();
                 self.overlay.capsule_window = Some(handle.into());
             }
             Err(error) => {
@@ -2029,6 +2434,7 @@ impl Launcher {
         if let Some(watcher) = &self.overlay.watcher {
             watcher.notify_close();
         }
+        self.overlay.capsule_entity = None;
         if let Some(handle) = self.overlay.capsule_window.take() {
             let _ = handle.update(cx, |_, window, _| window.remove_window());
         }

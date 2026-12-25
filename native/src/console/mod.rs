@@ -1,3 +1,4 @@
+pub mod deck_mode;
 pub mod glyphs;
 pub mod osk;
 

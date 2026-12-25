@@ -215,6 +215,26 @@ impl Launcher {
         cx.notify();
     }
 
+    pub(crate) fn cycle_statistics_period(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(cur) = self.stats_modal.as_ref().map(|s| s.period) else {
+            return;
+        };
+        let all = StatsPeriod::ALL;
+        let idx = all.iter().position(|&p| p == cur).unwrap_or(0) as isize;
+        let next = all[(idx + delta).rem_euclid(all.len() as isize) as usize];
+        self.set_statistics_period(next, cx);
+    }
+
+    pub(crate) fn scroll_statistics(&mut self, delta_y: f32, cx: &mut Context<Self>) {
+        let Some(state) = self.stats_modal.as_ref() else {
+            return;
+        };
+        let cur = state.scroll.offset();
+        let next_y = (f32::from(cur.y) - delta_y).min(0.);
+        state.scroll.set_offset(point(cur.x, px(next_y)));
+        cx.notify();
+    }
+
     fn set_statistics_period(&mut self, period: StatsPeriod, cx: &mut Context<Self>) {
         let titles = self.game_title_map();
         let Some(state) = self.stats_modal.as_mut() else {
@@ -228,7 +248,7 @@ impl Launcher {
         cx.notify();
     }
 
-    fn step_statistics_period(&mut self, delta: i32, cx: &mut Context<Self>) {
+    pub(crate) fn step_statistics_period(&mut self, delta: i32, cx: &mut Context<Self>) {
         let titles = self.game_title_map();
         let today = today_utc();
         let Some(state) = self.stats_modal.as_mut() else {
@@ -471,7 +491,7 @@ impl Launcher {
             .items_center()
             .justify_between()
             .child(back)
-            .when(crate::client_titlebar(window), |d| {
+            .when(crate::client_titlebar(window) && !self.console_mode, |d| {
                 d.child(header::window_controls(
                     cx.weak_entity(),
                     header::BUTTON_WIDTH,
@@ -487,18 +507,26 @@ impl Launcher {
     ) -> Div {
         let back = header::pill()
             .id("stats-back-library")
-            .px(rems(1.05))
+            .px(rems(0.65))
             .h(rems(3.0))
-            .gap(rems(0.5))
+            .gap(rems(0.45))
             .cursor_pointer()
             .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
             .child(icon("back").size(rems(1.15)))
-            .child(
-                div()
-                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Library"),
-            )
+            .when(self.console_mode, |d| {
+                d.child(crate::console::glyphs::glyph_badge(
+                    self.gamepad_family,
+                    crate::gamepad::Pad::B,
+                ))
+            })
+            .when(!self.console_mode, |d| {
+                d.child(
+                    div()
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Library"),
+                )
+            })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.close_statistics(cx);
             }));
@@ -519,7 +547,7 @@ impl Launcher {
                     .items_center()
                     .gap(rems(0.6))
                     .child(right_controls)
-                    .when(crate::client_titlebar(window), |d| {
+                    .when(crate::client_titlebar(window) && !self.console_mode, |d| {
                         d.child(header::window_controls(
                             cx.weak_entity(),
                             header::BUTTON_WIDTH,
@@ -650,42 +678,65 @@ impl Launcher {
             .items_center()
             .gap(rems(0.5))
             .child(
-                header::pill().children(StatsPeriod::ALL.into_iter().enumerate().map(
-                    |(idx, choice)| {
-                        let active = choice == period;
-                        div()
-                            .id(("stats-period", idx))
-                            .px(rems(0.85))
-                            .py(rems(0.35))
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .bg(if active {
-                                rgba(0xffffff24)
-                            } else {
-                                rgba(0x00000000)
-                            })
-                            .text_color(if active {
-                                rgb(theme::TEXT_HI)
-                            } else {
-                                rgb(theme::TEXT_MID)
-                            })
-                            .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(theme::TEXT_HI)))
-                            .child(choice.label())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.set_statistics_period(choice, cx);
-                            }))
-                    },
-                )),
+                header::pill()
+                    .px(rems(0.55))
+                    .gap(rems(0.35))
+                    .when(self.console_mode, |d| {
+                        d.child(crate::console::glyphs::glyph_badge(
+                            self.gamepad_family,
+                            crate::gamepad::Pad::LB,
+                        ))
+                    })
+                    .children(StatsPeriod::ALL.into_iter().enumerate().map(
+                        |(idx, choice)| {
+                            let active = choice == period;
+                            div()
+                                .id(("stats-period", idx))
+                                .px(rems(0.85))
+                                .py(rems(0.35))
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .bg(if active {
+                                    rgba(0xffffff24)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .text_color(if active {
+                                    rgb(theme::TEXT_HI)
+                                } else {
+                                    rgb(theme::TEXT_MID)
+                                })
+                                .hover(|s| s.bg(rgba(0xffffff1a)).text_color(rgb(theme::TEXT_HI)))
+                                .child(choice.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_statistics_period(choice, cx);
+                                }))
+                        },
+                    ))
+                    .when(self.console_mode, |d| {
+                        d.child(crate::console::glyphs::glyph_badge(
+                            self.gamepad_family,
+                            crate::gamepad::Pad::RB,
+                        ))
+                    }),
             )
             .when(period != StatsPeriod::AllTime, |d| {
                 d.child(
                     header::pill()
+                        .px(rems(0.55))
+                        .gap(rems(0.35))
+                        .when(self.console_mode, |d| {
+                            d.child(crate::console::glyphs::glyph_badge(
+                                self.gamepad_family,
+                                crate::gamepad::Pad::LT,
+                            ))
+                        })
                         .child(
                             header::button("stats-prev", "back", false).on_click(cx.listener(
                                 |this, _, _, cx| {
@@ -709,7 +760,17 @@ impl Launcher {
                                         this.step_statistics_period(1, cx);
                                     }))
                                 }),
-                        ),
+                        )
+                        .when(self.console_mode, |d| {
+                            d.child(
+                                div()
+                                    .when(!can_step_forward, |d| d.opacity(0.35))
+                                    .child(crate::console::glyphs::glyph_badge(
+                                        self.gamepad_family,
+                                        crate::gamepad::Pad::RT,
+                                    )),
+                            )
+                        }),
                 )
             });
 
@@ -1149,18 +1210,18 @@ impl Launcher {
             .relative()
             .flex_1()
             .min_w_0()
-            .h(rems(15.5))
+            .min_h(rems(15.5))
             .rounded(rems(2.0))
             .overflow_hidden()
             .cursor_pointer()
             .bg(rgba(0x162b3d96))
             .hover(|s| s.bg(rgba(0x1d384fba)))
-            .px(rems(2.2))
-            .py(rems(1.8))
+            .px(rems(1.65))
+            .py(rems(1.5))
             .flex()
             .items_stretch()
             .justify_between()
-            .gap(rems(1.2))
+            .gap(rems(1.0))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_steam_replay(current_year, false, cx);
             }))
@@ -1171,20 +1232,24 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .justify_between()
+                    .gap(rems(0.85))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(rems(0.55))
+                            .gap(rems(0.5))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(rems(0.7))
-                                    .child(icon("steam").size(rems(1.75)).text_color(rgb(0x66c0f4)))
+                                    .gap(rems(0.55))
+                                    .min_w_0()
+                                    .child(icon("steam").size(rems(1.55)).flex_none().text_color(rgb(0x66c0f4)))
                                     .child(
                                         div()
-                                            .text_size(rems(2.05))
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(rems(1.65))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(theme::TEXT_HI))
                                             .child("Steam Replay"),
@@ -1246,18 +1311,18 @@ impl Launcher {
             .relative()
             .flex_1()
             .min_w_0()
-            .h(rems(15.5))
+            .min_h(rems(15.5))
             .rounded(rems(2.0))
             .overflow_hidden()
             .cursor_pointer()
             .bg(rgba(0x2e1f1c96))
             .hover(|s| s.bg(rgba(0x3d2925ba)))
-            .px(rems(2.2))
-            .py(rems(1.8))
+            .px(rems(1.65))
+            .py(rems(1.5))
             .flex()
             .items_stretch()
             .justify_between()
-            .gap(rems(1.2))
+            .gap(rems(1.0))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.open_year_in_review(current_year, cx);
             }))
@@ -1268,24 +1333,29 @@ impl Launcher {
                     .flex()
                     .flex_col()
                     .justify_between()
+                    .gap(rems(0.85))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(rems(0.55))
+                            .gap(rems(0.5))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(rems(0.7))
+                                    .gap(rems(0.55))
+                                    .min_w_0()
                                     .child(
                                         icon("star")
-                                            .size(rems(1.7))
+                                            .size(rems(1.5))
+                                            .flex_none()
                                             .text_color(rgb(theme::ACCENT)),
                                     )
                                     .child(
                                         div()
-                                            .text_size(rems(2.05))
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(rems(1.65))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(rgb(theme::TEXT_HI))
                                             .child("Year in review"),

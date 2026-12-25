@@ -296,12 +296,17 @@ impl AppShell {
             )
         };
         let bounds = Bounds::centered(None, size(px(1440.), px(960.)), cx);
+        let initial_bounds = if start_console {
+            WindowBounds::Fullscreen(bounds)
+        } else {
+            WindowBounds::Maximized(bounds)
+        };
         let shell_for_window = shell.clone();
         let launch_for_window = launch_key;
         let handle = cx
             .open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Maximized(bounds)),
+                    window_bounds: Some(initial_bounds),
                     titlebar: Some(TitlebarOptions {
                         title: Some("Raesir".into()),
                         appears_transparent: true,

@@ -808,17 +808,20 @@ impl Launcher {
                             .text_color(rgb(theme::TEXT_DIM))
                             .text_center()
                             .child(if starting {
-                                "Starting Steam silently in the background…".to_owned()
+                                "Connecting to Steam…".to_owned()
+                            } else if self.deck.system_status.network
+                                == raesir_backend::overlay::system::NetworkStatus::Offline
+                            {
+                                "You are offline. Reconnect to chat and join games.".into()
                             } else {
                                 snap.error.clone().unwrap_or_else(|| {
-                                    "Start Steam silently in the background to chat and join games."
-                                        .into()
+                                    "Steam social bridge is disconnected.".into()
                                 })
                             }),
                     )
                     .when(snap.steam_available && !starting, |d| {
                         d.child(
-                            primary_join_button("friends-start-steam-btn", "Start Steam")
+                            primary_join_button("friends-start-steam-btn", "Connect")
                                 .mt(rems(0.35))
                                 .h(rems(2.35))
                                 .px(rems(1.1))

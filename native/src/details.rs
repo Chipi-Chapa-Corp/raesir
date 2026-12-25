@@ -112,6 +112,15 @@ pub(crate) enum DetailsPadFocus {
     ReviewFilter(usize),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DetailsPadOutcome {
+    Handled,
+    Close,
+    OpenMods(String),
+    OpenGameSettings(String),
+    Action(String, &'static str),
+}
+
 pub struct DetailsPage {
     pad_focus: Option<DetailsPadFocus>,
     game: LibraryGame,
@@ -129,6 +138,9 @@ pub struct DetailsPage {
     compatibility: Option<crate::library::CompatibilityStatus>,
     poster: Option<Arc<RenderImage>>,
     poster_blur: Option<Arc<RenderImage>>,
+    hero_image: Option<Arc<RenderImage>>,
+    hero_logo: Option<Arc<RenderImage>>,
+    hero_task: Option<Task<()>>,
     backend: Arc<Backend>,
     owner: WeakEntity<Launcher>,
     data: Option<Arc<Details>>,
@@ -217,6 +229,9 @@ impl DetailsPage {
             compatibility: None,
             poster_blur: poster.as_deref().and_then(crate::artwork::blurred_render),
             poster,
+            hero_image: None,
+            hero_logo: None,
+            hero_task: None,
             backend,
             owner,
             data: None,
@@ -840,12 +855,16 @@ impl Launcher {
             page.steam_claim_available = steam_claim_available;
             page.epic_v2_checkout_available = epic_v2_checkout_available;
             page.pending_store_offer = pending_store_offer;
+            if self.console_mode || self.desktop_pad.visible {
+                page.pad_focus = Some(DetailsPadFocus::Action(0));
+            }
             page
         });
         page.update(cx, |page, cx| {
             page.update_play_button(self, cx);
             page.update_compatibility(self, cx);
             page.load(cx);
+            page.load_hero(cx);
             page.load_stats(cx);
             page.load_hltb(false, cx);
             page.check_proton_reviews(cx);
@@ -890,6 +909,26 @@ impl Launcher {
 impl DetailsPage {
     pub(crate) fn game(&self) -> &LibraryGame {
         &self.game
+    }
+
+    pub(crate) fn load_hero(&mut self, cx: &mut Context<Self>) {
+        if self.mod_context.is_some() {
+            return;
+        }
+        let backend = self.backend.clone();
+        let game = self.game.clone();
+        self.hero_task = Some(cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { crate::artwork::load_hero(&backend, &game) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.hero_image = loaded.hero;
+                this.hero_logo = loaded.logo;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     pub(crate) fn set_hltb_entry(
@@ -1093,6 +1132,9 @@ impl DetailsPage {
         if self.game.store_page.is_some() {
             kinds.push("store");
         }
+        if self.store_offers.is_empty() {
+            kinds.push("game-settings");
+        }
         if installed_here
             && self.game.uninstall.is_some()
             && !self.download_progress.as_ref().is_some_and(|p| p.active())
@@ -1140,7 +1182,7 @@ impl DetailsPage {
         pad: crate::gamepad::Pad,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> DetailsPadOutcome {
         use crate::gamepad::Pad;
         if self.achievements_open {
             match pad {
@@ -1164,7 +1206,7 @@ impl DetailsPage {
                 }
                 _ => {}
             }
-            return true;
+            return DetailsPadOutcome::Handled;
         }
 
         if let Some((kind, active)) = self.filter_menu {
@@ -1190,39 +1232,39 @@ impl DetailsPage {
                 }
                 _ => {}
             }
-            return true;
+            return DetailsPadOutcome::Handled;
         }
 
         if let Some(player) = self.player.clone() {
             match pad {
                 Pad::A => {
                     player.update(cx, |p, _| p.toggle_pause());
-                    return true;
+                    return DetailsPadOutcome::Handled;
                 }
                 Pad::Left => {
                     player.update(cx, |p, _| p.seek_by(-10.));
-                    return true;
+                    return DetailsPadOutcome::Handled;
                 }
                 Pad::Right => {
                     player.update(cx, |p, _| p.seek_by(10.));
-                    return true;
+                    return DetailsPadOutcome::Handled;
                 }
                 Pad::X => {
                     player.update(cx, |p, _| p.toggle_mute());
-                    return true;
+                    return DetailsPadOutcome::Handled;
                 }
                 Pad::Y => {
                     player.update(cx, |p, cx| p.toggle_fullscreen(window, cx));
-                    return true;
+                    return DetailsPadOutcome::Handled;
                 }
                 Pad::B => {
                     if self.exit_fullscreen(window, cx) {
-                        return true;
+                        return DetailsPadOutcome::Handled;
                     }
                     self.player = None;
                     self.player_events = None;
                     cx.notify();
-                    return true;
+                    return DetailsPadOutcome::Handled;
                 }
                 _ => {}
             }
@@ -1231,26 +1273,20 @@ impl DetailsPage {
         match pad {
             Pad::ScrollUp => {
                 self.scroll_by(-220., window, cx);
-                return true;
+                return DetailsPadOutcome::Handled;
             }
             Pad::ScrollDown => {
                 self.scroll_by(220., window, cx);
-                return true;
+                return DetailsPadOutcome::Handled;
             }
             Pad::B => {
                 if let Some(context) = &self.mod_context
                     && let Some(browser) = context.browser.upgrade()
                 {
                     browser.update(cx, |b, cx| b.close_mod_details(window, cx));
-                    return true;
+                    return DetailsPadOutcome::Handled;
                 }
-                if let Some(owner) = self.owner.upgrade() {
-                    owner.update(cx, |this, cx| {
-                        this.details = None;
-                        cx.notify();
-                    });
-                }
-                return true;
+                return DetailsPadOutcome::Close;
             }
             _ => {}
         }
@@ -1265,7 +1301,21 @@ impl DetailsPage {
             .unwrap_or(0);
 
         match pad {
-            Pad::Up | Pad::LB => {
+            Pad::LB => {
+                self.step_lower_tab(-1, window, cx);
+            }
+            Pad::RB => {
+                self.step_lower_tab(1, window, cx);
+            }
+            Pad::LT => {
+                self.scroll_by(-380., window, cx);
+                cx.notify();
+            }
+            Pad::RT => {
+                self.scroll_by(380., window, cx);
+                cx.notify();
+            }
+            Pad::Up => {
                 if section_index > 0 {
                     let next = sections[section_index - 1];
                     self.pad_focus = Some(next);
@@ -1280,7 +1330,7 @@ impl DetailsPage {
                 }
                 cx.notify();
             }
-            Pad::Down | Pad::RB => {
+            Pad::Down => {
                 if section_index + 1 < sections.len() {
                     let next = sections[section_index + 1];
                     self.pad_focus = Some(next);
@@ -1325,18 +1375,16 @@ impl DetailsPage {
                 cx.notify();
             }
             Pad::X => {
-                if matches!(current, DetailsPadFocus::ReviewFilter(_)) && self.has_proton_reviews()
+                if raesir_backend::mods::can_browse_mods(&self.game) {
+                    return DetailsPadOutcome::OpenMods(self.game.key.clone());
+                } else if matches!(current, DetailsPadFocus::ReviewFilter(_))
+                    && self.has_proton_reviews()
                 {
                     self.review_state.show_proton = !self.review_state.show_proton;
                     if self.review_state.show_proton && !self.review_state.proton.loaded {
                         self.request_proton_reviews(false, false, cx);
                     }
                     cx.notify();
-                } else if let Some(owner) = self.owner.upgrade()
-                    && raesir_backend::mods::can_browse_mods(&self.game)
-                {
-                    let key = self.game.key.clone();
-                    owner.update(cx, |this, cx| this.open_mods(&key, window, cx));
                 }
             }
             Pad::Y => {
@@ -1374,17 +1422,10 @@ impl DetailsPage {
                             {
                                 cx.open_url(url);
                             }
-                        } else if let Some(owner) = self.owner.upgrade() {
-                            let key = self.game.key.clone();
-                            owner.update(cx, |this, cx| match kind {
-                                "mods" => this.open_mods(&key, window, cx),
-                                "download" => {
-                                    if !this.primary_download_action(&key, cx) {
-                                        this.action(key, "install", cx);
-                                    }
-                                }
-                                other => this.action(key, other, cx),
-                            });
+                        } else if kind == "game-settings" {
+                            return DetailsPadOutcome::OpenGameSettings(self.game.key.clone());
+                        } else {
+                            return DetailsPadOutcome::Action(self.game.key.clone(), kind);
                         }
                     }
                 }
@@ -1427,7 +1468,7 @@ impl DetailsPage {
             },
             _ => {}
         }
-        true
+        DetailsPadOutcome::Handled
     }
 
     fn close_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2013,16 +2054,30 @@ impl DetailsPage {
         let store_key = key.clone();
         let library_key = key.clone();
         let mut meta = div().flex_1().min_w_0().flex().flex_col().gap(rems(0.9));
+        let logo_banner = self.hero_logo.clone().map(|logo| {
+            let (w, h) = crate::console::deck_mode::logo_rems(&logo, 25., 4.8);
+            div().flex().items_end().child(
+                img(logo)
+                    .w(rems(w))
+                    .h(rems(h))
+                    .object_fit(ObjectFit::Contain),
+            )
+        });
         let mut title = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(rems(0.65))
-            .child(
-                bubble()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.game.title.clone()),
-            );
+            .when(logo_banner.is_none(), |d| {
+                d.child(
+                    bubble()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(self.game.title.clone()),
+                )
+            });
+        if let Some(banner) = logo_banner {
+            meta = meta.child(banner);
+        }
         let client = raesir_backend::catalog::client_label(&self.game.client);
         let handoff =
             self.game.in_library && raesir_backend::actions::library_handoff_allowed(&self.game);
@@ -2117,16 +2172,37 @@ impl DetailsPage {
                 );
         }
         let show_mods = raesir_backend::mods::can_browse_mods(&self.game);
+        let focused_action_kind = match self.pad_focus {
+            Some(DetailsPadFocus::Action(idx)) => self.details_action_kinds().get(idx).copied(),
+            _ => None,
+        };
+        let pad_family = self
+            .owner
+            .upgrade()
+            .filter(|o| o.read(cx).console_mode || o.read(cx).desktop_pad.visible)
+            .map(|o| o.read(cx).gamepad_family);
         if show_mods {
             let owner = self.owner.clone();
             let key = self.game.key.clone();
+            let focused = focused_action_kind == Some("mods");
             actions = actions.child(
                 bubble()
                     .id("details-mods")
                     .cursor_pointer()
                     .hover(|s| s.bg(rgba(BUBBLE_HOVER_BACKGROUND)))
+                    .when(focused, |d| {
+                        d.border_2()
+                            .border_color(rgb(crate::theme::ACCENT))
+                            .shadow(crate::theme::accent_glow(10.))
+                    })
                     .child(icon("mods"))
                     .child("Mods")
+                    .when_some(pad_family, |d, fam| {
+                        d.child(crate::console::glyphs::glyph_badge(
+                            fam,
+                            crate::gamepad::Pad::X,
+                        ))
+                    })
                     .on_click(move |_, window, cx| {
                         owner
                             .update(cx, |owner, cx| owner.open_mods(&key, window, cx))
@@ -2136,9 +2212,15 @@ impl DetailsPage {
         }
         let store_url = info.and_then(|v| v.store_url.clone());
         if self.game.store_page.is_some() || store_url.is_some() {
+            let focused = focused_action_kind == Some("store");
             title = title.child(
                 action_button("details-store", "store", "Open store page")
                     .size(rems(3.3))
+                    .when(focused, |d| {
+                        d.border_2()
+                            .border_color(rgb(crate::theme::ACCENT))
+                            .shadow(crate::theme::accent_glow(10.))
+                    })
                     .on_click(move |_, _, cx| {
                         if let Some(url) = &store_url {
                             if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
@@ -2155,6 +2237,7 @@ impl DetailsPage {
         if self.store_offers.is_empty() {
             let settings_owner = self.owner.clone();
             let settings_key = self.game.key.clone();
+            let focused = focused_action_kind == Some("game-settings");
             title = title.child(
                 action_button(
                     "details-game-settings",
@@ -2162,6 +2245,11 @@ impl DetailsPage {
                     "Game settings",
                 )
                 .size(rems(3.3))
+                .when(focused, |d| {
+                    d.border_2()
+                        .border_color(rgb(crate::theme::ACCENT))
+                        .shadow(crate::theme::accent_glow(10.))
+                })
                 .on_click(move |_, window, cx| {
                     settings_owner
                         .update(cx, |this, cx| {
@@ -2241,6 +2329,10 @@ impl DetailsPage {
             || self.game.launch.is_some()
             || working.is_some()
             || play_button.is_some();
+        let primary_focused = matches!(
+            focused_action_kind,
+            Some("quit" | "download" | "launch" | "install")
+        );
         actions = actions.when(show_primary, |d| {
             d.child(
                 game_action_button(
@@ -2257,6 +2349,11 @@ impl DetailsPage {
                 )
                 .h(rems(3.3))
                 .min_w(rems(3.3))
+                .when(primary_focused, |d| {
+                    d.border_2()
+                        .border_color(rgb(crate::theme::ACCENT))
+                        .shadow(crate::theme::accent_glow(12.))
+                })
                 .on_click(move |_, _, cx| {
                     action_owner
                         .update(cx, |this, cx| {
@@ -2290,6 +2387,7 @@ impl DetailsPage {
         if show_modded {
             let owner = self.owner.clone();
             let key = self.game.key.clone();
+            let focused = focused_action_kind == Some("launch-modded");
             actions = actions.child(
                 game_action_button(
                     "details-launch-modded",
@@ -2301,6 +2399,11 @@ impl DetailsPage {
                 )
                 .h(rems(3.3))
                 .min_w(rems(3.3))
+                .when(focused, |d| {
+                    d.border_2()
+                        .border_color(rgb(crate::theme::ACCENT))
+                        .shadow(crate::theme::accent_glow(10.))
+                })
                 .on_click(move |_, _, cx| {
                     owner
                         .update(cx, |this, cx| this.action(key.clone(), "launch-modded", cx))
@@ -3052,6 +3155,8 @@ impl Render for DetailsPage {
                     .map(|(_, image)| image)
                     .chain(this.extras.active_capture_image.take())
                     .chain(this.poster_blur.take())
+                    .chain(this.hero_image.take())
+                    .chain(this.hero_logo.take())
                 {
                     let _ = window.drop_image(image);
                 }
@@ -3066,13 +3171,30 @@ impl Render for DetailsPage {
             .mod_context
             .as_ref()
             .map(|context| context.browser.clone());
+        let pad_family = self
+            .owner
+            .upgrade()
+            .filter(|o| o.read(cx).console_mode || o.read(cx).desktop_pad.visible)
+            .map(|o| o.read(cx).gamepad_family);
+        let console_mode_back = self
+            .owner
+            .upgrade()
+            .is_some_and(|o| o.read(cx).console_mode);
         let back = header::back_button("details-back")
-            .child(if mod_back.is_some() {
-                "Mods"
-            } else if !self.store_offers.is_empty() {
-                "Store"
-            } else {
-                "Library"
+            .when_some(pad_family, |d, fam| {
+                d.child(crate::console::glyphs::glyph_badge(
+                    fam,
+                    crate::gamepad::Pad::B,
+                ))
+            })
+            .when(!console_mode_back || mod_back.is_some(), |d| {
+                d.child(if mod_back.is_some() {
+                    "Mods"
+                } else if !self.store_offers.is_empty() {
+                    "Store"
+                } else {
+                    "Library"
+                })
             })
             .on_click(move |_, window, cx| {
                 if let Some(browser) = &mod_back {
@@ -3352,6 +3474,43 @@ impl Render for DetailsPage {
         )
         .absolute()
         .inset_0();
+        let console_mode = self
+            .owner
+            .upgrade()
+            .is_some_and(|owner| owner.read(cx).console_mode);
+        let hero_backdrop = self.hero_image.clone().map(|hero| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(rems(32.))
+                .overflow_hidden()
+                .child(img(hero).size_full().object_fit(ObjectFit::Cover))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgba(0x000000cc), 0.),
+                    linear_color_stop(rgba(0x00000024), 1.),
+                )))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgba(0x00000038), 0.),
+                    linear_color_stop(rgba(0x000000ff), 1.),
+                )))
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(rems(13.))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(0x00000000), 0.),
+                            linear_color_stop(rgba(0x000000ff), 1.),
+                        )),
+                )
+        });
         div()
             .absolute()
             .inset_0()
@@ -3360,11 +3519,13 @@ impl Render for DetailsPage {
             .child(
                 div()
                     .id("details-scroll")
+                    .relative()
                     .size_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .on_prepaint(move |paint, _, _| scroll_bounds.set(paint.bounds))
-                    .child(body),
+                    .children(hero_backdrop)
+                    .child(div().relative().w_full().child(body)),
             )
             .when(!self.fullscreen, |d| {
                 d.child(
@@ -3376,7 +3537,7 @@ impl Render for DetailsPage {
                         .flex()
                         .justify_between()
                         .child(back)
-                        .when(crate::client_titlebar(window), |d| {
+                        .when(crate::client_titlebar(window) && !console_mode, |d| {
                             d.child(header::window_controls(
                                 self.owner.clone(),
                                 header::BUTTON_WIDTH,

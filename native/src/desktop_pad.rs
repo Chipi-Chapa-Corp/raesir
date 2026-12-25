@@ -36,6 +36,7 @@ pub enum DesktopFocus {
     Downloads(usize),
     Providers(usize),
     Eac(usize),
+    Filters(usize),
 }
 
 impl Default for DesktopFocus {
@@ -88,6 +89,11 @@ impl DesktopPadState {
     pub fn enter_game_menu(&mut self) {
         self.visible = true;
         self.focus = DesktopFocus::GameMenu(0);
+    }
+
+    pub fn enter_filters(&mut self) {
+        self.visible = true;
+        self.focus = DesktopFocus::Filters(0);
     }
 
     pub fn return_to_grid(&mut self, total: usize) {
@@ -180,6 +186,16 @@ impl DesktopPadState {
         }
         match self.focus {
             DesktopFocus::Eac(idx) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_filters(&self) -> Option<usize> {
+        if !self.visible {
+            return None;
+        }
+        match self.focus {
+            DesktopFocus::Filters(idx) => Some(idx),
             _ => None,
         }
     }
@@ -356,11 +372,15 @@ impl Launcher {
     }
 
     pub(crate) fn settings_item_count(&self) -> usize {
-        let base = 4;
-        if raesir_backend::mods::nexus_account::configured() {
-            base + 1
-        } else {
-            base
+        use crate::settings_ui::SettingsSection;
+        match self.settings_section {
+            SettingsSection::General => 5,
+            SettingsSection::Performance => 5 + usize::from(self.show_anti_lag_setting()),
+            SettingsSection::Overlay => 2,
+            SettingsSection::Library => 6,
+            SettingsSection::Sync => {
+                1 + usize::from(raesir_backend::mods::nexus_account::configured())
+            }
         }
     }
 
@@ -485,6 +505,20 @@ impl Launcher {
                 Pad::A => {
                     self.activate_settings_item(idx, window, cx);
                 }
+                Pad::LB | Pad::RB => {
+                    let sections = crate::settings_ui::SettingsSection::list(
+                        self.host == raesir_backend::model::Os::Linux,
+                    );
+                    let pos = sections
+                        .iter()
+                        .position(|&s| s == self.settings_section)
+                        .unwrap_or(0) as isize;
+                    let delta = if pad == Pad::LB { -1 } else { 1 };
+                    self.settings_section =
+                        sections[(pos + delta).rem_euclid(sections.len() as isize) as usize];
+                    self.desktop_pad.focus = DesktopFocus::Settings(0);
+                    cx.notify();
+                }
                 Pad::B | Pad::Start => {
                     self.menu = false;
                     self.desktop_pad.return_to_grid(self.visible.len());
@@ -566,6 +600,229 @@ impl Launcher {
             return true;
         }
 
+        if self.filters_open {
+            let count = self.filters_item_count().max(1);
+            let idx = self.desktop_pad.focused_filters().unwrap_or(0);
+            match pad {
+                Pad::Left | Pad::Up => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Filters(DesktopPadState::step_linear(idx, count, -1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::Right | Pad::Down => {
+                    self.desktop_pad.focus =
+                        DesktopFocus::Filters(DesktopPadState::step_linear(idx, count, 1));
+                    self.desktop_pad.show();
+                    cx.notify();
+                }
+                Pad::A => {
+                    self.activate_filters_item(idx, cx);
+                }
+                Pad::B | Pad::X => {
+                    self.filters_open = false;
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    cx.notify();
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if self.friends_panel.open {
+            if pad == Pad::B {
+                self.friends_panel.open = false;
+                self.friends_panel.status_menu_open = false;
+                self.desktop_pad.return_to_grid(self.visible.len());
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.stats_modal.is_some() {
+            match pad {
+                Pad::Left => {
+                    if self
+                        .stats_modal
+                        .as_mut()
+                        .is_some_and(|s| s.step_review_slide(-1))
+                    {
+                        cx.notify();
+                    }
+                }
+                Pad::Right => {
+                    if self
+                        .stats_modal
+                        .as_mut()
+                        .is_some_and(|s| s.step_review_slide(1))
+                    {
+                        cx.notify();
+                    }
+                }
+                Pad::LB => {
+                    if self
+                        .stats_modal
+                        .as_mut()
+                        .is_some_and(|s| s.step_review_slide(-1))
+                    {
+                        cx.notify();
+                    } else {
+                        self.cycle_statistics_period(-1, cx);
+                    }
+                }
+                Pad::RB => {
+                    if self
+                        .stats_modal
+                        .as_mut()
+                        .is_some_and(|s| s.step_review_slide(1))
+                    {
+                        cx.notify();
+                    } else {
+                        self.cycle_statistics_period(1, cx);
+                    }
+                }
+                Pad::LT => {
+                    self.step_statistics_period(-1, cx);
+                }
+                Pad::RT => {
+                    self.step_statistics_period(1, cx);
+                }
+                Pad::Up | Pad::ScrollUp => {
+                    self.scroll_statistics(-240., cx);
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    self.scroll_statistics(240., cx);
+                }
+                Pad::B => {
+                    self.dismiss_statistics(cx);
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if self.quick_launch.is_some() {
+            if pad == Pad::B {
+                self.close_quick_launch(window, cx);
+                self.desktop_pad.return_to_grid(self.visible.len());
+            }
+            return true;
+        }
+
+        if self.what_to_play.is_some() {
+            if pad == Pad::B {
+                self.what_to_play = None;
+                self.desktop_pad.return_to_grid(self.visible.len());
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.tierlist.is_some() {
+            if pad == Pad::B {
+                self.dismiss_tierlist_escape(window, cx);
+                self.desktop_pad.return_to_grid(self.visible.len());
+            }
+            return true;
+        }
+
+        if self.game_settings.is_some() {
+            if pad == Pad::B {
+                self.close_game_settings(window, cx);
+                self.desktop_pad.return_to_grid(self.visible.len());
+            }
+            return true;
+        }
+
+        if self.game_settings_modal.is_some() {
+            if pad == Pad::B {
+                self.save_and_close_launch_settings(cx);
+                self.desktop_pad.return_to_grid(self.visible.len());
+            }
+            return true;
+        }
+
+        if self.proton_modal.is_some() {
+            if pad == Pad::B {
+                self.close_proton_manager(cx);
+                self.desktop_pad.return_to_grid(self.visible.len());
+            }
+            return true;
+        }
+
+        if self.mangohud_modal.is_some() {
+            if pad == Pad::B {
+                self.close_mangohud_settings(cx);
+                self.desktop_pad.return_to_grid(self.visible.len());
+            }
+            return true;
+        }
+
+        if self.replay_game_settings.is_some() {
+            if pad == Pad::B {
+                self.replay_game_settings = None;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.overlay_modal_open {
+            if pad == Pad::B {
+                self.overlay_modal_open = false;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.replay_modal_open {
+            if pad == Pad::B {
+                self.replay_modal_open = false;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.diagnostic_log_open {
+            if pad == Pad::B {
+                self.diagnostic_log_open = false;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.saves_modal.is_some() {
+            if pad == Pad::B {
+                self.saves_modal = None;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.sync_modal.is_some() {
+            if pad == Pad::B {
+                self.sync_modal = None;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.storage_modal.is_some() {
+            if pad == Pad::B {
+                self.storage_modal = None;
+                cx.notify();
+            }
+            return true;
+        }
+
+        if self.sideload_modal.is_some() {
+            if pad == Pad::B {
+                self.sideload_modal = None;
+                cx.notify();
+            }
+            return true;
+        }
+
         false
     }
 
@@ -575,40 +832,91 @@ impl Launcher {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match idx {
-            0 => {
-                let backend = self.backend.clone();
-                backend.set_automatic_game_updates(!backend.automatic_game_updates());
-                cx.background_executor()
-                    .spawn(async move { backend.save_ui() })
-                    .detach();
-                self.check_game_updates(false, cx);
-                cx.notify();
+        use crate::settings_ui::SettingsSection;
+        match self.settings_section {
+            SettingsSection::General => match idx {
+                0 => {
+                    let backend = self.backend.clone();
+                    backend.set_automatic_game_updates(!backend.automatic_game_updates());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    self.check_game_updates(false, cx);
+                    cx.notify();
+                }
+                1 => {
+                    let backend = self.backend.clone();
+                    backend.set_exit_with_game(!backend.exit_with_game());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    cx.notify();
+                }
+                2 => self.toggle_close_to_tray(cx),
+                3 => self.toggle_start_with_system(cx),
+                4 => self.toggle_uri_handlers(cx),
+                _ => {}
+            },
+            SettingsSection::Performance => {
+                let show_anti_lag = self.show_anti_lag_setting();
+                let offset = if !show_anti_lag && idx >= 1 { idx + 1 } else { idx };
+                match offset {
+                    0 => self.update_launch_defaults(|d| d.gamemode = !d.gamemode, cx),
+                    1 => self.update_launch_defaults(|d| d.anti_lag = !d.anti_lag, cx),
+                    2 => self.update_launch_defaults(|d| d.wayland = !d.wayland, cx),
+                    3 => self.update_launch_defaults(|d| d.low_latency = !d.low_latency, cx),
+                    4 => self.open_proton_manager(None, cx),
+                    5 => self.open_mangohud_settings(None, cx),
+                    _ => {}
+                }
             }
-            1 => {
-                let backend = self.backend.clone();
-                backend.set_exit_with_game(!backend.exit_with_game());
-                cx.background_executor()
-                    .spawn(async move { backend.save_ui() })
-                    .detach();
-                cx.notify();
-            }
-            2 => {
-                let backend = self.backend.clone();
-                backend.set_console_on_connect(!backend.console_on_connect());
-                cx.background_executor()
-                    .spawn(async move { backend.save_ui() })
-                    .detach();
-                cx.notify();
-            }
-            3 => {
-                self.open_providers(cx);
-                self.desktop_pad.enter_providers();
-            }
-            4 if raesir_backend::mods::nexus_account::configured() => {
-                self.trigger_nexus_account_action(cx);
-            }
-            _ => {}
+            SettingsSection::Overlay => match idx {
+                0 => self.update_overlay_config(|c| c.enabled = !c.enabled, cx),
+                1 => self.open_replay_settings(cx),
+                _ => {}
+            },
+            SettingsSection::Library => match idx {
+                0 => {
+                    let backend = self.backend.clone();
+                    backend.set_always_show_drive_filter(!backend.always_show_drive_filter());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    self.sync_drive_filter_visibility(cx);
+                }
+                1 => {
+                    let backend = self.backend.clone();
+                    backend.set_always_show_linux_compatibility(
+                        !backend.always_show_linux_compatibility(),
+                    );
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    self.sync_linux_compatibility_visibility(cx);
+                }
+                2 => {
+                    let backend = self.backend.clone();
+                    backend.set_console_on_connect(!backend.console_on_connect());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    cx.notify();
+                }
+                3 => {
+                    self.open_providers(cx);
+                    self.desktop_pad.enter_providers();
+                }
+                4 => self.open_storage_modal(cx),
+                5 => self.open_statistics(cx),
+                _ => {}
+            },
+            SettingsSection::Sync => match idx {
+                0 => self.open_sync_modal(cx),
+                1 if raesir_backend::mods::nexus_account::configured() => {
+                    self.trigger_nexus_account_action(cx);
+                }
+                _ => {}
+            },
         }
     }
 
@@ -685,7 +993,24 @@ impl Launcher {
                         && let Some(game) = self.active_games().get(game_idx)
                     {
                         let key = game.source.key.clone();
-                        self.open_details(&key, cx);
+                        if self.console_mode {
+                            let scope = self.library_scope();
+                            let installed_here = game.installed(scope, self.host) == 1;
+                            let playable = installed_here && game.source.launch.is_some();
+                            let installable =
+                                scope != 2 && raesir_backend::actions::can_install(&game.source);
+                            if playable {
+                                self.action(key, "launch", cx);
+                            } else if installable {
+                                if !self.primary_download_action(&key, cx) {
+                                    self.action(key, "install", cx);
+                                }
+                            } else {
+                                self.open_details(&key, cx);
+                            }
+                        } else {
+                            self.open_details(&key, cx);
+                        }
                     }
                 }
                 DesktopFocus::Banner(idx) => {
@@ -700,8 +1025,40 @@ impl Launcher {
                 }
                 _ => {}
             },
-            Pad::X => {
+            Pad::RT if self.console_mode => {
                 if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus
+                    && let Some(&game_idx) = self.visible.get(vis_pos)
+                    && let Some(game) = self.active_games().get(game_idx)
+                {
+                    let key = game.source.key.clone();
+                    self.open_details(&key, cx);
+                }
+            }
+            Pad::LT if self.console_mode => {
+                if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus
+                    && let Some(&game_idx) = self.visible.get(vis_pos)
+                    && let Some(game) = self.active_games().get(game_idx)
+                {
+                    let key = game.source.key.clone();
+                    let actions = self.game_menu_actions(&key);
+                    if !actions.is_empty() {
+                        let center = point(
+                            px(self.header_state.viewport * 0.5 - self.zoom * 8.5),
+                            px(self.viewport_height * 0.35),
+                        );
+                        self.game_menu = Some((key, center));
+                        self.desktop_pad.enter_game_menu();
+                        cx.notify();
+                    }
+                }
+            }
+            Pad::X => {
+                if self.console_mode {
+                    self.toggle_filters(cx);
+                    if self.filters_open {
+                        self.desktop_pad.enter_filters();
+                    }
+                } else if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus
                     && let Some(&game_idx) = self.visible.get(vis_pos)
                     && let Some(game) = self.active_games().get(game_idx)
                 {
@@ -722,23 +1079,37 @@ impl Launcher {
                 self.open_pad_search(window, cx);
             }
             Pad::LB | Pad::RB => {
-                let current = ShelfTab::from_filters(self.access, self.status);
-                let next = ShelfTab::step(current, if pad == Pad::LB { -1 } else { 1 });
-                let (access, status) = next.to_filters();
-                self.access = access;
-                self.status = status;
-                if access == 3 {
-                    self.os = 0;
+                if self.console_mode {
+                    let next = self.deck.shelf.step(if pad == Pad::LB { -1 } else { 1 });
+                    self.set_deck_shelf(next, cx);
+                } else {
+                    let current = ShelfTab::from_filters(self.access, self.status);
+                    let next = ShelfTab::step(current, if pad == Pad::LB { -1 } else { 1 });
+                    let (access, status) = next.to_filters();
+                    self.access = access;
+                    self.status = status;
+                    if access == 3 {
+                        self.os = 0;
+                    }
+                    self.filter(cx);
                 }
-                self.filter(cx);
             }
             Pad::Start => {
-                self.menu = true;
-                self.desktop_pad.enter_settings();
-                cx.notify();
+                if self.console_mode {
+                    self.deck.menu_open = !self.deck.menu_open;
+                    self.deck.menu_focus = 0;
+                    self.deck.power_confirm = None;
+                    cx.notify();
+                } else {
+                    self.menu = true;
+                    self.desktop_pad.enter_settings();
+                    cx.notify();
+                }
             }
             Pad::Select => {
-                if self.download_summary().is_some() {
+                if self.console_mode {
+                    self.toggle_overlay_window(cx);
+                } else if self.download_summary().is_some() {
                     self.toggle_downloads(cx);
                     if self.downloads_open {
                         self.desktop_pad.enter_downloads();

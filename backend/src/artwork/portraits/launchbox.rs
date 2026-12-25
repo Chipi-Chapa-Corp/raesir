@@ -39,6 +39,62 @@ pub(super) fn portrait_for_title(
     Ok(None)
 }
 
+pub(super) fn hero_and_logo_for_title(
+    title: &str,
+    platform_hint: Option<&str>,
+    page: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let cleaned = crate::emulation::clean_rom_title(title);
+    let query = if cleaned.is_empty() { title } else { &cleaned };
+    let search = page(&format!(
+        "https://gamesdb.launchbox-app.com/games/results/{}%7C1",
+        catalog::encode(query)
+    ))?;
+    for path in title_candidates(&search, query, platform_hint) {
+        let html = page(&format!("https://gamesdb.launchbox-app.com{path}"))?;
+        let doc = Html::parse_document(&html);
+        let pair = select_hero_and_logo(&doc);
+        if pair.0.is_some() || pair.1.is_some() {
+            return Ok(pair);
+        }
+    }
+    Ok((None, None))
+}
+
+pub(super) fn select_hero_and_logo(doc: &Html) -> (Option<String>, Option<String>) {
+    let Ok(selector) = Selector::parse("img[alt][src]") else {
+        return (None, None);
+    };
+    let mut best_hero: Option<(u64, String)> = None;
+    let mut best_logo: Option<(u64, String)> = None;
+    for img in doc.select(&selector) {
+        let Some(alt) = img.value().attr("alt") else {
+            continue;
+        };
+        let Some(src) = img.value().attr("src") else {
+            continue;
+        };
+        if !src.starts_with("https://") {
+            continue;
+        }
+        let area = alt
+            .rsplit_once(" - ")
+            .and_then(|(_, dims)| dims.split_once('x'))
+            .and_then(|(w, h)| Some(w.parse::<u64>().ok()? * h.parse::<u64>().ok()?))
+            .unwrap_or(1);
+        if alt.contains(" - Fanart - Background") {
+            if best_hero.as_ref().is_none_or(|(best, _)| area > *best) {
+                best_hero = Some((area, src.to_owned()));
+            }
+        } else if alt.contains(" - Clear Logo") {
+            if best_logo.as_ref().is_none_or(|(best, _)| area > *best) {
+                best_logo = Some((area, src.to_owned()));
+            }
+        }
+    }
+    (best_hero.map(|(_, u)| u), best_logo.map(|(_, u)| u))
+}
+
 fn title_candidates(html: &str, title: &str, platform_hint: Option<&str>) -> Vec<String> {
     let doc = Html::parse_document(html);
     let links = Selector::parse("#cardsContainer a[href^='/games/details/']").unwrap();
