@@ -6,6 +6,8 @@ use raesir_backend::{
     steam_control::Progress,
 };
 use std::{
+    borrow::Cow,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -18,6 +20,11 @@ const CHECKPOINT_INTERVAL: Duration =
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Activity {
+    Shaders {
+        appid: u32,
+        percent: u8,
+        root: PathBuf,
+    },
     Starting(Instant),
     CancellingStart(Instant),
     Running(Vec<ProcessId>),
@@ -39,6 +46,7 @@ pub(crate) struct GameSession {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlayButton {
+    Shaders(u8),
     Starting,
     Quit,
     Quitting,
@@ -47,6 +55,7 @@ pub(crate) enum PlayButton {
 impl PlayButton {
     pub(crate) fn element_id(self) -> &'static str {
         match self {
+            Self::Shaders(_) => "game-shaders",
             Self::Starting => "game-starting",
             Self::Quit => "quit-game",
             Self::Quitting => "game-quitting",
@@ -54,19 +63,22 @@ impl PlayButton {
     }
 
     pub(crate) fn can_quit(self) -> bool {
-        matches!(self, Self::Starting | Self::Quit)
+        matches!(self, Self::Shaders(_) | Self::Starting | Self::Quit)
     }
 
-    pub(crate) fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> Cow<'static, str> {
         match self {
-            Self::Starting => "Starting…",
-            Self::Quit => "Quit",
-            Self::Quitting => "Quitting…",
+            Self::Shaders(0) => Cow::Borrowed("Shaders · Skip"),
+            Self::Shaders(pct) => Cow::Owned(format!("Shaders {pct}% · Skip")),
+            Self::Starting => Cow::Borrowed("Starting…"),
+            Self::Quit => Cow::Borrowed("Quit"),
+            Self::Quitting => Cow::Borrowed("Quitting…"),
         }
     }
 
     pub(crate) fn tooltip(self) -> &'static str {
         match self {
+            Self::Shaders(_) => "Processing Vulkan shaders — click to skip",
             Self::Starting => "Click to quit",
             Self::Quit => "Quit game",
             Self::Quitting => "Quitting…",
@@ -97,7 +109,7 @@ pub(crate) fn game_action_button(
     };
     let label = play
         .filter(|button| *button != PlayButton::Quit || idle_label.is_some())
-        .map(|button| button.label().to_owned())
+        .map(|button| button.label().into_owned())
         .or_else(|| progress.map(downloads::button_label))
         .or_else(|| idle_label.map(str::to_owned))
         .filter(|label| !label.is_empty());
@@ -133,6 +145,7 @@ fn next_transition(
     now: Instant,
 ) -> Transition {
     match activity {
+        Activity::Shaders { .. } => Transition::Unchanged,
         Activity::Starting(since) => {
             if let Some(processes) = observed {
                 Transition::Update(Activity::Running(processes.to_vec()))
@@ -200,6 +213,7 @@ impl Launcher {
         self.game_activity
             .get(key)
             .map(|session| match &session.activity {
+                Activity::Shaders { percent, .. } => PlayButton::Shaders(*percent),
                 Activity::Starting(_) => PlayButton::Starting,
                 Activity::Running(_) => PlayButton::Quit,
                 Activity::CancellingStart(_) | Activity::Quitting(_, _) => PlayButton::Quitting,
@@ -467,6 +481,20 @@ impl Launcher {
             return;
         };
         match &session.activity {
+            Activity::Shaders { appid, root, .. } => {
+                let appid = *appid;
+                let root = root.clone();
+                if let Some(flag) = self.shader_skips.get(&key) {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                session.activity = Activity::Starting(Instant::now());
+                self.refresh_game_activity(cx);
+                cx.background_executor()
+                    .spawn(async move {
+                        let _ = raesir_backend::steam_shader::skip(&root, appid);
+                    })
+                    .detach();
+            }
             Activity::Running(processes) => {
                 let processes = processes.clone();
                 self.dispatch_quit_processes(key, processes, cx);
@@ -764,6 +792,9 @@ mod tests {
 
     #[test]
     fn starting_button_can_quit_immediately() {
+        assert!(PlayButton::Shaders(67).can_quit());
+        assert_eq!(PlayButton::Shaders(0).label(), "Shaders · Skip");
+        assert_eq!(PlayButton::Shaders(67).label(), "Shaders 67% · Skip");
         assert!(PlayButton::Starting.can_quit());
         assert!(PlayButton::Quit.can_quit());
         assert!(!PlayButton::Quitting.can_quit());

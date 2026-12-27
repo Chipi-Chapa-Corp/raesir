@@ -683,7 +683,126 @@ impl Launcher {
             self.watch_downloads(cx);
         }
         let backend = self.backend.clone();
+        let steam_shader_target = launching
+            .then(|| backend.steam_launch_target(&key))
+            .flatten();
         cx.spawn(async move |this, cx| {
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            if let Some((steam_root, appid, install_path)) = steam_shader_target {
+                let ready_root = steam_root.clone();
+                let ready_install = install_path.clone();
+                let initial = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let _ = raesir_backend::client_control::ensure_steam_ready(
+                            &ready_root,
+                            appid,
+                            &ready_install,
+                        );
+                        raesir_backend::steam_shader::process(&ready_root, appid).ok()
+                    })
+                    .await;
+                if let Some(state) = initial.filter(|s| s.active) {
+                    let skip_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let skip_for_map = skip_flag.clone();
+                    let root_for_ui = steam_root.clone();
+                    let key_for_ui = key.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        this.shader_skips.insert(key_for_ui.clone(), skip_for_map);
+                        if let Some(session) = this.game_activity.get_mut(&key_for_ui) {
+                            session.activity = crate::game_activity::Activity::Shaders {
+                                appid,
+                                percent: state.percent(),
+                                root: root_for_ui,
+                            };
+                            this.refresh_game_activity(cx);
+                        }
+                    });
+                    let mut last_percent = state.percent();
+                    let deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
+                    while std::time::Instant::now() < deadline {
+                        let mut stopped = false;
+                        for _ in 0..4 {
+                            if skip_flag.load(std::sync::atomic::Ordering::SeqCst)
+                                || this.update(cx, |this, _| this.closing).unwrap_or(true)
+                            {
+                                stopped = true;
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(100))
+                                .await;
+                        }
+                        if stopped {
+                            break;
+                        }
+                        let poll_root = steam_root.clone();
+                        let polled = cx
+                            .background_executor()
+                            .spawn(async move {
+                                raesir_backend::steam_shader::poll(&poll_root).ok()
+                            })
+                            .await;
+                        match polled {
+                            Some(p) if p.active && p.appid == appid => {
+                                let pct = p.percent();
+                                if pct != last_percent {
+                                    last_percent = pct;
+                                    let key_for_ui = key.clone();
+                                    let root_for_ui = steam_root.clone();
+                                    let _ = this.update(cx, |this, cx| {
+                                        if let Some(session) =
+                                            this.game_activity.get_mut(&key_for_ui)
+                                            && matches!(
+                                                session.activity,
+                                                crate::game_activity::Activity::Shaders { .. }
+                                            )
+                                        {
+                                            session.activity =
+                                                crate::game_activity::Activity::Shaders {
+                                                    appid,
+                                                    percent: pct,
+                                                    root: root_for_ui,
+                                                };
+                                            this.refresh_game_activity(cx);
+                                        }
+                                    });
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    let key_for_ui = key.clone();
+                    let aborted = this
+                        .update(cx, |this, cx| {
+                            this.shader_skips.remove(&key_for_ui);
+                            if this.closing {
+                                this.pending_action = None;
+                                this.game_activity.remove(&key_for_ui);
+                                return true;
+                            }
+                            if let Some(session) = this.game_activity.get_mut(&key_for_ui)
+                                && matches!(
+                                    session.activity,
+                                    crate::game_activity::Activity::Shaders { .. }
+                                )
+                            {
+                                session.activity = crate::game_activity::Activity::Starting(
+                                    std::time::Instant::now(),
+                                );
+                                this.refresh_game_activity(cx);
+                            }
+                            false
+                        })
+                        .unwrap_or(true);
+                    if aborted {
+                        return;
+                    }
+                }
+            }
+            #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+            let _ = steam_shader_target;
             let action_key = key.clone();
             let (result, new_game_session) = cx
                 .background_executor()

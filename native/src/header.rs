@@ -306,6 +306,9 @@ pub(crate) fn settings_button(
             owner
                 .update(cx, |this, cx| {
                     this.menu = !this.menu;
+                    if this.menu {
+                        this.refresh_steam_shader_settings(cx);
+                    }
                     cx.notify();
                 })
                 .ok();

@@ -20,6 +20,14 @@ fn main() {
         );
         return;
     }
+    if args.len() == 5 && args[1] == "--steam-shader" {
+        raesir_backend::steam_shader::helper(
+            std::path::Path::new(&args[2]),
+            std::path::Path::new(&args[3]),
+            std::path::Path::new(&args[4]),
+        );
+        return;
+    }
     if args.len() == 6 && args[1] == "--game-details" {
         let game = raesir_backend::catalog::entry(
             &args[2].to_string_lossy(),

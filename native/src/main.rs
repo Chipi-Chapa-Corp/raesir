@@ -178,6 +178,9 @@ struct Launcher {
     pending_action: Option<String>,
     game_activity: HashMap<String, game_activity::GameSession>,
     game_activity_task: Option<Task<()>>,
+    shader_skips: HashMap<String, Arc<std::sync::atomic::AtomicBool>>,
+    steam_shaders: Option<raesir_backend::steam_shader::ShaderSettings>,
+    steam_shaders_busy: bool,
     window: AnyWindowHandle,
     download_operations: HashMap<String, raesir_backend::steam_control::Progress>,
     download_rates: downloads::DownloadRates,
@@ -569,6 +572,9 @@ impl Launcher {
             pending_action: None,
             game_activity: HashMap::new(),
             game_activity_task: None,
+            shader_skips: HashMap::new(),
+            steam_shaders: None,
+            steam_shaders_busy: false,
             window: window.window_handle(),
             download_operations: HashMap::new(),
             download_rates: downloads::DownloadRates::default(),
@@ -3421,6 +3427,14 @@ fn main() {
     }
     if args.len() == 5 && args[1] == "--steam-mods" {
         raesir_backend::mods::steam_helper(
+            std::path::Path::new(&args[2]),
+            std::path::Path::new(&args[3]),
+            std::path::Path::new(&args[4]),
+        );
+        return;
+    }
+    if args.len() == 5 && args[1] == "--steam-shader" {
+        raesir_backend::steam_shader::helper(
             std::path::Path::new(&args[2]),
             std::path::Path::new(&args[3]),
             std::path::Path::new(&args[4]),

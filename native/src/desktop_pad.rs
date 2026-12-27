@@ -375,7 +375,14 @@ impl Launcher {
         use crate::settings_ui::SettingsSection;
         match self.settings_section {
             SettingsSection::General => 5,
-            SettingsSection::Performance => 5 + usize::from(self.show_anti_lag_setting()),
+            SettingsSection::Performance => {
+                5 + usize::from(self.show_anti_lag_setting())
+                    + if self.show_steam_shader_settings() {
+                        2
+                    } else {
+                        0
+                    }
+            }
             SettingsSection::Overlay => 2,
             SettingsSection::Library => 6,
             SettingsSection::Sync => {
@@ -525,6 +532,9 @@ impl Launcher {
                     let delta = if pad == Pad::LB { -1 } else { 1 };
                     self.settings_section =
                         sections[(pos + delta).rem_euclid(sections.len() as isize) as usize];
+                    if self.settings_section == crate::settings_ui::SettingsSection::Performance {
+                        self.refresh_steam_shader_settings(cx);
+                    }
                     self.desktop_pad.focus = DesktopFocus::Settings(0);
                     cx.notify();
                 }
@@ -880,6 +890,8 @@ impl Launcher {
                     3 => self.update_launch_defaults(|d| d.low_latency = !d.low_latency, cx),
                     4 => self.open_proton_manager(None, cx),
                     5 => self.open_mangohud_settings(None, cx),
+                    6 => self.toggle_steam_shader_enabled(cx),
+                    7 => self.toggle_steam_shader_background(cx),
                     _ => {}
                 }
             }
@@ -1116,6 +1128,7 @@ impl Launcher {
                     cx.notify();
                 } else {
                     self.menu = true;
+                    self.refresh_steam_shader_settings(cx);
                     self.desktop_pad.enter_settings();
                     cx.notify();
                 }
@@ -1209,6 +1222,7 @@ impl Launcher {
             HeaderTarget::Settings => {
                 self.menu = !self.menu;
                 if self.menu {
+                    self.refresh_steam_shader_settings(cx);
                     self.desktop_pad.enter_settings();
                 }
                 cx.notify();

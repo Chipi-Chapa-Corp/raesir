@@ -295,6 +295,162 @@ fn expected_wineserver_from_command(
 }
 
 #[cfg(target_os = "linux")]
+const FLATPAK_STEAM_PV_WRAPPER: &str = "\
+orig_xrd=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\"\n\
+iso_xrd=\"$orig_xrd/raesir-pv/$1\"\n\
+runtime=\"$2\"\n\
+shift 2\n\
+mkdir -p \"$iso_xrd\"\n\
+XDG_RUNTIME_DIR=\"$iso_xrd\" exec \"$runtime\" -- /usr/bin/env XDG_RUNTIME_DIR=\"$orig_xrd\" \"$@\"";
+
+#[cfg(target_os = "linux")]
+fn pv_runtime_key(compat: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in compat.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let label: String = Path::new(compat)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    if label.is_empty() {
+        format!("{hash:016x}")
+    } else {
+        format!("{label}-{hash:016x}")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn split_flatpak_run<'a>(
+    program: &'a str,
+    args: &'a [String],
+) -> Option<(Vec<String>, &'a str, &'a [String])> {
+    if Path::new(program)
+        .file_name()
+        .is_some_and(|n| n == "flatpak")
+        && args.first().map(String::as_str) == Some("run")
+    {
+        return Some((Vec::new(), program, args));
+    }
+    let mut idx = 0;
+    let mut current = program;
+    loop {
+        let name = Path::new(current).file_name().and_then(|n| n.to_str())?;
+        if name == "gamemoderun" {
+            let next = args.get(idx)?;
+            if Path::new(next).file_name().is_some_and(|n| n == "flatpak")
+                && args.get(idx + 1).map(String::as_str) == Some("run")
+            {
+                let mut wrapper = Vec::with_capacity(idx + 1);
+                wrapper.push(program.to_owned());
+                wrapper.extend_from_slice(&args[..idx]);
+                return Some((wrapper, next.as_str(), &args[idx + 1..]));
+            }
+            current = next.as_str();
+            idx += 1;
+        } else if name == "gamescope" {
+            let sep = args[idx..].iter().position(|a| a == "--")? + idx;
+            let next = args.get(sep + 1)?;
+            if Path::new(next).file_name().is_some_and(|n| n == "flatpak")
+                && args.get(sep + 2).map(String::as_str) == Some("run")
+            {
+                let mut wrapper = Vec::with_capacity(sep + 2);
+                wrapper.push(program.to_owned());
+                wrapper.extend_from_slice(&args[..=sep]);
+                return Some((wrapper, next.as_str(), &args[sep + 2..]));
+            }
+            current = next.as_str();
+            idx = sep + 2;
+        } else {
+            return None;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_steam_linux_runtime(command: &str) -> bool {
+    command.contains("SteamLinuxRuntime") || command.contains("pressure-vessel")
+}
+
+#[cfg(target_os = "linux")]
+fn isolate_flatpak_steam_runtime(target: &ActionTarget, compat: &str) -> ActionTarget {
+    let ActionTarget::Command {
+        program,
+        args,
+        env,
+        cwd,
+    } = target
+    else {
+        return target.clone();
+    };
+    let Some((wrapper, flatpak_program, flatpak_args)) = split_flatpak_run(program, args) else {
+        return target.clone();
+    };
+    let Some(sep) = flatpak_args.iter().position(|arg| arg == "--") else {
+        return target.clone();
+    };
+    let Some(app_idx) = flatpak_args[..sep]
+        .iter()
+        .enumerate()
+        .skip(1)
+        .rfind(|(_, arg)| !arg.starts_with('-'))
+        .map(|(idx, _)| idx)
+    else {
+        return target.clone();
+    };
+    if flatpak_args[app_idx] != "com.valvesoftware.Steam" || sep != app_idx + 1 {
+        return target.clone();
+    }
+    let inner_args = &flatpak_args[sep + 1..];
+    if inner_args.is_empty() {
+        return target.clone();
+    }
+    let Some(cmd_idx) = flatpak_args[1..app_idx]
+        .iter()
+        .position(|arg| arg.starts_with("--command="))
+        .map(|idx| idx + 1)
+    else {
+        return target.clone();
+    };
+    let runtime = &flatpak_args[cmd_idx]["--command=".len()..];
+    if !is_steam_linux_runtime(runtime) {
+        return target.clone();
+    }
+
+    let mut rewritten = flatpak_args[..=app_idx].to_vec();
+    rewritten[cmd_idx] = "--command=/bin/sh".into();
+    rewritten.push("-c".into());
+    rewritten.push(FLATPAK_STEAM_PV_WRAPPER.into());
+    rewritten.push("raesir-pv".into());
+    rewritten.push(pv_runtime_key(compat));
+    rewritten.push(runtime.to_owned());
+    rewritten.extend(inner_args.iter().cloned());
+
+    if let Some(wrapper_prog) = wrapper.first() {
+        let mut wrapped = wrapper[1..].to_vec();
+        wrapped.push(flatpak_program.to_owned());
+        wrapped.extend(rewritten);
+        return ActionTarget::Command {
+            program: wrapper_prog.clone(),
+            args: wrapped,
+            env: env.clone(),
+            cwd: cwd.clone(),
+        };
+    }
+    ActionTarget::Command {
+        program: flatpak_program.to_owned(),
+        args: rewritten,
+        env: env.clone(),
+        cwd: cwd.clone(),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
     let ActionTarget::Command {
         program,
@@ -306,21 +462,7 @@ fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
         return None;
     };
     let expected_wineserver = expected_wineserver_from_command(program, args, env);
-    let (wrapper, effective_program, effective_args) =
-        if Path::new(program)
-            .file_name()
-            .is_some_and(|n| n == "gamemoderun")
-            && let Some((first, rest)) = args.split_first()
-        {
-            (vec![program.clone()], first.as_str(), rest)
-        } else {
-            (Vec::new(), program.as_str(), args.as_slice())
-        };
-    if Path::new(effective_program)
-        .file_name()
-        .is_some_and(|n| n == "flatpak")
-        && effective_args.first().map(String::as_str) == Some("run")
-    {
+    if let Some((wrapper, effective_program, effective_args)) = split_flatpak_run(program, args) {
         let sep = effective_args.iter().position(|arg| arg == "--")?;
         let app = effective_args[..sep]
             .iter()
@@ -357,12 +499,22 @@ fn parse_proton_launch(target: &ActionTarget) -> Option<ProtonLaunchSpec> {
             inner_args,
         });
     }
+    let (wrapper, effective_program, effective_args) =
+        if Path::new(program)
+            .file_name()
+            .is_some_and(|n| n == "gamemoderun")
+            && let Some((first, rest)) = args.split_first()
+        {
+            (vec![program.clone()], first.as_str(), rest)
+        } else {
+            (Vec::new(), program.as_str(), args.as_slice())
+        };
     let compat = env
         .get("STEAM_COMPAT_DATA_PATH")
         .or_else(|| env.get("WINEPREFIX"))
         .cloned()
         .or_else(|| {
-            args.iter().rev().find_map(|arg| {
+            effective_args.iter().rev().find_map(|arg| {
                 arg.strip_prefix("--env=STEAM_COMPAT_DATA_PATH=")
                     .or_else(|| arg.strip_prefix("--env=WINEPREFIX="))
                     .map(str::to_owned)
@@ -502,6 +654,7 @@ pub(crate) fn prepare_proton_launch(target: &ActionTarget) -> Result<PreparedLau
     let Some(spec) = parse_proton_launch(target) else {
         return Ok(PreparedLaunch::Direct(target.clone()));
     };
+    let fresh = isolate_flatpak_steam_runtime(target, &spec.compat);
     let Ok(decision) = query_proton_prefix(
         &spec.compat,
         spec.flatpak_app.as_deref(),
@@ -509,13 +662,13 @@ pub(crate) fn prepare_proton_launch(target: &ActionTarget) -> Result<PreparedLau
         false,
         false,
     ) else {
-        return Ok(PreparedLaunch::Direct(target.clone()));
+        return Ok(PreparedLaunch::Direct(fresh));
     };
     match decision {
-        PrefixDecision::LaunchFresh { .. } => Ok(PreparedLaunch::Direct(target.clone())),
+        PrefixDecision::LaunchFresh { .. } => Ok(PreparedLaunch::Direct(fresh)),
         PrefixDecision::EnterContainer { instance, env } => Ok(PreparedLaunch::ReusedContainer {
             target: build_enter_target(&spec, &instance, &env),
-            fallback: target.clone(),
+            fallback: fresh,
             compat: spec.compat,
         }),
         PrefixDecision::Error { message } => Err(message),
@@ -598,7 +751,7 @@ fn shortcuts_vdf_has_appid(bytes: &[u8], target: [u8; 4]) -> bool {
     })
 }
 
-pub(crate) fn steam_client_root(apps: &Path) -> Option<PathBuf> {
+pub fn steam_client_root(apps: &Path) -> Option<PathBuf> {
     let canonical_apps = apps.canonicalize().ok()?;
     apps.parent()
         .filter(|p| crate::steam_control::client_library_path(p).is_some())
@@ -1221,5 +1374,183 @@ mod tests {
             umu_spec.expected_wineserver.as_deref(),
             Some(wineserver.to_string_lossy().as_ref())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn flatpak_steam_runtime_isolation_wraps_direct_and_wrapped_launches_and_restores_xdg_runtime_dir()
+    {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+
+        let compat = "/steam/compatdata/3016445442";
+        let direct = ActionTarget::Command {
+            program: "/usr/bin/flatpak".into(),
+            args: vec![
+                "run".into(),
+                "--command=/steam/SteamLinuxRuntime_4/run".into(),
+                "--cwd=/games/WoT".into(),
+                format!("--env=STEAM_COMPAT_DATA_PATH={compat}"),
+                "--env=SteamAppId=3016445442".into(),
+                "com.valvesoftware.Steam".into(),
+                "--".into(),
+                "/steam/Proton - Experimental/proton".into(),
+                "runinprefix".into(),
+                "/games/WoT/WorldOfTanks.exe".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+        };
+
+        let isolated = isolate_flatpak_steam_runtime(&direct, compat);
+        let ActionTarget::Command {
+            program,
+            args,
+            env,
+            cwd,
+        } = &isolated
+        else {
+            panic!("expected command");
+        };
+        assert_eq!(program, "/usr/bin/flatpak");
+        assert!(env.is_empty());
+        assert!(cwd.is_none());
+        assert_eq!(args[0], "run");
+        assert_eq!(args[1], "--command=/bin/sh");
+        assert_eq!(args[2], "--cwd=/games/WoT");
+        assert_eq!(args[3], format!("--env=STEAM_COMPAT_DATA_PATH={compat}"));
+        assert_eq!(args[4], "--env=SteamAppId=3016445442");
+        assert_eq!(args[5], "com.valvesoftware.Steam");
+        assert_eq!(args[6], "-c");
+        assert_eq!(args[7], FLATPAK_STEAM_PV_WRAPPER);
+        assert_eq!(args[8], "raesir-pv");
+        assert_eq!(args[9], pv_runtime_key(compat));
+        assert_eq!(args[10], "/steam/SteamLinuxRuntime_4/run");
+        assert_eq!(
+            &args[11..],
+            [
+                "/steam/Proton - Experimental/proton",
+                "runinprefix",
+                "/games/WoT/WorldOfTanks.exe"
+            ]
+        );
+
+        assert_eq!(isolate_flatpak_steam_runtime(&isolated, compat), isolated);
+        assert_ne!(pv_runtime_key(compat), pv_runtime_key("/steam/compatdata/999"));
+
+        let gamescope_wrapped = ActionTarget::Command {
+            program: "/usr/bin/gamescope".into(),
+            args: vec![
+                "-W".into(),
+                "2560".into(),
+                "--".into(),
+                "/usr/bin/gamemoderun".into(),
+                "/app/bin/flatpak".into(),
+                "run".into(),
+                "--command=/steam/SteamLinuxRuntime_sniper/run".into(),
+                format!("--env=STEAM_COMPAT_DATA_PATH={compat}"),
+                "com.valvesoftware.Steam".into(),
+                "--".into(),
+                "/steam/Proton/proton".into(),
+                "runinprefix".into(),
+                "/games/Game.exe".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+        };
+        let gs_spec = parse_proton_launch(&gamescope_wrapped).unwrap();
+        assert_eq!(gs_spec.compat, compat);
+        assert_eq!(gs_spec.flatpak_app.as_deref(), Some("com.valvesoftware.Steam"));
+        let ActionTarget::Command {
+            program: gs_prog,
+            args: gs_args,
+            ..
+        } = isolate_flatpak_steam_runtime(&gamescope_wrapped, compat)
+        else {
+            panic!("expected command");
+        };
+        assert_eq!(gs_prog, "/usr/bin/gamescope");
+        assert_eq!(
+            &gs_args[..7],
+            [
+                "-W",
+                "2560",
+                "--",
+                "/usr/bin/gamemoderun",
+                "/app/bin/flatpak",
+                "run",
+                "--command=/bin/sh",
+            ]
+        );
+        assert_eq!(gs_args[10], FLATPAK_STEAM_PV_WRAPPER);
+        assert_eq!(gs_args[13], "/steam/SteamLinuxRuntime_sniper/run");
+
+        let non_runtime = ActionTarget::Command {
+            program: "/usr/bin/flatpak".into(),
+            args: vec![
+                "run".into(),
+                "--command=/usr/bin/true".into(),
+                "com.valvesoftware.Steam".into(),
+                "--".into(),
+                "arg".into(),
+            ],
+            env: Default::default(),
+            cwd: None,
+        };
+        assert_eq!(
+            isolate_flatpak_steam_runtime(&non_runtime, compat),
+            non_runtime
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let orig_xrd = dir.path().join("xrd");
+        std::fs::create_dir_all(&orig_xrd).unwrap();
+        let fake_runtime = dir.path().join("SteamLinuxRuntime_4/run");
+        std::fs::create_dir_all(fake_runtime.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fake_runtime,
+            "#!/bin/sh\nprintf 'RUNTIME_XRD=%s\\n' \"$XDG_RUNTIME_DIR\"\n[ \"$1\" = \"--\" ] && shift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_runtime).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_runtime, perms).unwrap();
+
+        let fake_proton = dir.path().join("Proton - Experimental/proton");
+        std::fs::create_dir_all(fake_proton.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fake_proton,
+            "#!/bin/sh\nprintf 'INNER_XRD=%s\\nARGS=%s|%s\\n' \"$XDG_RUNTIME_DIR\" \"$1\" \"$2\"\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_proton).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_proton, perms).unwrap();
+
+        let key = pv_runtime_key(compat);
+        let output = Command::new("/bin/sh")
+            .env("XDG_RUNTIME_DIR", &orig_xrd)
+            .args([
+                "-c",
+                FLATPAK_STEAM_PV_WRAPPER,
+                "raesir-pv",
+                &key,
+                fake_runtime.to_str().unwrap(),
+                fake_proton.to_str().unwrap(),
+                "runinprefix",
+                "/games/WoT/WorldOfTanks.exe",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "wrapper failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let expected_iso = orig_xrd.join("raesir-pv").join(&key);
+        assert!(expected_iso.is_dir());
+        assert!(stdout.contains(&format!("RUNTIME_XRD={}\n", expected_iso.display())));
+        assert!(stdout.contains(&format!("INNER_XRD={}\n", orig_xrd.display())));
+        assert!(stdout.contains("ARGS=runinprefix|/games/WoT/WorldOfTanks.exe\n"));
     }
 }

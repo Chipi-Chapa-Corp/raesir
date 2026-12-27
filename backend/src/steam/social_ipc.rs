@@ -360,176 +360,7 @@ mod native {
         }
     }
 
-    unsafe fn identity(object: Object, linux_name: &[u8], windows_name: &[u8]) -> bool {
-        if object.is_null() {
-            return false;
-        }
-        unsafe {
-            let table = *(object as *const *const *const c_void);
-            #[cfg(target_os = "linux")]
-            {
-                let _ = windows_name;
-                let info = *table.sub(1) as *const *const c_char;
-                if info.is_null() || (*info.add(1)).is_null() {
-                    return false;
-                }
-                CStr::from_ptr(*info.add(1)).to_bytes() == linux_name
-            }
-            #[cfg(windows)]
-            {
-                let _ = linux_name;
-                let locator = *table.sub(1) as *const u32;
-                if locator.is_null() || *locator != 1 {
-                    return false;
-                }
-                let image = (locator as *const u8).sub(*locator.add(5) as usize);
-                let name = image.add(*locator.add(3) as usize + 16).cast::<c_char>();
-                CStr::from_ptr(name).to_bytes() == windows_name
-            }
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    struct ModuleBounds {
-        base: usize,
-        end: usize,
-    }
-
-    #[cfg(target_os = "linux")]
-    fn module_bounds_for(addr: *const c_void) -> Option<ModuleBounds> {
-        let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
-        if unsafe { libc::dladdr(addr, &mut info) } == 0 || info.dli_fbase.is_null() {
-            return None;
-        }
-        let base = info.dli_fbase as usize;
-        let path = unsafe { CStr::from_ptr(info.dli_fname) }.to_str().ok()?;
-        let maps = fs::read_to_string("/proc/self/maps").ok()?;
-        let mut max_end = base;
-        for line in maps.lines() {
-            if !line.contains(path) {
-                continue;
-            }
-            let Some(range) = line.split_whitespace().next() else {
-                continue;
-            };
-            let Some((start_hex, end_hex)) = range.split_once('-') else {
-                continue;
-            };
-            let (Ok(start), Ok(end)) = (
-                usize::from_str_radix(start_hex, 16),
-                usize::from_str_radix(end_hex, 16),
-            ) else {
-                continue;
-            };
-            if start >= base && end > max_end {
-                max_end = end;
-            }
-        }
-        (max_end > base).then_some(ModuleBounds { base, end: max_end })
-    }
-
-    #[cfg(windows)]
-    struct ModuleBounds {
-        base: usize,
-        end: usize,
-    }
-
-    #[cfg(windows)]
-    fn module_bounds_for(addr: *const c_void) -> Option<ModuleBounds> {
-        unsafe {
-            let table = *(addr as *const *const *const c_void);
-            let locator = *table.sub(1) as *const u32;
-            if locator.is_null() || *locator != 1 {
-                return None;
-            }
-            let image = (locator as *const u8).sub(*locator.add(5) as usize);
-            let e_lfanew = u32::from_le_bytes(*(image.add(0x3c) as *const [u8; 4])) as usize;
-            let size_of_image =
-                u32::from_le_bytes(*(image.add(e_lfanew + 0x50) as *const [u8; 4])) as usize;
-            let base = image as usize;
-            Some(ModuleBounds {
-                base,
-                end: base + size_of_image,
-            })
-        }
-    }
-
-    unsafe fn slot_references_strings(
-        object: Object,
-        slot: usize,
-        bounds: &ModuleBounds,
-        iface: &[u8],
-        method_name: &[u8],
-    ) -> bool {
-        let fn_addr: *const u8 = unsafe { method(object, slot) };
-        let fn_usize = fn_addr as usize;
-        if fn_usize < bounds.base || fn_usize + 320 > bounds.end {
-            return false;
-        }
-        let code = unsafe { std::slice::from_raw_parts(fn_addr, 320) };
-        let mut saw_iface = false;
-        let mut saw_method = false;
-        for i in 0..code.len().saturating_sub(7) {
-            if matches!(code[i], 0x48 | 0x4c)
-                && code[i + 1] == 0x8d
-                && (code[i + 2] & 0xc7) == 0x05
-            {
-                let disp = i32::from_le_bytes([code[i + 3], code[i + 4], code[i + 5], code[i + 6]])
-                    as isize;
-                let Some(target) = fn_usize.checked_add_signed(i as isize + 7 + disp) else {
-                    continue;
-                };
-                if target < bounds.base || target + 64 > bounds.end {
-                    continue;
-                }
-                let slice = unsafe { std::slice::from_raw_parts(target as *const u8, 64) };
-                if let Some(nul) = slice.iter().position(|&b| b == 0) {
-                    let s = &slice[..nul];
-                    if s == iface {
-                        saw_iface = true;
-                    } else if s == method_name {
-                        saw_method = true;
-                    }
-                    if saw_iface && saw_method {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    }
-
-    unsafe fn find_verified_slot(
-        object: Object,
-        bounds: &ModuleBounds,
-        iface: &[u8],
-        method_name: &[u8],
-        hint: usize,
-        max_slots: usize,
-    ) -> Option<usize> {
-        if hint < max_slots
-            && unsafe { slot_references_strings(object, hint, bounds, iface, method_name) }
-        {
-            return Some(hint);
-        }
-        let start = hint.saturating_sub(48);
-        let end = (hint + 48).min(max_slots);
-        for slot in start..end {
-            if slot != hint
-                && unsafe { slot_references_strings(object, slot, bounds, iface, method_name) }
-            {
-                return Some(slot);
-            }
-        }
-        for slot in 0..max_slots {
-            if (slot < start || slot >= end)
-                && unsafe { slot_references_strings(object, slot, bounds, iface, method_name) }
-            {
-                return Some(slot);
-            }
-        }
-        None
-    }
+    use crate::steam_ipc::proxy::{self, ModuleMap};
 
     unsafe fn read_cstr(ptr: *const c_char) -> String {
         if ptr.is_null() {
@@ -691,62 +522,58 @@ mod native {
                         pipe,
                         c"CLIENTFRIENDS_INTERFACE_VERSION001".as_ptr(),
                     );
-                    if identity(cf, b"17IClientFriendsMap", b".?AVIClientFriendsMap@@") {
-                        #[cfg(target_os = "linux")]
-                        let probe_ptr = *(cf as *const *const c_void);
-                        #[cfg(windows)]
-                        let probe_ptr = cf as *const c_void;
-                        if let Some(bounds) = module_bounds_for(probe_ptr) {
-                            let find = |name: &[u8], hint: usize| {
-                                find_verified_slot(cf, &bounds, b"IClientFriends", name, hint, 260)
-                            };
-                            cf_slots = ClientFriendsSlots {
-                                set_persona_state: find(b"SetPersonaState", 5),
-                                get_friend_game_extra_info: find(
-                                    b"GetFriendGamePlayedExtraInfo",
-                                    24,
-                                ),
-                                get_chat_messages_count: find(b"GetChatMessagesCount", 53),
-                                get_chat_message: find(b"GetChatMessage", 54),
-                                send_msg_to_friend: find(b"SendMsgToFriend", 55),
-                                get_friend_rich_presence: find(b"GetFriendRichPresence", 93),
-                                get_friend_rich_presence_key_count: find(
-                                    b"GetFriendRichPresenceKeyCount",
-                                    94,
-                                ),
-                                get_friend_rich_presence_key_by_index: find(
-                                    b"GetFriendRichPresenceKeyByIndex",
-                                    95,
-                                ),
-                                request_friend_rich_presence: find(
-                                    b"RequestFriendRichPresence",
-                                    96,
-                                ),
-                                notify_game_server_change: find(
-                                    b"NotifyGameServerChangeRequested",
-                                    193,
-                                ),
-                                notify_lobby_join: find(b"NotifyLobbyJoinRequested", 194),
-                                notify_rich_presence_join: find(
-                                    b"NotifyRichPresenceJoinRequested",
-                                    195,
-                                ),
-                                invite_user_to_game: find(b"InviteUserToGame", 215),
-                                get_count_friends_with_offline_messages: find(
-                                    b"GetCountFriendsWithOfflineMessages",
-                                    225,
-                                ),
-                                get_friend_with_offline_message: find(
-                                    b"GetFriendWithOfflineMessage",
-                                    226,
-                                ),
-                                clear_friend_has_offline_message: find(
-                                    b"ClearFriendHasOfflineMessage",
-                                    227,
-                                ),
-                            };
-                            client_friends = Some(cf);
-                        }
+                    if proxy::identity(cf, b"17IClientFriendsMap", b".?AVIClientFriendsMap@@")
+                        && let Some(bounds) = ModuleMap::for_object(cf)
+                    {
+                        let find = |name: &[u8], hint: usize| {
+                            proxy::find_verified_slot(cf, &bounds, b"IClientFriends", name, hint, 260)
+                        };
+                        cf_slots = ClientFriendsSlots {
+                            set_persona_state: find(b"SetPersonaState", 5),
+                            get_friend_game_extra_info: find(
+                                b"GetFriendGamePlayedExtraInfo",
+                                24,
+                            ),
+                            get_chat_messages_count: find(b"GetChatMessagesCount", 53),
+                            get_chat_message: find(b"GetChatMessage", 54),
+                            send_msg_to_friend: find(b"SendMsgToFriend", 55),
+                            get_friend_rich_presence: find(b"GetFriendRichPresence", 93),
+                            get_friend_rich_presence_key_count: find(
+                                b"GetFriendRichPresenceKeyCount",
+                                94,
+                            ),
+                            get_friend_rich_presence_key_by_index: find(
+                                b"GetFriendRichPresenceKeyByIndex",
+                                95,
+                            ),
+                            request_friend_rich_presence: find(
+                                b"RequestFriendRichPresence",
+                                96,
+                            ),
+                            notify_game_server_change: find(
+                                b"NotifyGameServerChangeRequested",
+                                193,
+                            ),
+                            notify_lobby_join: find(b"NotifyLobbyJoinRequested", 194),
+                            notify_rich_presence_join: find(
+                                b"NotifyRichPresenceJoinRequested",
+                                195,
+                            ),
+                            invite_user_to_game: find(b"InviteUserToGame", 215),
+                            get_count_friends_with_offline_messages: find(
+                                b"GetCountFriendsWithOfflineMessages",
+                                225,
+                            ),
+                            get_friend_with_offline_message: find(
+                                b"GetFriendWithOfflineMessage",
+                                226,
+                            ),
+                            clear_friend_has_offline_message: find(
+                                b"ClearFriendHasOfflineMessage",
+                                227,
+                            ),
+                        };
+                        client_friends = Some(cf);
                     }
 
                     let cmm = method::<GetIfFn>(engine, 16)(
@@ -755,28 +582,23 @@ mod native {
                         pipe,
                         c"CLIENTMATCHMAKING_INTERFACE_VERSION001".as_ptr(),
                     );
-                    if identity(
+                    if proxy::identity(
                         cmm,
                         b"21IClientMatchmakingMap",
                         b".?AVIClientMatchmakingMap@@",
-                    ) {
-                        #[cfg(target_os = "linux")]
-                        let probe_ptr = *(cmm as *const *const c_void);
-                        #[cfg(windows)]
-                        let probe_ptr = cmm as *const c_void;
-                        if let Some(bounds) = module_bounds_for(probe_ptr) {
-                            cmm_slots = ClientMatchmakingSlots {
-                                invite_user_to_lobby: find_verified_slot(
-                                    cmm,
-                                    &bounds,
-                                    b"IClientMatchmaking",
-                                    b"InviteUserToLobby",
-                                    16,
-                                    64,
-                                ),
-                            };
-                            client_matchmaking = Some(cmm);
-                        }
+                    ) && let Some(bounds) = ModuleMap::for_object(cmm)
+                    {
+                        cmm_slots = ClientMatchmakingSlots {
+                            invite_user_to_lobby: proxy::find_verified_slot(
+                                cmm,
+                                &bounds,
+                                b"IClientMatchmaking",
+                                b"InviteUserToLobby",
+                                16,
+                                64,
+                            ),
+                        };
+                        client_matchmaking = Some(cmm);
                     }
                 }
 

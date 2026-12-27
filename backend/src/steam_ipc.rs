@@ -603,6 +603,389 @@ pub fn probe(_root: &Path) -> Result<OwnedLibrary, String> {
     Err("The Steam client-auth bridge requires 64-bit Windows or Linux.".into())
 }
 
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    target_arch = "x86_64"
+))]
+pub(crate) mod proxy {
+    use std::ffi::{CStr, c_char, c_void};
+
+    pub(crate) type Object = *mut c_void;
+
+    pub(crate) unsafe fn method<T: Copy>(object: Object, slot: usize) -> T {
+        unsafe {
+            let table = *(object as *const *const *const c_void);
+            std::mem::transmute_copy(&*table.add(slot))
+        }
+    }
+
+    #[cfg(windows)]
+    unsafe fn windows_image_base(object: Object) -> Option<(*const u8, *const u32)> {
+        if object.is_null() {
+            return None;
+        }
+        unsafe {
+            let table = *(object as *const *const *const c_void);
+            if table.is_null() {
+                return None;
+            }
+            let locator = *table.sub(1) as *const u32;
+            if locator.is_null() || *locator != 1 {
+                return None;
+            }
+            let image = (locator as *const u8).sub(*locator.add(5) as usize);
+            Some((image, locator))
+        }
+    }
+
+    pub(crate) unsafe fn identity(object: Object, linux_name: &[u8], windows_name: &[u8]) -> bool {
+        if object.is_null() {
+            return false;
+        }
+        unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                let _ = windows_name;
+                let table = *(object as *const *const *const c_void);
+                if table.is_null() {
+                    return false;
+                }
+                let info = *table.sub(1) as *const *const c_char;
+                if info.is_null() || (*info.add(1)).is_null() {
+                    return false;
+                }
+                CStr::from_ptr(*info.add(1)).to_bytes() == linux_name
+            }
+            #[cfg(windows)]
+            {
+                let _ = linux_name;
+                let Some((image, locator)) = windows_image_base(object) else {
+                    return false;
+                };
+                let name = image.add(*locator.add(3) as usize + 16).cast::<c_char>();
+                CStr::from_ptr(name).to_bytes() == windows_name
+            }
+        }
+    }
+
+    pub(crate) struct ModuleMap {
+        exec_ranges: Vec<(usize, usize)>,
+        read_ranges: Vec<(usize, usize)>,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn parse_maps_line(line: &str) -> Option<(usize, usize, &str, &str)> {
+        let mut iter = line.split_ascii_whitespace();
+        let range = iter.next()?;
+        let perms = iter.next()?;
+        let _offset = iter.next()?;
+        let _dev = iter.next()?;
+        let inode = iter.next()?;
+        let (start_hex, end_hex) = range.split_once('-')?;
+        let start = usize::from_str_radix(start_hex, 16).ok()?;
+        let end = usize::from_str_radix(end_hex, 16).ok()?;
+        let after_inode = (inode.as_ptr() as usize + inode.len()) - line.as_ptr() as usize;
+        let pathname = line[after_inode..].trim();
+        Some((start, end, perms, pathname))
+    }
+
+    impl ModuleMap {
+        pub(crate) unsafe fn for_object(object: Object) -> Option<Self> {
+            if object.is_null() {
+                return None;
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                let vtable = *(object as *const *const c_void);
+                if vtable.is_null() {
+                    return None;
+                }
+                let mut info: libc::Dl_info = std::mem::zeroed();
+                if libc::dladdr(vtable, &mut info) == 0
+                    || info.dli_fbase.is_null()
+                    || info.dli_fname.is_null()
+                {
+                    return None;
+                }
+                let base = info.dli_fbase as usize;
+                let path = CStr::from_ptr(info.dli_fname).to_str().ok()?;
+                let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+                let mut exec_ranges = Vec::new();
+                let mut read_ranges = Vec::new();
+                for line in maps.lines() {
+                    let Some((start, end, perms, pathname)) = parse_maps_line(line) else {
+                        continue;
+                    };
+                    if start < base || end <= start {
+                        continue;
+                    }
+                    let same_module = pathname == path
+                        || pathname.strip_suffix(" (deleted)") == Some(path);
+                    if !same_module {
+                        continue;
+                    }
+                    let bytes = perms.as_bytes();
+                    if bytes.first() == Some(&b'r') {
+                        read_ranges.push((start, end));
+                        if bytes.get(2) == Some(&b'x') {
+                            exec_ranges.push((start, end));
+                        }
+                    }
+                }
+                (!exec_ranges.is_empty() && !read_ranges.is_empty()).then_some(Self {
+                    exec_ranges,
+                    read_ranges,
+                })
+            }
+            #[cfg(windows)]
+            unsafe {
+                let (image, _) = windows_image_base(object)?;
+                if std::slice::from_raw_parts(image, 2) != b"MZ" {
+                    return None;
+                }
+                let dos = std::slice::from_raw_parts(image, 64);
+                let pe_off = u32::from_le_bytes(dos[0x3c..0x40].try_into().ok()?) as usize;
+                if !(64..=4096).contains(&pe_off) {
+                    return None;
+                }
+                let nt = std::slice::from_raw_parts(image.add(pe_off), 24 + 96);
+                if &nt[0..4] != b"PE\0\0" {
+                    return None;
+                }
+                let num_sections = u16::from_le_bytes(nt[6..8].try_into().ok()?) as usize;
+                let opt_size = u16::from_le_bytes(nt[20..22].try_into().ok()?) as usize;
+                if opt_size < 96 || u16::from_le_bytes(nt[24..26].try_into().ok()?) != 0x20b {
+                    return None;
+                }
+                let size_of_image = u32::from_le_bytes(nt[80..84].try_into().ok()?) as usize;
+                let sections_off = pe_off + 24 + opt_size;
+                let sections_len = num_sections.min(64) * 40;
+                if sections_off
+                    .checked_add(sections_len)
+                    .is_none_or(|end| end > size_of_image)
+                {
+                    return None;
+                }
+                let base = image as usize;
+                let sec_bytes = std::slice::from_raw_parts(image.add(sections_off), sections_len);
+                let mut exec_ranges = Vec::new();
+                let mut read_ranges = Vec::new();
+                for chunk in sec_bytes.chunks_exact(40) {
+                    let vsize = u32::from_le_bytes(chunk[8..12].try_into().ok()?) as usize;
+                    let vaddr = u32::from_le_bytes(chunk[12..16].try_into().ok()?) as usize;
+                    let chars = u32::from_le_bytes(chunk[36..40].try_into().ok()?);
+                    if vsize == 0
+                        || vaddr
+                            .checked_add(vsize)
+                            .is_none_or(|end| end > size_of_image)
+                    {
+                        continue;
+                    }
+                    let start = base + vaddr;
+                    let end = start + vsize;
+                    if (chars & 0x4000_0000) != 0 {
+                        read_ranges.push((start, end));
+                        if (chars & 0x2000_0000) != 0 {
+                            exec_ranges.push((start, end));
+                        }
+                    }
+                }
+                (!exec_ranges.is_empty() && !read_ranges.is_empty()).then_some(Self {
+                    exec_ranges,
+                    read_ranges,
+                })
+            }
+        }
+
+        pub(crate) fn is_readable(&self, addr: usize, len: usize) -> bool {
+            addr.checked_add(len).is_some_and(|end| {
+                self.read_ranges
+                    .iter()
+                    .any(|&(start, stop)| addr >= start && end <= stop)
+            })
+        }
+
+        pub(crate) unsafe fn code_slice(&self, fn_addr: usize, max_len: usize) -> Option<&[u8]> {
+            let &(_, stop) = self
+                .exec_ranges
+                .iter()
+                .find(|&&(start, stop)| fn_addr >= start && fn_addr < stop)?;
+            let len = (stop - fn_addr).min(max_len);
+            if len < 8 {
+                return None;
+            }
+            Some(unsafe { std::slice::from_raw_parts(fn_addr as *const u8, len) })
+        }
+
+        pub(crate) unsafe fn read_cstr(&self, addr: usize, max_len: usize) -> Option<&[u8]> {
+            let &(_, stop) = self
+                .read_ranges
+                .iter()
+                .find(|&&(start, stop)| addr >= start && addr < stop)?;
+            let len = (stop - addr).min(max_len);
+            let slice = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+            let nul = slice.iter().position(|&b| b == 0)?;
+            Some(&slice[..nul])
+        }
+    }
+
+    pub(crate) unsafe fn slot_code(
+        object: Object,
+        slot: usize,
+        map: &ModuleMap,
+        max_len: usize,
+    ) -> Option<(usize, &[u8])> {
+        if object.is_null() {
+            return None;
+        }
+        unsafe {
+            let table = *(object as *const *const *const c_void);
+            let entry_addr = (table as usize).checked_add(slot.checked_mul(size_of::<usize>())?)?;
+            if !map.is_readable(entry_addr, size_of::<usize>()) {
+                return None;
+            }
+            let fn_addr = *table.add(slot) as usize;
+            let code = map.code_slice(fn_addr, max_len)?;
+            Some((fn_addr, code))
+        }
+    }
+
+    unsafe fn vtable_code_addrs(object: Object, map: &ModuleMap, max_slots: usize) -> Vec<usize> {
+        if object.is_null() {
+            return Vec::new();
+        }
+        let mut addrs = Vec::new();
+        unsafe {
+            let table = *(object as *const *const *const c_void);
+            for slot in 0..max_slots {
+                let Some(entry_addr) =
+                    (table as usize).checked_add(slot.saturating_mul(size_of::<usize>()))
+                else {
+                    break;
+                };
+                if !map.is_readable(entry_addr, size_of::<usize>()) {
+                    break;
+                }
+                let fn_addr = *table.add(slot) as usize;
+                if map.code_slice(fn_addr, 8).is_some() {
+                    addrs.push(fn_addr);
+                }
+            }
+        }
+        addrs.sort_unstable();
+        addrs.dedup();
+        addrs
+    }
+
+    pub(crate) fn code_references_strings<'a>(
+        code: &[u8],
+        code_addr: usize,
+        iface: &[u8],
+        method_name: &[u8],
+        read_cstr: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> bool {
+        let mut first_iface: Option<usize> = None;
+        let mut method_offsets = Vec::new();
+        for i in 0..code.len().saturating_sub(6) {
+            if matches!(code[i], 0x48 | 0x4c)
+                && code[i + 1] == 0x8d
+                && (code[i + 2] & 0xc7) == 0x05
+            {
+                let disp = i32::from_le_bytes([code[i + 3], code[i + 4], code[i + 5], code[i + 6]])
+                    as isize;
+                let Some(target) = code_addr.checked_add_signed(i as isize + 7 + disp) else {
+                    continue;
+                };
+                if let Some(text) = read_cstr(target) {
+                    if text == iface {
+                        if first_iface.is_none() {
+                            first_iface = Some(i);
+                        } else {
+                            break;
+                        }
+                    } else if text == method_name {
+                        method_offsets.push(i);
+                    }
+                }
+            }
+        }
+        first_iface.is_some_and(|iface_off| {
+            method_offsets
+                .into_iter()
+                .any(|method_off| method_off.abs_diff(iface_off) <= 64)
+        })
+    }
+
+    unsafe fn slot_references_strings_bounded(
+        object: Object,
+        slot: usize,
+        map: &ModuleMap,
+        sorted_fns: &[usize],
+        iface: &[u8],
+        method_name: &[u8],
+    ) -> bool {
+        let Some((fn_addr, code)) = (unsafe { slot_code(object, slot, map, 384) }) else {
+            return false;
+        };
+        let next_idx = sorted_fns.partition_point(|&addr| addr <= fn_addr);
+        let limit = sorted_fns
+            .get(next_idx)
+            .map_or(code.len(), |&next| code.len().min(next - fn_addr));
+        code_references_strings(&code[..limit], fn_addr, iface, method_name, |addr| unsafe {
+            map.read_cstr(addr, 96)
+        })
+    }
+
+    pub(crate) unsafe fn find_verified_slot(
+        object: Object,
+        map: &ModuleMap,
+        iface: &[u8],
+        method_name: &[u8],
+        hint: usize,
+        max_slots: usize,
+    ) -> Option<usize> {
+        let sorted_fns = unsafe { vtable_code_addrs(object, map, max_slots) };
+        if hint < max_slots
+            && unsafe {
+                slot_references_strings_bounded(object, hint, map, &sorted_fns, iface, method_name)
+            }
+        {
+            return Some(hint);
+        }
+        let start = hint.saturating_sub(48);
+        let end = (hint + 48).min(max_slots);
+        for slot in start..end {
+            if slot != hint
+                && unsafe {
+                    slot_references_strings_bounded(
+                        object,
+                        slot,
+                        map,
+                        &sorted_fns,
+                        iface,
+                        method_name,
+                    )
+                }
+            {
+                return Some(slot);
+            }
+        }
+        (0..max_slots).find(|&slot| {
+            (slot < start || slot >= end)
+                && unsafe {
+                    slot_references_strings_bounded(
+                        object,
+                        slot,
+                        map,
+                        &sorted_fns,
+                        iface,
+                        method_name,
+                    )
+                }
+        })
+    }
+}
+
 /// Entrypoint used by the desktop executable before starting the UI.
 pub fn helper(root: &Path, result: &Path) {
     let output = std::panic::catch_unwind(|| probe(root))

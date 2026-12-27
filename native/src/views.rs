@@ -609,7 +609,11 @@ impl Launcher {
             item(
                 0,
                 "quit",
-                "Quit game",
+                if matches!(play, Some(crate::game_activity::PlayButton::Shaders(_))) {
+                    "Skip shaders"
+                } else {
+                    "Quit game"
+                },
                 "stop",
                 page.is_none()
                     && play.is_some_and(crate::game_activity::PlayButton::can_quit)

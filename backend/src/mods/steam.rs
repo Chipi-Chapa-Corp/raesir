@@ -263,6 +263,61 @@ pub fn helper(root: &Path, input: &Path, output: &Path) {
     let _ = crate::storage::write_json(output, &result);
 }
 
+#[cfg(any(all(target_os = "linux", target_arch = "x86_64"), test))]
+fn verify_linux_launch_code<'a>(
+    code: &[u8],
+    code_addr: usize,
+    read_cstr: impl Fn(usize) -> Option<&'a [u8]>,
+) -> bool {
+    let mut saw_interface = false;
+    let mut saw_method = false;
+    for i in 0..code.len().saturating_sub(6) {
+        if matches!(code[i], 0x48 | 0x4c) && code[i + 1] == 0x8d && (code[i + 2] & 0xc7) == 0x05 {
+            let disp = i32::from_le_bytes(code[i + 3..i + 7].try_into().unwrap()) as isize;
+            let Some(target) = code_addr.checked_add_signed(i as isize + 7 + disp) else {
+                continue;
+            };
+            if let Some(text) = read_cstr(target) {
+                saw_interface |= text == b"IClientAppManager";
+                saw_method |= text == b"LaunchApp";
+            }
+        }
+    }
+    let writes_and_reads_u64 = code
+        .windows(5)
+        .filter(|w| *w == [0xba, 0x08, 0, 0, 0])
+        .count()
+        == 2;
+    let writes_u32_fields = code
+        .windows(5)
+        .filter(|w| *w == [0xba, 0x04, 0, 0, 0])
+        .count()
+        == 5;
+    let head = &code[..code.len().min(180)];
+    let derefs_game_id_ptr = code.len() >= 160
+        && (head.windows(3).any(|w| w == [0x48, 0x8b, 0x06])
+            || (code[..48].windows(3).any(|w| {
+                matches!(
+                    w,
+                    [0x49, 0x89, 0xf6]
+                        | [0x49, 0x89, 0xf7]
+                        | [0x49, 0x89, 0xf5]
+                        | [0x49, 0x89, 0xf4]
+                        | [0x48, 0x89, 0xf3]
+                )
+            }) && head.windows(3).any(|w| {
+                matches!(
+                    w,
+                    [0x49, 0x8b, 0x06]
+                        | [0x49, 0x8b, 0x07]
+                        | [0x48, 0x8b, 0x03]
+                        | [0x49, 0x8b, 0x04]
+                        | [0x49, 0x8b, 0x45]
+                )
+            })));
+    saw_interface && saw_method && writes_and_reads_u64 && writes_u32_fields && derefs_game_id_ptr
+}
+
 #[cfg(any(all(windows, target_arch = "x86_64"), test))]
 fn verify_windows_launch_code<'a>(
     code: &[u8],
@@ -378,123 +433,10 @@ fn request_impl(_: &Path, _: Request, _: &Path) -> Result<Option<String>, Error>
 
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<String>, Error> {
+    use crate::steam_ipc::proxy::{self, ModuleMap, Object, method};
     use std::ffi::{CStr, CString, c_char, c_void};
     #[cfg(unix)]
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-    type Object = *mut c_void;
-    unsafe fn method<T: Copy>(object: Object, slot: usize) -> T {
-        unsafe { std::mem::transmute_copy(&*(*(object as *const *const *const c_void)).add(slot)) }
-    }
-    #[cfg(windows)]
-    unsafe fn windows_image_base(object: Object) -> Option<(*const u8, *const u32)> {
-        if object.is_null() {
-            return None;
-        }
-        unsafe {
-            let table = *(object as *const *const *const c_void);
-            // MSVC x64 Complete Object Locator stores image-relative RTTI pointers.
-            let locator = *table.sub(1) as *const u32;
-            if locator.is_null() || *locator != 1 {
-                return None;
-            }
-            let image = (locator as *const u8).sub(*locator.add(5) as usize);
-            Some((image, locator))
-        }
-    }
-    unsafe fn identity(object: Object, linux_name: &[u8], windows_name: &[u8]) -> bool {
-        if object.is_null() {
-            return false;
-        }
-        unsafe {
-            #[cfg(target_os = "linux")]
-            {
-                let _ = windows_name;
-                let table = *(object as *const *const *const c_void);
-                let info = *table.sub(1) as *const *const c_char;
-                CStr::from_ptr(*info.add(1)).to_bytes() == linux_name
-            }
-            #[cfg(windows)]
-            {
-                let _ = linux_name;
-                let Some((image, locator)) = windows_image_base(object) else {
-                    return false;
-                };
-                let name = image.add(*locator.add(3) as usize + 16).cast::<c_char>();
-                CStr::from_ptr(name).to_bytes() == windows_name
-            }
-        }
-    }
-    unsafe fn signature(object: Object, slot: usize, ids: [u32; 2]) -> bool {
-        unsafe {
-            let ptr: *const u8 = method(object, slot);
-            let bytes = std::slice::from_raw_parts(ptr, 512);
-            ids.iter()
-                .all(|id| bytes.windows(4).any(|b| b == id.to_le_bytes()))
-        }
-    }
-    #[cfg(windows)]
-    unsafe fn verify_windows_launch_proxy(object: Object, slot: usize) -> bool {
-        unsafe {
-            let Some((image, _)) = windows_image_base(object) else {
-                return false;
-            };
-            if std::slice::from_raw_parts(image, 2) != b"MZ" {
-                return false;
-            }
-            let dos = std::slice::from_raw_parts(image, 64);
-            let pe_off = u32::from_le_bytes(dos[0x3c..0x40].try_into().unwrap()) as usize;
-            if pe_off < 64 || pe_off > 4096 {
-                return false;
-            }
-            let nt = std::slice::from_raw_parts(image.add(pe_off), 24 + 96);
-            if &nt[0..4] != b"PE\0\0" {
-                return false;
-            }
-            let num_sections = u16::from_le_bytes(nt[6..8].try_into().unwrap()) as usize;
-            let opt_size = u16::from_le_bytes(nt[20..22].try_into().unwrap()) as usize;
-            if opt_size < 96 || u16::from_le_bytes(nt[24..26].try_into().unwrap()) != 0x20b {
-                return false;
-            }
-            let size_of_image = u32::from_le_bytes(nt[80..84].try_into().unwrap()) as usize;
-            let fn_ptr: *const u8 = method(object, slot);
-            if (fn_ptr as usize) < (image as usize) {
-                return false;
-            }
-            let code_rva = (fn_ptr as usize) - (image as usize);
-            if code_rva.checked_add(512).is_none_or(|end| end > size_of_image) {
-                return false;
-            }
-            let sections_off = pe_off + 24 + opt_size;
-            let sections_len = num_sections.min(64) * 40;
-            if sections_off.checked_add(sections_len).is_none_or(|end| end > size_of_image) {
-                return false;
-            }
-            let sec_bytes = std::slice::from_raw_parts(image.add(sections_off), sections_len);
-            let mut ro_ranges = Vec::new();
-            for chunk in sec_bytes.chunks_exact(40) {
-                let vsize = u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize;
-                let vaddr = u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize;
-                let chars = u32::from_le_bytes(chunk[36..40].try_into().unwrap());
-                if (chars & 0xC000_0000) == 0x4000_0000
-                    && vsize > 0
-                    && vaddr.checked_add(vsize).is_some_and(|end| end <= size_of_image)
-                {
-                    ro_ranges.push((vaddr, vaddr + vsize));
-                }
-            }
-            let code = std::slice::from_raw_parts(fn_ptr, 512);
-            verify_windows_launch_code(code, code_rva, |rva| {
-                let (_, end) = ro_ranges
-                    .iter()
-                    .copied()
-                    .find(|&(start, end)| rva >= start && rva < end)?;
-                let max_len = (end - rva).min(64);
-                let slice = std::slice::from_raw_parts(image.add(rva), max_len);
-                let nul = slice.iter().position(|&b| b == 0)?;
-                Some(&slice[..nul])
-            })
-        }
-    }
     unsafe {
         let library = crate::steam_ipc::client_library(root).map_err(Error::Unavailable)?;
         let create: libloading::Symbol<unsafe extern "C" fn(*const c_char, *mut i32) -> Object> =
@@ -670,32 +612,44 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
             } => {
                 verify_launch_ready(appid, installed_at, wait_for_logon)?;
                 let manager = method::<Get>(engine, 43)(engine, session.user, session.pipe);
-                // Steam rotates the wire IDs across client updates while retaining
-                // slot 2 and the LaunchApp(game_id, option, source, args) ABI.
-                const LAUNCH_PROFILES: [[u32; 2]; 3] = [
-                    [0x0f248f79, 0x11404f79],
-                    [0x0f248f48, 0x11440057],
-                    [0x0f248f7f, 0x1141c985],
-                ];
-                let launch_verified = LAUNCH_PROFILES
-                    .into_iter()
-                    .any(|ids| signature(manager, 2, ids))
-                    || {
-                        #[cfg(windows)]
-                        {
-                            verify_windows_launch_proxy(manager, 2)
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            false
-                        }
-                    };
-                if !identity(
+                let Some(map) = proxy::identity(
                     manager,
                     b"20IClientAppManagerMap",
                     b".?AVIClientAppManagerMap@@",
-                ) || !launch_verified
-                {
+                )
+                .then(|| ModuleMap::for_object(manager))
+                .flatten() else {
+                    return Err(Error::Unavailable(
+                        "Steam's launch interface changed".into(),
+                    ));
+                };
+                let Some(launch_slot) = proxy::find_verified_slot(
+                    manager,
+                    &map,
+                    b"IClientAppManager",
+                    b"LaunchApp",
+                    2,
+                    32,
+                ) else {
+                    return Err(Error::Unavailable(
+                        "Steam's launch interface changed".into(),
+                    ));
+                };
+                let launch_verified =
+                    proxy::slot_code(manager, launch_slot, &map, 512).is_some_and(
+                        |(fn_addr, code)| {
+                            let read = |addr| map.read_cstr(addr, 64);
+                            #[cfg(target_os = "linux")]
+                            {
+                                verify_linux_launch_code(code, fn_addr, read)
+                            }
+                            #[cfg(windows)]
+                            {
+                                verify_windows_launch_code(code, fn_addr, read)
+                            }
+                        },
+                    );
+                if !launch_verified {
                     return Err(Error::Unavailable(
                         "Steam's launch interface changed".into(),
                     ));
@@ -711,8 +665,13 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
                     unsafe extern "C" fn(Object, *const u64, u32, u32, *const c_char) -> u64;
                 // Launch option 0 is the client's default; 300 denotes its
                 // command-line launcher. Steam owns the runtime and process.
-                let api_call =
-                    method::<Launch>(manager, 2)(manager, &game_id, 0, 300, args.as_ptr());
+                let api_call = method::<Launch>(manager, launch_slot)(
+                    manager,
+                    &game_id,
+                    0,
+                    300,
+                    args.as_ptr(),
+                );
                 if api_call == 0 {
                     return Err(if wait_for_logon {
                         Error::AppNotReady
@@ -828,45 +787,27 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
             }
         };
         let config = method::<Get>(engine, 44)(engine, session.user, session.pipe);
-        // GetString, SetString, RemoveKey, and FlushToDisk. Require a full
-        // matching proxy profile across client versions.
-        const CONFIG_SLOTS: [usize; 4] = [5, 13, 16, 18];
-        const CONFIG_PROFILES: [[[u32; 2]; 4]; 3] = [
-            [
-                [0x51d8641b, 0x554510f3],
-                [0xb94bf8db, 0xbcc0c4d4],
-                [0x92bb8527, 0x9634bf32],
-                [0x49640c5b, 0x4cdffb71],
-            ],
-            [
-                [0x51d86418, 0x5544d1ef],
-                [0xb94bf8da, 0xbcc085d2],
-                [0x92bb8526, 0x96348030],
-                [0x49640c54, 0x4cdfbc69],
-            ],
-            [
-                [0x51d86411, 0x55429adf],
-                [0xb94bf8d1, 0xbcbe4ec0],
-                [0x92bb8529, 0x9632492a],
-                [0x49640c6d, 0x4cdd8579],
-            ],
-        ];
-        if !identity(
+        let config_unavailable = || {
+            Error::Unavailable(
+                "Steam's launch-options interface changed; no settings were modified".into(),
+            )
+        };
+        if !proxy::identity(
             config,
             b"21IClientConfigStoreMap",
             b".?AVIClientConfigStoreMap@@",
-        )
-            || !CONFIG_PROFILES.into_iter().any(|profile| {
-                CONFIG_SLOTS
-                    .into_iter()
-                    .zip(profile)
-                    .all(|(slot, ids)| signature(config, slot, ids))
-            })
-        {
-            return Err(Error::Unavailable(
-                "Steam's launch-options interface changed; no settings were modified".into(),
-            ));
+        ) {
+            return Err(config_unavailable());
         }
+        let map = ModuleMap::for_object(config).ok_or_else(config_unavailable)?;
+        let get_string = proxy::find_verified_slot(config, &map, b"IClientConfigStore", b"GetString", 5, 48)
+            .ok_or_else(config_unavailable)?;
+        let set_string = proxy::find_verified_slot(config, &map, b"IClientConfigStore", b"SetString", 13, 48)
+            .ok_or_else(config_unavailable)?;
+        let remove_key = proxy::find_verified_slot(config, &map, b"IClientConfigStore", b"RemoveKey", 16, 48)
+            .ok_or_else(config_unavailable)?;
+        let flush_to_disk = proxy::find_verified_slot(config, &map, b"IClientConfigStore", b"FlushToDisk", 18, 48)
+            .ok_or_else(config_unavailable)?;
         if appid == 0 {
             return Err(Error::Failed("Invalid Steam app ID".into()));
         }
@@ -874,7 +815,7 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
         type Read =
             unsafe extern "C" fn(Object, i32, *const c_char, *const c_char) -> *const c_char;
         let read = || -> Result<Option<String>, String> {
-            let value = method::<Read>(config, 5)(
+            let value = method::<Read>(config, get_string)(
                 config,
                 3,
                 key.as_ptr(),
@@ -902,19 +843,19 @@ fn request_impl(root: &Path, request: Request, output: &Path) -> Result<Option<S
             let ok = if let Some(value) = &value {
                 let value = CString::new(value.as_str()).map_err(|_| "Invalid launch options")?;
                 method::<unsafe extern "C" fn(Object, i32, *const c_char, *const c_char) -> bool>(
-                    config, 13,
+                    config, set_string,
                 )(config, 3, key.as_ptr(), value.as_ptr())
             } else {
-                method::<unsafe extern "C" fn(Object, i32, *const c_char) -> bool>(config, 16)(
-                    config,
-                    3,
-                    key.as_ptr(),
-                )
+                method::<unsafe extern "C" fn(Object, i32, *const c_char) -> bool>(
+                    config, remove_key,
+                )(config, 3, key.as_ptr())
             };
             if !ok || read()? != value {
                 return Err("Steam did not accept the launch-options change".into());
             }
-            if !method::<unsafe extern "C" fn(Object, bool) -> bool>(config, 18)(config, false) {
+            if !method::<unsafe extern "C" fn(Object, bool) -> bool>(config, flush_to_disk)(
+                config, false,
+            ) {
                 return Err("Steam could not save its launch options".into());
             }
             Ok(value)
@@ -945,6 +886,48 @@ mod tests {
             r#"-mod "C:\Games\My Mod\\" "say \"hi\"" """#
         );
         assert!(join_windows_args(&["bad\0arg".into()]).is_err());
+    }
+
+    #[test]
+    fn linux_launch_proxy_verifier_handles_rotated_wire_ids_and_rejects_abi_changes() {
+        let mut code = vec![0x90u8; 440];
+        code[0x0c..0x0f].copy_from_slice(&[0x49, 0x89, 0xf6]);
+        for off in [0x66, 0x7c, 0xb3, 0xca, 0xec] {
+            code[off..off + 5].copy_from_slice(&[0xba, 0x04, 0x00, 0x00, 0x00]);
+        }
+        code[0x92..0x95].copy_from_slice(&[0x49, 0x8b, 0x06]);
+        code[0x99..0x9e].copy_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00]);
+        code[0x1a0..0x1a5].copy_from_slice(&[0xba, 0x08, 0x00, 0x00, 0x00]);
+        let code_addr = 0x1000usize;
+        let disp_iface = (0x2020isize - (code_addr + 0x104 + 7) as isize) as i32;
+        code[0x104..0x107].copy_from_slice(&[0x4c, 0x8d, 0x2d]);
+        code[0x107..0x10b].copy_from_slice(&disp_iface.to_le_bytes());
+        let disp_method = (0x2000isize - (code_addr + 0x112 + 7) as isize) as i32;
+        code[0x112..0x115].copy_from_slice(&[0x4c, 0x8d, 0x05]);
+        code[0x115..0x119].copy_from_slice(&disp_method.to_le_bytes());
+
+        let lookup = |addr: usize| -> Option<&'static [u8]> {
+            match addr {
+                0x2000 => Some(b"LaunchApp"),
+                0x2020 => Some(b"IClientAppManager"),
+                _ => None,
+            }
+        };
+        assert!(verify_linux_launch_code(&code, code_addr, lookup));
+
+        assert!(!verify_linux_launch_code(&code, code_addr, |addr| match addr {
+            0x2000 => Some(b"ShutdownApp"),
+            0x2020 => Some(b"IClientAppManager"),
+            _ => None,
+        }));
+
+        let mut extra_arg = code.clone();
+        extra_arg[0xdc..0xe1].copy_from_slice(&[0xba, 0x04, 0x00, 0x00, 0x00]);
+        assert!(!verify_linux_launch_code(&extra_arg, code_addr, lookup));
+
+        let mut no_deref = code.clone();
+        no_deref[0x92..0x95].copy_from_slice(&[0x90, 0x90, 0x90]);
+        assert!(!verify_linux_launch_code(&no_deref, code_addr, lookup));
     }
 
     #[test]
@@ -1026,8 +1009,8 @@ mod tests {
 #include <string.h>
 
 typedef struct { void **vtable; } Object;
-static Object client, engine, user, apps, manager, utils;
-static void *client_table[20], *engine_table[45], *user_table[3], *apps_table[20], *manager_table[4], *utils_table[14];
+static Object client, engine, user, apps, manager, config, utils;
+static void *client_table[20], *engine_table[45], *user_table[3], *apps_table[20], *manager_table[8], *config_table[24], *utils_table[14];
 #ifdef _WIN32
 struct ManagerInfo {
     void *type_vtable, *spare;
@@ -1038,11 +1021,23 @@ static struct ManagerInfo manager_info = {
     .name = ".?AVIClientAppManagerMap@@",
     .locator = {1, 0, 0, 0, 0, offsetof(struct ManagerInfo, locator)},
 };
+static struct ManagerInfo config_info = {
+    .name = ".?AVIClientConfigStoreMap@@",
+    .locator = {1, 0, 0, 0, 0, offsetof(struct ManagerInfo, locator)},
+};
 #define MANAGER_RTTI manager_info.locator
+#define CONFIG_RTTI config_info.locator
 #else
 static struct { void *unused; const char *name; } manager_info = {0, "20IClientAppManagerMap"};
+static struct { void *unused; const char *name; } config_info = {0, "21IClientConfigStoreMap"};
 #define MANAGER_RTTI &manager_info
+#define CONFIG_RTTI &config_info
 #endif
+
+static const char *volatile sink_str = 0;
+#define TAG_METHOD(iface, name) do { sink_str = iface; sink_str = name; } while (0)
+__attribute__((used)) static const char launch_iface_str[] = "IClientAppManager";
+__attribute__((used)) static const char launch_method_str[] = "LaunchApp";
 
 static int f_pipe = 7, f_user = 8;
 static uint64_t f_steam_id = 76561198000000000ULL;
@@ -1051,6 +1046,9 @@ static char f_install_dir[4096] = "";
 static uint32_t f_launches = 0;
 static uint32_t f_launch_error = 0;
 static char f_launch_detail[512] = "";
+static bool f_has_launch_opts = false;
+static char f_launch_opts[256] = "";
+static uint32_t f_flushes = 0;
 
 static int create_pipe(void *self) { return f_pipe; }
 static bool release_pipe(void *self, int pipe) { return pipe == f_pipe; }
@@ -1090,6 +1088,37 @@ static uint32_t install_dir(void *self, uint32_t app, char *out, uint32_t cap) {
 }
 static bool is_installed(void *self, uint32_t app) { return app == 881100 && f_installed; }
 static void *get_manager(void *self, int h, int p) { return &manager; }
+static void *get_config(void *self, int h, int p) { return &config; }
+
+static const char *cfg_get_string(void *self, int store, const char *key, const char *def) {
+    (void)self;
+    TAG_METHOD("IClientConfigStore", "GetString");
+    if (store != 3 || !key) return def;
+    return f_has_launch_opts ? f_launch_opts : def;
+}
+static bool cfg_set_string(void *self, int store, const char *key, const char *val) {
+    (void)self;
+    TAG_METHOD("IClientConfigStore", "SetString");
+    if (store != 3 || !key || !val) return false;
+    strncpy(f_launch_opts, val, sizeof(f_launch_opts) - 1);
+    f_launch_opts[sizeof(f_launch_opts) - 1] = 0;
+    f_has_launch_opts = true;
+    return true;
+}
+static bool cfg_remove_key(void *self, int store, const char *key) {
+    (void)self;
+    TAG_METHOD("IClientConfigStore", "RemoveKey");
+    if (store != 3 || !key) return false;
+    f_has_launch_opts = false;
+    f_launch_opts[0] = 0;
+    return true;
+}
+static bool cfg_flush(void *self, bool force) {
+    (void)self; (void)force;
+    TAG_METHOD("IClientConfigStore", "FlushToDisk");
+    f_flushes++;
+    return true;
+}
 
 __attribute__((used, noinline)) static uint64_t launch_body(void *self, const uint64_t *gid, uint32_t opt, uint32_t src, const char *args) {
     if (*gid != 881100 || opt != 0 || src != 300) abort();
@@ -1098,7 +1127,39 @@ __attribute__((used, noinline)) static uint64_t launch_body(void *self, const ui
     return 1;
 }
 __attribute__((naked, noinline)) static uint64_t launch_map(void *self, const uint64_t *gid, uint32_t opt, uint32_t src, const char *args) {
-    __asm__("jmp launch_body\n.long 0x0f248f7f\n.long 0x1141c985\n");
+#ifdef _WIN32
+    __asm__(
+        "jmp launch_body\n"
+        ".byte 0x48, 0x8b, 0xda\n"
+        ".byte 0x41, 0xb8, 4, 0, 0, 0\n"
+        ".byte 0x41, 0xb8, 4, 0, 0, 0\n"
+        ".byte 0x48, 0x8b, 0x03\n"
+        ".byte 0x41, 0xb8, 8, 0, 0, 0\n"
+        ".byte 0x41, 0xb8, 4, 0, 0, 0\n"
+        ".byte 0x41, 0xb8, 4, 0, 0, 0\n"
+        ".byte 0x41, 0xb8, 4, 0, 0, 0\n"
+        "lea launch_iface_str(%rip), %rax\n"
+        "lea launch_method_str(%rip), %rax\n"
+        ".rept 128\nnop\n.endr\n"
+        ".byte 0x41, 0xb8, 8, 0, 0, 0\n"
+    );
+#else
+    __asm__(
+        "jmp launch_body\n"
+        ".byte 0x49, 0x89, 0xf6\n"
+        ".byte 0xba, 4, 0, 0, 0\n"
+        ".byte 0xba, 4, 0, 0, 0\n"
+        ".byte 0x49, 0x8b, 0x06\n"
+        ".byte 0xba, 8, 0, 0, 0\n"
+        ".byte 0xba, 4, 0, 0, 0\n"
+        ".byte 0xba, 4, 0, 0, 0\n"
+        ".byte 0xba, 4, 0, 0, 0\n"
+        "lea launch_iface_str(%rip), %rax\n"
+        "lea launch_method_str(%rip), %rax\n"
+        ".rept 128\nnop\n.endr\n"
+        ".byte 0xba, 8, 0, 0, 0\n"
+    );
+#endif
 }
 
 void fixture_set(int pipe, int u, uint64_t sid, bool online, bool inst, bool sub, bool accept, const char *path) {
@@ -1114,6 +1175,7 @@ void fixture_set_launch_result(uint32_t err, const char *detail) {
     f_launch_detail[sizeof(f_launch_detail) - 1] = 0;
 }
 uint32_t fixture_launches(void) { return f_launches; }
+uint32_t fixture_flushes(void) { return f_flushes; }
 
 void *CreateInterface(const char *version, int *result) {
     client_table[0] = create_pipe; client_table[1] = release_pipe;
@@ -1124,12 +1186,19 @@ void *CreateInterface(const char *version, int *result) {
     apps_table[6] = subscribed; apps_table[18] = install_dir; apps_table[19] = is_installed;
     utils_table[11] = is_api_call_completed; utils_table[13] = get_api_call_result;
     engine_table[43] = get_manager;
+    engine_table[44] = get_config;
     manager_table[0] = MANAGER_RTTI;
-    manager_table[3] = launch_map;
+    manager_table[4] = launch_map;
+    config_table[0] = CONFIG_RTTI;
+    config_table[7] = cfg_get_string;
+    config_table[15] = cfg_set_string;
+    config_table[18] = cfg_remove_key;
+    config_table[20] = cfg_flush;
     client.vtable = client_table; engine.vtable = engine_table;
     user.vtable = user_table; apps.vtable = apps_table;
     utils.vtable = utils_table;
     manager.vtable = &manager_table[1];
+    config.vtable = &config_table[1];
     if (strcmp(version, "SteamClient017") == 0) return &client;
     if (strcmp(version, "CLIENTENGINE_INTERFACE_VERSION005") == 0) return &engine;
     return 0;
@@ -1154,6 +1223,8 @@ void *CreateInterface(const char *version, int *result) {
         > = unsafe { lib.get(b"fixture_set_launch_result\0").unwrap() };
         let launches: libloading::Symbol<unsafe extern "C" fn() -> u32> =
             unsafe { lib.get(b"fixture_launches\0").unwrap() };
+        let flushes: libloading::Symbol<unsafe extern "C" fn() -> u32> =
+            unsafe { lib.get(b"fixture_flushes\0").unwrap() };
 
         let game_c = std::ffi::CString::new(game_dir.to_str().unwrap()).unwrap();
         let other_c = std::ffi::CString::new(other_dir.to_str().unwrap()).unwrap();
@@ -1240,6 +1311,45 @@ void *CreateInterface(const char *version, int *result) {
                 Err(Error::Failed(
                     "Steam could not start the game: missing executable (TyrClient.exe)".into()
                 ))
+            );
+
+            assert_eq!(
+                request_impl(dir.path(), Request::Read { appid: 881100 }, out.path()),
+                Ok(None)
+            );
+            assert_eq!(
+                request_impl(
+                    dir.path(),
+                    Request::Set {
+                        appid: 881100,
+                        expected: None,
+                        value: Some("MANGOHUD=1 %command%".into()),
+                    },
+                    out.path(),
+                ),
+                Ok(Some("MANGOHUD=1 %command%".into()))
+            );
+            assert_eq!(flushes(), 1);
+            assert_eq!(
+                request_impl(dir.path(), Request::Read { appid: 881100 }, out.path()),
+                Ok(Some("MANGOHUD=1 %command%".into()))
+            );
+            assert_eq!(
+                request_impl(
+                    dir.path(),
+                    Request::Set {
+                        appid: 881100,
+                        expected: Some("MANGOHUD=1 %command%".into()),
+                        value: None,
+                    },
+                    out.path(),
+                ),
+                Ok(None)
+            );
+            assert_eq!(flushes(), 2);
+            assert_eq!(
+                request_impl(dir.path(), Request::Read { appid: 881100 }, out.path()),
+                Ok(None)
             );
         }
     }

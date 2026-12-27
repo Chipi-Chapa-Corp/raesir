@@ -395,10 +395,13 @@ def run(request):
             ),
             server,
         )
+        env = filter_container_env(adverb["env"])
+        if "XDG_RUNTIME_DIR" in server["env"]:
+            env["XDG_RUNTIME_DIR"] = server["env"]["XDG_RUNTIME_DIR"]
         return {
             "action": "enter_container",
             "instance": instance,
-            "env": filter_container_env(adverb["env"]),
+            "env": env,
         }
 
     # Either wineserver died leaving wedged processes behind, a different

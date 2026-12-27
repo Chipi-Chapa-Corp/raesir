@@ -470,6 +470,75 @@ impl Backend {
         ))))
     }
 
+    pub fn has_local_steam(&self) -> bool {
+        self.fixture.is_none()
+            && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            && !client_control::clients().is_empty()
+    }
+
+    pub fn steam_shader_settings(
+        &self,
+    ) -> Result<Option<raesir_backend::steam_shader::ShaderSettings>, String> {
+        if !self.has_local_steam() {
+            return Ok(None);
+        }
+        let Some(client) = client_control::clients().into_iter().next() else {
+            return Ok(None);
+        };
+        match self.steam.shader_settings(&client.root, false) {
+            Ok(settings) => Ok(Some(settings)),
+            Err(
+                raesir_backend::steam_shader::Error::NotRunning
+                | raesir_backend::steam_shader::Error::NotReady,
+            ) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn set_steam_shader_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<raesir_backend::steam_shader::ShaderSettings, String> {
+        let client = client_control::clients()
+            .into_iter()
+            .next()
+            .ok_or("No local Steam client found")?;
+        self.steam
+            .set_shader_enabled(&client.root, enabled)
+            .map_err(String::from)
+    }
+
+    pub fn set_steam_shader_background_processing(
+        &self,
+        enabled: bool,
+    ) -> Result<raesir_backend::steam_shader::ShaderSettings, String> {
+        let client = client_control::clients()
+            .into_iter()
+            .next()
+            .ok_or("No local Steam client found")?;
+        self.steam
+            .set_shader_background_processing(&client.root, enabled)
+            .map_err(String::from)
+    }
+
+    pub fn steam_launch_target(&self, key: &str) -> Option<(PathBuf, u32, PathBuf)> {
+        if self.fixture.is_some() || !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            return None;
+        }
+        let report = self.report.read().unwrap_or_else(|e| e.into_inner()).clone()?;
+        let game = report.catalog.iter().find(|g| g.key == key)?;
+        if game.store != "steam" {
+            return None;
+        }
+        let appid = game.id.parse::<u32>().ok()?;
+        let installation = game
+            .installations
+            .iter()
+            .find(|i| i.os == Os::host() && matches!(i.state.as_str(), "installed" | "external"))?;
+        let root = raesir_backend::runtime::steam_client_root(Path::new(&installation.library))?;
+        Some((root, appid, PathBuf::from(&installation.path)))
+    }
+
     pub fn epic_profiles(&self) -> Vec<String> {
         if self.fixture.is_some() {
             return vec![];

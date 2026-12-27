@@ -2321,7 +2321,7 @@ impl DetailsPage {
                                             let act_key = offer_key.clone();
                                             let (text, tip, clickable, kind) = match action {
                                                 OwnedOfferAction::PlayButton(button) => (
-                                                    button.label().to_owned(),
+                                                    button.label().into_owned(),
                                                     button.tooltip().to_owned(),
                                                     button.can_quit(),
                                                     Some("quit"),

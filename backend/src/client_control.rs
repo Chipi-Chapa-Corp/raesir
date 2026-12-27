@@ -102,7 +102,7 @@ pub fn clients() -> Vec<Client> {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub(crate) fn ensure_steam_ready(
+pub fn ensure_steam_ready(
     root: &Path,
     appid: u32,
     installation: &Path,
@@ -796,6 +796,76 @@ impl Manager {
             },
         )
         .map_err(|_| Error::Unavailable)?
+    }
+
+    pub fn shader_settings(
+        &self,
+        root: &str,
+        allow_start: bool,
+    ) -> Result<crate::steam_shader::ShaderSettings, crate::steam_shader::Error> {
+        self.run_shader(root, allow_start, false, |root| {
+            crate::steam_shader::status(Path::new(root))
+        })
+    }
+
+    pub fn set_shader_enabled(
+        &self,
+        root: &str,
+        enabled: bool,
+    ) -> Result<crate::steam_shader::ShaderSettings, crate::steam_shader::Error> {
+        self.run_shader(root, true, true, |root| {
+            crate::steam_shader::set_enabled(Path::new(root), enabled)
+        })
+    }
+
+    pub fn set_shader_background_processing(
+        &self,
+        root: &str,
+        enabled: bool,
+    ) -> Result<crate::steam_shader::ShaderSettings, crate::steam_shader::Error> {
+        self.run_shader(root, true, true, |root| {
+            crate::steam_shader::set_background_processing(Path::new(root), enabled)
+        })
+    }
+
+    fn run_shader<T>(
+        &self,
+        root: &str,
+        allow_start: bool,
+        keep_running: bool,
+        mut op: impl FnMut(&str) -> Result<T, crate::steam_shader::Error>,
+    ) -> Result<T, crate::steam_shader::Error> {
+        use crate::steam_shader::Error;
+        if env::var_os("RAESIR_DISABLE_STEAM_IPC").is_some() {
+            return Err(Error::Unavailable(
+                "Steam IPC is disabled for isolated diagnostics".into(),
+            ));
+        }
+        let client = clients()
+            .into_iter()
+            .find(|c| c.root == root)
+            .ok_or_else(|| Error::Unavailable("No local Steam client found".into()))?;
+        self.read_client_with_state(client, allow_start, keep_running, |root, state| {
+            if state == ProbeState::Started {
+                let deadline = Instant::now() + Duration::from_secs(45);
+                while Instant::now() < deadline && !self.closing.load(Ordering::SeqCst) {
+                    match crate::steam_shader::status(Path::new(root)) {
+                        Ok(_) => break,
+                        Err(Error::NotRunning | Error::NotReady) => {
+                            thread::sleep(Duration::from_millis(250));
+                        }
+                        Err(error) => return Ok(Err(error)),
+                    }
+                }
+            }
+            match op(root) {
+                Err(Error::NotRunning | Error::NotReady) if state == ProbeState::PreStart => {
+                    Err("Steam's shader interface is not ready".into())
+                }
+                result => Ok(result),
+            }
+        })
+        .map_err(Error::Unavailable)?
     }
 
     fn control_helper(

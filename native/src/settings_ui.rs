@@ -66,7 +66,7 @@ fn row_shell(id: impl Into<ElementId>) -> Stateful<Div> {
         .hover(|s| s.bg(rgba(theme::HOVER_WASH)))
 }
 
-fn row_copy(label: &'static str, desc: &'static str) -> Div {
+fn row_copy(label: &'static str, desc: impl Into<SharedString>) -> Div {
     div()
         .flex_1()
         .min_w_0()
@@ -86,20 +86,32 @@ fn row_copy(label: &'static str, desc: &'static str) -> Div {
                 .whitespace_normal()
                 .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                 .text_color(rgb(theme::TEXT_DIM))
-                .child(desc),
+                .child(desc.into()),
         )
 }
 
 fn switch_row(
     id: impl Into<ElementId>,
     label: &'static str,
-    desc: &'static str,
+    desc: impl Into<SharedString>,
     enabled: bool,
 ) -> Stateful<Div> {
     row_shell(id)
         .cursor_pointer()
         .child(row_copy(label, desc))
         .child(theme::filament_switch(enabled, true))
+}
+
+fn format_shader_cache_size(bytes: u64) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= GIB {
+        format!("{:.1} GB", bytes as f64 / GIB)
+    } else if bytes as f64 >= MIB {
+        format!("{:.0} MB", bytes as f64 / MIB)
+    } else {
+        format!("{:.0} KB", (bytes as f64 / 1024.0).max(1.0))
+    }
 }
 
 fn action_link(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
@@ -166,6 +178,85 @@ impl Launcher {
             || gpus
                 .iter()
                 .any(|g| matches!(g.vendor, GpuVendor::Amd | GpuVendor::Intel))
+    }
+
+    pub(crate) fn show_steam_shader_settings(&self) -> bool {
+        self.host == Os::Linux && self.backend.has_local_steam()
+    }
+
+    pub(crate) fn refresh_steam_shader_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.show_steam_shader_settings() || self.steam_shaders_busy {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.steam_shader_settings() })
+                .await;
+            if let Ok(Some(settings)) = result {
+                let _ = this.update(cx, |this, cx| {
+                    if !this.steam_shaders_busy {
+                        this.steam_shaders = Some(settings);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_steam_shader_enabled(&mut self, cx: &mut Context<Self>) {
+        if !self.show_steam_shader_settings() || self.steam_shaders_busy {
+            return;
+        }
+        let next = !self.steam_shaders.map_or(true, |s| s.enabled);
+        self.steam_shaders_busy = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.set_steam_shader_enabled(next) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.steam_shaders_busy = false;
+                match result {
+                    Ok(settings) => this.steam_shaders = Some(settings),
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_steam_shader_background(&mut self, cx: &mut Context<Self>) {
+        if !self.show_steam_shader_settings() || self.steam_shaders_busy {
+            return;
+        }
+        if self.steam_shaders.is_some_and(|s| !s.enabled) {
+            return;
+        }
+        let next = !self.steam_shaders.is_some_and(|s| s.background_processing);
+        self.steam_shaders_busy = true;
+        cx.notify();
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { backend.set_steam_shader_background_processing(next) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.steam_shaders_busy = false;
+                match result {
+                    Ok(settings) => this.steam_shaders = Some(settings),
+                    Err(error) => this.notice(error, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn update_launch_defaults(
@@ -315,6 +406,9 @@ impl Launcher {
                             .child(div().child(section.label()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.settings_section = section;
+                                if section == SettingsSection::Performance {
+                                    this.refresh_steam_shader_settings(cx);
+                                }
                                 cx.notify();
                             }))
                     })),
@@ -559,6 +653,19 @@ impl Launcher {
         let gm_state = self.backend.gamemode_state();
         let gm_busy = self.gamemode_busy;
         let show_anti_lag = self.show_anti_lag_setting();
+        let show_steam_shaders = self.show_steam_shader_settings();
+        let shader_state = self.steam_shaders;
+        let shader_busy = self.steam_shaders_busy;
+        let shader_enabled = shader_state.map_or(true, |s| s.enabled);
+        let shader_bg = shader_state.is_some_and(|s| s.background_processing);
+        let shader_desc = match shader_state {
+            Some(s) if s.disk_usage_bytes > 0 => format!(
+                "Pre-compile Steam Vulkan shaders ({} cached)",
+                format_shader_cache_size(s.disk_usage_bytes)
+            ),
+            Some(_) => "Pre-compile Steam Vulkan shaders to reduce stutter".into(),
+            None => "Pre-compile Steam Vulkan shaders (starts Steam silently when changed)".into(),
+        };
         let idx_after_antilag = |base: usize| if show_anti_lag { base } else { base - 1 };
 
         div()
@@ -681,6 +788,44 @@ impl Launcher {
                         this.open_mangohud_settings(None, cx);
                     })),
             )
+            .when(show_steam_shaders, |d| {
+                d.child(divider())
+                    .child(
+                        focus_row(
+                            idx_after_antilag(6),
+                            row_shell("steam-shader-precache-setting")
+                                .when(!shader_busy, |s| s.cursor_pointer())
+                                .child(row_copy("Steam Shader Pre-Caching", shader_desc))
+                                .child(theme::filament_switch(shader_enabled, !shader_busy)),
+                        )
+                        .when(!shader_busy, |s| {
+                            s.on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_steam_shader_enabled(cx);
+                            }))
+                        }),
+                    )
+                    .child(divider())
+                    .child(
+                        focus_row(
+                            idx_after_antilag(7),
+                            row_shell("steam-shader-bg-setting")
+                                .when(shader_enabled && !shader_busy, |s| s.cursor_pointer())
+                                .child(row_copy(
+                                    "Background Shader Processing",
+                                    "Compile Steam Vulkan shaders while idle instead of on launch",
+                                ))
+                                .child(theme::filament_switch(
+                                    shader_bg,
+                                    shader_enabled && !shader_busy,
+                                )),
+                        )
+                        .when(shader_enabled && !shader_busy, |s| {
+                            s.on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_steam_shader_background(cx);
+                            }))
+                        }),
+                    )
+            })
     }
 
     fn settings_overlay_view(&self, cx: &mut Context<Self>) -> Div {

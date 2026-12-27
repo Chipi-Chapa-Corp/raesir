@@ -53,6 +53,7 @@ pub mod single_instance;
 pub mod steam;
 pub mod steam_control;
 pub mod steam_ipc;
+pub mod steam_shader;
 pub mod storage;
 pub mod store_search;
 pub mod sync;

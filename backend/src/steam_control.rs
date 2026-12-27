@@ -497,47 +497,8 @@ fn request(_root: &Path, _appid: u32, _operation: &str) -> Result<Status, Error>
 
 #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
 fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
-    use std::ffi::{CStr, c_char, c_void};
-    type Object = *mut c_void;
-    unsafe fn method<T: Copy>(object: Object, slot: usize) -> T {
-        unsafe { std::mem::transmute_copy(&*(*(object as *const *const *const c_void)).add(slot)) }
-    }
-    unsafe fn identity(object: Object, linux_name: &[u8], windows_name: &[u8]) -> bool {
-        if object.is_null() {
-            return false;
-        }
-        unsafe {
-            let table = *(object as *const *const *const c_void);
-            #[cfg(target_os = "linux")]
-            {
-                let _ = windows_name;
-                let info = *table.sub(1) as *const *const c_char;
-                CStr::from_ptr(*info.add(1)).to_bytes() == linux_name
-            }
-            #[cfg(windows)]
-            {
-                let _ = linux_name;
-                // MSVC x64 Complete Object Locator stores image-relative RTTI pointers.
-                let locator = *table.sub(1) as *const u32;
-                if locator.is_null() || *locator != 1 {
-                    return false;
-                }
-                let image = (locator as *const u8).sub(*locator.add(5) as usize);
-                let name = image.add(*locator.add(3) as usize + 16).cast::<c_char>();
-                CStr::from_ptr(name).to_bytes() == windows_name
-            }
-        }
-    }
-    // Markers from the verified client proxies supplement the RTTI/slot checks.
-    // Do not guess slots or invoke another signature after a client update.
-    unsafe fn signature(object: Object, slot: usize, ids: [u32; 2]) -> bool {
-        unsafe {
-            let address: *const u8 = method(object, slot);
-            let code = std::slice::from_raw_parts(address, 512);
-            ids.iter()
-                .all(|id| code.windows(4).any(|s| s == id.to_le_bytes()))
-        }
-    }
+    use crate::steam_ipc::proxy::{self, ModuleMap, Object, method};
+    use std::ffi::c_char;
     if !matches!(
         operation,
         "probe"
@@ -640,51 +601,33 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
             session.pipe,
             c"CLIENTAPPMANAGER_INTERFACE_VERSION001".as_ptr(),
         );
-        // InstallApp, UninstallApp, GetAppInstallState, GetAppLibraryFolder,
-        // GetUpdateInfo, and ChangeAppDownloadQueuePlacement. Require a full
-        // matching proxy profile. The November 2026 client changed the wire IDs
-        // while retaining these slots, arguments, and the update record size.
-        const SLOTS: [usize; 6] = [0, 1, 4, 82, 20, 56];
-        const PROFILES: [[[u32; 2]; 6]; 2] = [
-            [
-                [0xdd9af16a, 0xdfc1c497],
-                [0x4505e2cd, 0x47325f11],
-                [0xeaf261b3, 0xed1250c4],
-                [0x166ebab8, 0x18c97bb8],
-                [0x27b7a56e, 0x29ecbed5],
-                [0x9bd943b1, 0x9e250174],
-            ],
-            [
-                [0xdd9af161, 0xdfbf8d85],
-                [0x4505e2d4, 0x4730280f],
-                [0xeaf26188, 0xed101990],
-                [0x166ebaa1, 0x18c74498],
-                [0x27b7a577, 0x29ea87d5],
-                [0x9bd943ae, 0x9e22ca68],
-            ],
-        ];
-        if !identity(
+        if !proxy::identity(
             manager,
             b"20IClientAppManagerMap",
             b".?AVIClientAppManagerMap@@",
-        )
-            || !PROFILES.into_iter().any(|profile| {
-                SLOTS
-                    .into_iter()
-                    .zip(profile)
-                    .all(|(slot, ids)| signature(manager, slot, ids))
-            })
-        {
+        ) {
             return Err(Error::Unavailable);
         }
+        let map = ModuleMap::for_object(manager).ok_or(Error::Unavailable)?;
+        let find_manager = |name: &[u8], hint: usize| {
+            proxy::find_verified_slot(manager, &map, b"IClientAppManager", name, hint, 160)
+        };
+        let install_slot = find_manager(b"InstallApp", 0).ok_or(Error::Unavailable)?;
+        let uninstall_slot = find_manager(b"UninstallApp", 1).ok_or(Error::Unavailable)?;
+        let state_slot = find_manager(b"GetAppInstallState", 4).ok_or(Error::Unavailable)?;
+        let update_slot = find_manager(b"GetUpdateInfo", 20).ok_or(Error::Unavailable)?;
+        let queue_slot =
+            find_manager(b"ChangeAppDownloadQueuePlacement", 56).ok_or(Error::Unavailable)?;
+        let folder_slot = find_manager(b"GetAppLibraryFolder", 83).ok_or(Error::Unavailable)?;
         // The current proxy copies a 248-byte update-info record. Refuse another
-        // output size before passing a buffer, even if the method IDs still match.
-        let update_code: *const u8 = method(manager, 20);
+        // output size before passing a buffer, even if the method name still matches.
+        let (_, update_code) =
+            proxy::slot_code(manager, update_slot, &map, 512).ok_or(Error::Unavailable)?;
         #[cfg(target_os = "linux")]
         let record_size = [0xba, 0xf8, 0, 0, 0]; // mov edx, 248
         #[cfg(windows)]
         let record_size = [0x41, 0xb8, 0xf8, 0, 0, 0]; // mov r8d, 248
-        if !std::slice::from_raw_parts(update_code, 512)
+        if !update_code
             .windows(record_size.len())
             .any(|bytes| bytes == record_size)
         {
@@ -715,20 +658,20 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
         if appid == 0 {
             return Err(Error::Rejected);
         }
-        let state = method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, 4)(manager, appid);
+        let state =
+            method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, state_slot)(manager, appid);
         let folder =
-            method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, 82)(manager, appid);
+            method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, folder_slot)(manager, appid);
         let folder = if folder == u32::MAX { 0 } else { folder };
         if operation == "status" {
             // AppUpdateInfo's current network stage counters (done/total) are at 0x80/0x88, verified
             // against the client proxy and a live download. Manifests are snapshots,
             // so they cannot supply live transfer progress.
             let mut update = [0u64; 31];
-            let valid = method::<unsafe extern "C" fn(Object, u32, *mut u64) -> bool>(manager, 20)(
+            let valid = method::<unsafe extern "C" fn(Object, u32, *mut u64) -> bool>(
                 manager,
-                appid,
-                update.as_mut_ptr(),
-            );
+                update_slot,
+            )(manager, appid, update.as_mut_ptr());
             let valid = valid && update[16] <= update[17];
             return Ok(Status {
                 state,
@@ -745,24 +688,28 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
                 return Err(Error::Network);
             }
             if !method::<unsafe extern "C" fn(Object, u32) -> bool>(apps, 6)(apps, appid) {
-                const BILLING_REQUEST_FREE_SLOT: usize = 6;
-                const BILLING_REQUEST_FREE_SIGS: [[u32; 2]; 1] = [[0xe288c3fc, 0xe41b68db]];
                 let billing = method::<Get>(engine, 15)(
                     engine,
                     session.user,
                     session.pipe,
                     c"CLIENTBILLING_INTERFACE_VERSION001".as_ptr(),
                 );
-                if !identity(billing, b"17IClientBillingMap", b".?AVIClientBillingMap@@")
-                    || !BILLING_REQUEST_FREE_SIGS
-                        .into_iter()
-                        .any(|ids| signature(billing, BILLING_REQUEST_FREE_SLOT, ids))
-                {
+                if !proxy::identity(billing, b"17IClientBillingMap", b".?AVIClientBillingMap@@") {
                     return Err(Error::Unavailable);
                 }
+                let billing_map = ModuleMap::for_object(billing).ok_or(Error::Unavailable)?;
+                let request_free_slot = proxy::find_verified_slot(
+                    billing,
+                    &billing_map,
+                    b"IClientBilling",
+                    b"RequestFreeLicenseForApps",
+                    6,
+                    32,
+                )
+                .ok_or(Error::Unavailable)?;
                 let call = method::<unsafe extern "C" fn(Object, *const u32, u32) -> u64>(
                     billing,
-                    BILLING_REQUEST_FREE_SLOT,
+                    request_free_slot,
                 )(billing, &appid, 1);
                 if call == 0 {
                     return Err(Error::Rejected);
@@ -782,9 +729,10 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
             }
             if operation == "claim" {
                 return Ok(Status {
-                    state: method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, 4)(
-                        manager, appid,
-                    ),
+                    state: method::<unsafe extern "C" fn(Object, u32) -> u32>(
+                        manager,
+                        state_slot,
+                    )(manager, appid),
                     library: folder,
                     download_total: None,
                     downloaded: None,
@@ -804,7 +752,7 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
         if matches!(operation, "pause" | "resume") {
             // These are the placements used by Steam's own Downloads.PauseAppUpdate
             // (6) and ResumeAppUpdate (1) handlers. They affect this app only.
-            if !method::<unsafe extern "C" fn(Object, u32, u32) -> bool>(manager, 56)(
+            if !method::<unsafe extern "C" fn(Object, u32, u32) -> bool>(manager, queue_slot)(
                 manager,
                 appid,
                 if operation == "pause" { 6 } else { 1 },
@@ -829,7 +777,7 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
             }
             // Keep partial installs in their existing library. New installs use the
             // main local library (0). Steam owns depot/Proton selection and scheduling.
-            method::<unsafe extern "C" fn(Object, u32, u32, bool) -> u32>(manager, 0)(
+            method::<unsafe extern "C" fn(Object, u32, u32, bool) -> u32>(manager, install_slot)(
                 manager, appid, folder, false,
             )
         } else {
@@ -841,13 +789,17 @@ fn request(root: &Path, appid: u32, operation: &str) -> Result<Status, Error> {
                     downloaded: None,
                 });
             }
-            method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, 1)(manager, appid)
+            method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, uninstall_slot)(
+                manager, appid,
+            )
         };
         if result != 0 {
             return Err(update_error(result));
         }
         Ok(Status {
-            state: method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, 4)(manager, appid),
+            state: method::<unsafe extern "C" fn(Object, u32) -> u32>(manager, state_slot)(
+                manager, appid,
+            ),
             library: folder,
             download_total: None,
             downloaded: None,
@@ -1011,7 +963,7 @@ mod tests {
     #[test]
     fn native_control_checks_ownership_identity_running_state_and_releases_its_pipe() {
         verify_native_control(&[]);
-        verify_native_control(&["-DFIXTURE_NEW_PROXY"]);
+        verify_native_control(&["-DFIXTURE_SHIFTED_SLOTS"]);
     }
 
     #[cfg(all(any(target_os = "linux", windows), target_arch = "x86_64"))]
