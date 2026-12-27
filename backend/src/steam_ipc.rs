@@ -620,6 +620,33 @@ pub(crate) mod proxy {
     }
 
     #[cfg(windows)]
+    unsafe fn windows_module_base(addr: *const c_void) -> Option<*const u8> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExW(
+                flags: u32,
+                module_name: *const c_void,
+                module: *mut *const u8,
+            ) -> i32;
+        }
+        const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
+        const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
+        if addr.is_null() {
+            return None;
+        }
+        let mut module = std::ptr::null();
+        let ok = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+                    | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                addr,
+                &mut module,
+            )
+        };
+        (ok != 0 && !module.is_null()).then_some(module)
+    }
+
+    #[cfg(windows)]
     unsafe fn windows_image_base(object: Object) -> Option<(*const u8, *const u32)> {
         if object.is_null() {
             return None;
@@ -739,7 +766,8 @@ pub(crate) mod proxy {
             }
             #[cfg(windows)]
             unsafe {
-                let (image, _) = windows_image_base(object)?;
+                let vtable = *(object as *const *const c_void);
+                let image = windows_module_base(vtable)?;
                 if std::slice::from_raw_parts(image, 2) != b"MZ" {
                     return None;
                 }
