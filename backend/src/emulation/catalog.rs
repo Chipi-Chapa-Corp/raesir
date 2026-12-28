@@ -57,11 +57,11 @@ static DEFINITIONS: &[EmulatorDefinition] = &[
     EmulatorDefinition {
         id: "eden",
         name: "Eden",
-        linux_binaries: &["eden", "eden-cli"],
+        linux_binaries: &["eden", "Eden", "eden-qt", "eden-cli"],
         appimage_prefixes: &["eden"],
         windows_binaries: &["eden.exe", "eden-cli.exe"],
         windows_folders: &["Eden"],
-        flatpak_ids: &["org.eden_emu.eden"],
+        flatpak_ids: &["dev.eden_emu.eden", "org.eden_emu.eden"],
         flatpak_extra_args: &[],
         profiles: &[EmulatorProfile {
             id: "switch",

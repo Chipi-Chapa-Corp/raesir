@@ -35,7 +35,6 @@ pub struct HeaderState {
     pub focused: Option<crate::desktop_pad::HeaderTarget>,
     pub controls_pill: Option<crate::gamepad::GlyphFamily>,
     pub console_mode: bool,
-    pub deck_shelf: crate::console::deck_mode::DeckShelf,
     pub system_status: raesir_backend::overlay::system::SystemStatus,
     pub gamepad_family: crate::gamepad::GlyphFamily,
     pub zoom: f32,
@@ -659,7 +658,7 @@ impl Render for Header {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.state.console_mode {
             return crate::console::deck_mode::render_deck_topbar(
-                self.state.deck_shelf,
+                self.state.access,
                 self.state.gamepad_family,
                 &self.state.system_status,
                 self.state.downloads.clone(),

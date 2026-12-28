@@ -783,11 +783,66 @@ fn decode_scaled(path: &str, max_width: u32) -> Option<Arc<RenderImage>> {
     Some(render(scaled.into_rgba8()))
 }
 
+fn trim_wordmark_rgba(rgba: &image_codec::RgbaImage) -> Option<image_codec::RgbaImage> {
+    let (w, h) = rgba.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut transparent_pixels = 0u64;
+    for (x, y, px) in rgba.enumerate_pixels() {
+        if px[3] > 16 {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        } else {
+            transparent_pixels += 1;
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
+    let total = u64::from(w) * u64::from(h);
+    if transparent_pixels * 100 < total * 15 {
+        return None;
+    }
+    let tw = max_x - min_x + 1;
+    let th = max_y - min_y + 1;
+    if (tw as f32 / th as f32) < 1.35 {
+        return None;
+    }
+    Some(image_codec::imageops::crop_imm(rgba, min_x, min_y, tw, th).to_image())
+}
+
+fn decode_wordmark_logo(path: &str, max_width: u32) -> Option<Arc<RenderImage>> {
+    let bytes = fs::read(path).ok()?;
+    let decoded = image_codec::load_from_memory(&bytes).ok()?.into_rgba8();
+    let trimmed = trim_wordmark_rgba(&decoded)?;
+    let scaled = if trimmed.width() > max_width {
+        let height = ((trimmed.height() as f64 * max_width as f64) / trimmed.width() as f64)
+            .round()
+            .max(1.) as u32;
+        image_codec::DynamicImage::ImageRgba8(trimmed)
+            .resize_exact(max_width, height, image_codec::imageops::FilterType::Triangle)
+            .into_rgba8()
+    } else {
+        trimmed
+    };
+    Some(render(scaled))
+}
+
 pub(crate) fn load_hero(backend: &Backend, game: &LibraryGame) -> HeroImages {
     let assets = backend.hero_assets(game);
     HeroImages {
         hero: assets.hero.as_deref().and_then(|p| decode_scaled(p, 1280)),
-        logo: assets.logo.as_deref().and_then(|p| decode_scaled(p, 520)),
+        logo: assets
+            .logo
+            .as_deref()
+            .and_then(|p| decode_wordmark_logo(p, 560)),
     }
 }
 
@@ -1320,5 +1375,31 @@ mod tests {
             loaded.background.as_bytes(0),
             expected.background.as_bytes(0)
         );
+    }
+
+    #[test]
+    fn wordmark_trim_crops_wide_transparent_logos_and_rejects_square_or_opaque_icons() {
+        let mut wide_in_square =
+            image_codec::RgbaImage::from_pixel(200, 200, image_codec::Rgba([0, 0, 0, 0]));
+        for y in 80..120 {
+            for x in 20..180 {
+                wide_in_square.put_pixel(x, y, image_codec::Rgba([255, 255, 255, 255]));
+            }
+        }
+        let cropped = trim_wordmark_rgba(&wide_in_square).expect("wide wordmark accepted");
+        assert_eq!(cropped.dimensions(), (160, 40));
+
+        let opaque_wide =
+            image_codec::RgbaImage::from_pixel(240, 100, image_codec::Rgba([20, 40, 80, 255]));
+        assert!(trim_wordmark_rgba(&opaque_wide).is_none());
+
+        let mut square_emblem =
+            image_codec::RgbaImage::from_pixel(200, 200, image_codec::Rgba([0, 0, 0, 0]));
+        for y in 50..150 {
+            for x in 50..150 {
+                square_emblem.put_pixel(x, y, image_codec::Rgba([255, 200, 50, 255]));
+            }
+        }
+        assert!(trim_wordmark_rgba(&square_emblem).is_none());
     }
 }

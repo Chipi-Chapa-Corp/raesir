@@ -1,4 +1,5 @@
 pub mod deck_mode;
+pub mod feedback;
 pub mod glyphs;
 pub mod osk;
 
@@ -167,6 +168,7 @@ impl Launcher {
         {
             for volume in report.volumes.iter().filter(|v| {
                 !v.is_mounted()
+                    && v.size_bytes.is_none_or(|b| b >= 1024 * 1024 * 1024)
                     && ["ntfs", "ext4", "btrfs", "linux"]
                         .contains(&v.filesystem.to_lowercase().as_str())
                     && !self.ignored_partitions.contains(&v.id)

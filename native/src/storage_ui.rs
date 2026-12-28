@@ -155,9 +155,15 @@ impl Launcher {
             .map(|i| i.leftover_count)
             .unwrap_or(0);
 
+        let console_active = self.console_mode;
         modal(42., |panel| {
             panel
-                .max_h(relative(0.86))
+                .when(console_active, |p| {
+                    p.w(relative(0.96))
+                        .h(relative(0.94))
+                        .max_h(relative(0.94))
+                })
+                .when(!console_active, |p| p.max_h(relative(0.86)))
                 .child(
                     div()
                         .flex()

@@ -304,7 +304,6 @@ impl Launcher {
         cx.on_release_in(window, |this, window, _| {
             this.card_tilt.drop_all(window);
             this.artwork_cache.clear(window);
-            this.deck.clear_textures(window);
         })
         .detach();
         let focus = cx.focus_handle();
@@ -355,7 +354,6 @@ impl Launcher {
             focused: None,
             controls_pill: start_console.then_some(gamepad::GlyphFamily::default()),
             console_mode: start_console,
-            deck_shelf: console::deck_mode::DeckShelf::Home,
             system_status: raesir_backend::overlay::system::SystemStatus::default(),
             gamepad_family: gamepad::GlyphFamily::host_default(),
             zoom,
@@ -682,6 +680,9 @@ impl Launcher {
 
     pub(crate) fn toggle_filters(&mut self, cx: &mut Context<Self>) {
         self.filters_open = !self.filters_open;
+        if self.filters_open && (self.console_mode || self.desktop_pad.visible) {
+            self.desktop_pad.enter_filters();
+        }
         cx.notify();
     }
 
@@ -1147,19 +1148,37 @@ impl Launcher {
         }
     }
 
+    pub(crate) fn feedback(
+        &self,
+        sound: console::feedback::UiSound,
+        haptic: gamepad::HapticCue,
+    ) {
+        if self.console_mode || self.desktop_pad.visible {
+            if self.backend.console_sounds() {
+                console::feedback::play_ui_sound(sound);
+            }
+            if self.backend.console_haptics()
+                && let Some(reader) = &self.gamepad_reader
+            {
+                reader.rumble(haptic);
+            }
+        }
+    }
+
     pub(crate) fn toggle_console_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.console_mode = !self.console_mode;
         if self.console_mode {
             self.desktop_pad.show();
-            self.deck.shelf = console::deck_mode::DeckShelf::Home;
             if self.backend.lan_share_status().running {
-            self.ensure_lan_share_approval_watcher(cx);
-        }
-        self.start_deck_status_polling(cx);
+                self.ensure_lan_share_approval_watcher(cx);
+            }
+            self.start_deck_status_polling(cx);
+            self.feedback(console::feedback::UiSound::Open, gamepad::HapticCue::Open);
         } else {
             self.osk = None;
             self.pad_search_open = false;
             self.deck.menu_open = false;
+            self.deck.qam_open = false;
             self.deck.power_confirm = None;
             self.desktop_pad.hide();
         }
@@ -1169,22 +1188,19 @@ impl Launcher {
 
     pub(crate) fn open_pad_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pad_search_open = true;
-        if self.console_mode {
-            window.focus(&self.focus, cx);
-            let current = self.query.clone();
-            self.open_osk(
-                if self.in_store_mode() {
-                    "Search stores"
-                } else {
-                    "Search games"
-                },
-                console::osk::OskTarget::LibrarySearch,
-                &current,
-                cx,
-            );
-        } else {
-            window.focus(&self.search.focus_handle(cx), cx);
-        }
+        window.focus(&self.focus, cx);
+        let current = self.query.clone();
+        self.open_osk(
+            if self.in_store_mode() {
+                "Search stores"
+            } else {
+                "Search games"
+            },
+            console::osk::OskTarget::LibrarySearch,
+            &current,
+            cx,
+        );
+        self.feedback(console::feedback::UiSound::Open, gamepad::HapticCue::Open);
         cx.notify();
     }
 
@@ -1203,9 +1219,6 @@ impl Launcher {
         initial: &str,
         cx: &mut Context<Self>,
     ) {
-        if !self.console_mode {
-            return;
-        }
         self.osk = Some(console::osk::OskState::new(title, target, initial));
         cx.notify();
     }
@@ -1308,12 +1321,11 @@ impl Launcher {
                 self.gamepad_family = family;
                 if plugged && self.backend.console_on_connect() && !self.console_mode {
                     self.console_mode = true;
-                    self.deck.shelf = console::deck_mode::DeckShelf::Home;
                     self.desktop_pad.show();
                     if self.backend.lan_share_status().running {
-            self.ensure_lan_share_approval_watcher(cx);
-        }
-        self.start_deck_status_polling(cx);
+                        self.ensure_lan_share_approval_watcher(cx);
+                    }
+                    self.start_deck_status_polling(cx);
                 }
                 cx.notify();
             }
@@ -1346,6 +1358,20 @@ impl Launcher {
         }
         if let Some(osk) = self.osk.as_mut() {
             let action = osk.on_pad(pad);
+            match &action {
+                console::osk::OskAction::None => {
+                    self.feedback(console::feedback::UiSound::Move, gamepad::HapticCue::Tick);
+                }
+                console::osk::OskAction::Changed(_) | console::osk::OskAction::Submit(_) => {
+                    self.feedback(
+                        console::feedback::UiSound::Confirm,
+                        gamepad::HapticCue::Confirm,
+                    );
+                }
+                console::osk::OskAction::Cancel => {
+                    self.feedback(console::feedback::UiSound::Back, gamepad::HapticCue::Back);
+                }
+            }
             self.apply_osk_action(action, window, cx);
             return;
         }
@@ -1372,6 +1398,8 @@ impl Launcher {
             self.deck.menu_open = true;
             self.deck.menu_focus = 0;
             self.deck.power_confirm = None;
+            self.deck.menu_anim_seq = self.deck.menu_anim_seq.wrapping_add(1);
+            self.feedback(console::feedback::UiSound::Open, gamepad::HapticCue::Open);
             cx.notify();
             return;
         }
@@ -1436,10 +1464,6 @@ impl Launcher {
                     }
                 },
             }
-            return;
-        }
-        if self.console_mode && self.deck.shelf == console::deck_mode::DeckShelf::Home {
-            self.on_deck_home_pad(pad, window, cx);
             return;
         }
         self.on_desktop_pad(pad, window, cx);
@@ -2012,7 +2036,6 @@ impl Launcher {
             .focused_grid()
             .and_then(|pos| self.visible.get(pos).copied())
             == Some(i);
-        let deck_focused = self.console_mode && pad_focused;
         let actions =
             (can_uninstall || show_modded || has_primary || store_card_action.is_some()).then(|| {
                 div()
@@ -2043,50 +2066,6 @@ impl Launcher {
                         )
                     })
                     .when(has_primary, |d| {
-                    if deck_focused {
-                        let fam = self.gamepad_family;
-                        let glyph = if playable { "play" } else { "install" };
-                        d.child(
-                            div()
-                                .id((play_button.map_or("action", PlayButton::element_id), i))
-                                .h(rems(header::BUTTON_WIDTH))
-                                .px(rems(0.55))
-                                .gap(rems(0.35))
-                                .rounded_full()
-                                .bg(rgb(theme::TEXT_HI))
-                                .text_color(rgb(0x141618))
-                                .shadow(theme::floating_shadow())
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .child(
-                                    div()
-                                        .size(rems(1.5))
-                                        .rounded_full()
-                                        .bg(rgb(0x141618))
-                                        .text_color(rgb(theme::TEXT_HI))
-                                        .text_size(rems(CARD_TITLE_FONT_SIZE))
-                                        .font_weight(FontWeight::BOLD)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(fam.button_label(gamepad::Pad::A)),
-                                )
-                                .child(icon(glyph).size(rems(1.15)).text_color(rgb(0x141618)))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    match play_button {
-                                        Some(button) if button.can_quit() => {
-                                            this.action(key.to_string(), "quit", cx)
-                                        }
-                                        None if !this.primary_download_action(&key, cx) => {
-                                            this.action(key.to_string(), action, cx);
-                                        }
-                                        _ => {}
-                                    }
-                                })),
-                        )
-                    } else {
                         d.child(
                             game_action_button(
                                 (play_button.map_or("action", PlayButton::element_id), i),
@@ -2109,8 +2088,7 @@ impl Launcher {
                                 }
                             })),
                         )
-                    }
-                })
+                    })
                     .when_some(store_card_action, |d, card_action| match card_action {
                         StoreCardAction::SteamFreeInstall {
                             offer_key,
@@ -2417,7 +2395,6 @@ impl Render for Launcher {
             focused: self.active_header_target(),
             controls_pill: show_controls_pill.then_some(self.gamepad_family),
             console_mode: self.console_mode,
-            deck_shelf: self.deck.shelf,
             system_status: self.deck.system_status.clone(),
             gamepad_family: self.gamepad_family,
             zoom: self.zoom,
@@ -2433,11 +2410,23 @@ impl Render for Launcher {
                 cx.notify();
             });
         }
+        let (card_target_w, min_cols) = if self.console_mode {
+            (11.5, 4)
+        } else {
+            (16.5, 2)
+        };
         let views::CardGrid {
             columns,
             width,
             row_height,
-        } = views::CardGrid::new(viewport, self.zoom, 16.5, 2, CARD_POSTER_RATIO, false);
+        } = views::CardGrid::new(
+            viewport,
+            self.zoom,
+            card_target_w,
+            min_cols,
+            CARD_POSTER_RATIO,
+            false,
+        );
         if self.details.is_none()
             && (columns != self.columns || (row_height - self.row_height).abs() > 0.01)
         {
@@ -2574,11 +2563,6 @@ impl Render for Launcher {
         .size_full();
         let checking_verification =
             self.active_verification().is_some() && self.compatibility.checking();
-        let deck_home_active = self.console_mode
-            && self.deck.shelf == console::deck_mode::DeckShelf::Home
-            && self.details.is_none()
-            && self.mods.is_none();
-        let deck_home_view = deck_home_active.then(|| self.render_deck_home(window, cx));
         let deck_menu_view = (self.console_mode && self.deck.menu_open)
             .then(|| self.render_deck_menu(cx));
         let deck_qam_view = (self.console_mode && self.deck.qam_open)
@@ -3043,13 +3027,33 @@ impl Render for Launcher {
                     cx.notify();
                 }
             }))
-            .when(self.details.is_none() && !deck_home_active, |d| {
-                d.child(scroll_input).child(rows)
+            .when(self.details.is_none(), |d| {
+                if self.console_mode {
+                    let seq = self.deck.shelf_anim_seq;
+                    let dir = self.deck.shelf_slide_dir;
+                    d.child(scroll_input).child(
+                        div()
+                            .size_full()
+                            .child(rows)
+                            .with_animation(
+                                ("deck-shelf-grid", seq),
+                                Animation::new(millis(210)).with_easing(ease_out_quint()),
+                                move |grid, p| {
+                                    if dir == 0.0 {
+                                        grid
+                                    } else {
+                                        grid.opacity(0.4 + 0.6 * p)
+                                            .ml(rems(dir * (1.0 - p) * 3.5))
+                                    }
+                                },
+                            ),
+                    )
+                } else {
+                    d.child(scroll_input).child(rows)
+                }
             })
-            .when_some(deck_home_view, |d, view| d.child(view))
             .when(
                 self.details.is_none()
-                    && !deck_home_active
                     && !self.starting
                     && self.visible.is_empty()
                     && !(self.in_store_mode() && self.store_loading),
@@ -3456,8 +3460,12 @@ fn main() {
         return;
     }
     let startup = parse_startup_options(&args);
-    let start_console = args.iter().any(|arg| arg == "--console")
-        || std::env::var_os("RAESIR_CONSOLE").is_some();
+    let force_desktop = args.iter().any(|arg| arg == "--desktop")
+        || std::env::var_os("RAESIR_DESKTOP").is_some();
+    let start_console = !force_desktop
+        && (args.iter().any(|arg| arg == "--console")
+            || std::env::var_os("RAESIR_CONSOLE").is_some()
+            || raesir_backend::emulation::is_steam_deck());
     let cache_dir = std::env::var_os("RAESIR_CACHE_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

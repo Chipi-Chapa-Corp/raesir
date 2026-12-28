@@ -25,6 +25,16 @@ const TRIGGER_ON: f32 = 0.70;
 const TRIGGER_OFF: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HapticCue {
+    Tick,
+    Confirm,
+    Back,
+    Tab,
+    Open,
+    Boundary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pad {
     Up,
     Down,
@@ -463,6 +473,10 @@ impl GamepadReader {
     #[cfg_attr(not(windows), allow(dead_code))]
     pub fn set_paused(&self, paused: bool) {
         self._source.set_paused(paused);
+    }
+
+    pub fn rumble(&self, cue: HapticCue) {
+        self._source.rumble(cue);
     }
 }
 

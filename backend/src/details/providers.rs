@@ -758,9 +758,7 @@ pub(crate) fn gog_hero_assets(client: &Client, game: &LibraryGame) -> (Option<St
         })
     };
     let hero = fix(data["images"]["background"].as_str());
-    let logo = fix(data["images"]["logo2x"].as_str())
-        .or_else(|| fix(data["images"]["logo"].as_str()));
-    (hero, logo)
+    (hero, None)
 }
 
 pub(crate) fn xbox_hero_from_catalog(value: &Value) -> (Option<String>, Option<String>) {
@@ -789,8 +787,7 @@ pub(crate) fn xbox_hero_from_catalog(value: &Value) -> (Option<String>, Option<S
         })
     };
     let hero = pick(&["SuperHeroArt", "TitledHeroArt", "BrandedKeyArt"]);
-    let logo = pick(&["Logo"]);
-    (hero, logo)
+    (hero, None)
 }
 
 pub(crate) fn xbox_hero_assets(client: &Client, game: &LibraryGame) -> (Option<String>, Option<String>) {

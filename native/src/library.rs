@@ -237,7 +237,6 @@ pub struct Game {
     pub title: String,
     title_lower: String,
     title_key: String,
-    is_demo_title: bool,
     pub store: usize,
     pub source: LibraryGame,
     pub poster: Option<Arc<RenderImage>>,
@@ -253,13 +252,11 @@ impl Game {
         let title = source.title.clone();
         let title_lower = title.to_lowercase();
         let title_key = raesir_backend::catalog::title_key(&title);
-        let is_demo_title = raesir_backend::catalog::demo_title(&title);
         Some(Self {
             key: Arc::from(source.key.as_str()),
             title,
             title_lower,
             title_key,
-            is_demo_title,
             store,
             source,
             poster: None,
@@ -270,7 +267,6 @@ impl Game {
     pub fn set_title(&mut self, title: String) {
         self.title_lower = title.to_lowercase();
         self.title_key = raesir_backend::catalog::title_key(&title);
-        self.is_demo_title = raesir_backend::catalog::demo_title(&title);
         self.title = title;
     }
 
@@ -346,12 +342,7 @@ impl Game {
     pub fn matches_access(&self, access: u8) -> bool {
         match access {
             0 => true,
-            1 => {
-                self.source.in_library
-                    && !self.source.game_pass_only
-                    && !self.source.is_demo
-                    && !self.is_demo_title
-            }
+            1 => self.source.in_library && !self.source.game_pass_only,
             2 => self.matches_access(1) || self.source.game_pass,
             3 | 4 => false,
             _ => false,
@@ -1387,18 +1378,14 @@ mod tests {
         game.source.game_pass_only = false;
         assert!(game.matches_access(1) && game.matches_access(2) && !game.matches_access(3));
         game.source.is_demo = true;
-        assert!(!game.matches_access(1));
-        assert!(!game.matches_access(2) || game.source.game_pass);
         game.source.game_pass = false;
-        assert!(!game.matches_access(2));
+        assert!(game.matches_access(1));
+        assert!(game.matches_access(2));
         assert!(game.matches_access(0));
         game.source.is_demo = false;
         game.set_title("Half-Life 2: Demo".into());
-        assert!(
-            !game.matches_access(1),
-            "old inventories exclude demos before metadata refresh"
-        );
-        assert!(!game.matches_access(2));
+        assert!(game.matches_access(1));
+        assert!(game.matches_access(2));
         game.set_title("Test game".into());
         game.source.in_library = false;
         assert!(
@@ -1406,6 +1393,7 @@ mod tests {
             "an installation does not prove ownership"
         );
         assert!(!game.matches_access(2));
+        assert!(game.matches_access(0));
     }
 
     #[test]

@@ -21,8 +21,8 @@ pub use install::{
 pub use scan::{ScannedRom, clean_rom_title, scan_directory};
 pub use setup::{
     EmulatorSetupStatus, ImportGamesReport, SdlController, SwitchKeysReport,
-    auto_configure_emulator, configure_emulator, import_games, inspect_setup,
-    install_switch_firmware, install_switch_keys, is_steam_deck, sdl_joystick_guid,
+    auto_configure_emulator, auto_discovered_rom_folders, configure_emulator, import_games,
+    inspect_setup, install_switch_firmware, install_switch_keys, is_steam_deck, sdl_joystick_guid,
     sync_controller_for_launch,
 };
 pub use srm::{SrmParser, SrmScan, default_config_paths, find_config_file, load_config, parse_config_json};

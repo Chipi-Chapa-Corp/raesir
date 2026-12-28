@@ -137,6 +137,33 @@ fn is_switch_update_or_dlc(name: &str) -> bool {
     false
 }
 
+fn wiiu_rpx_is_update_or_dlc(path: &Path) -> bool {
+    let Some(code_dir) = path.parent() else {
+        return false;
+    };
+    if !code_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("code"))
+    {
+        return false;
+    }
+    let Some(game_dir) = code_dir.parent() else {
+        return false;
+    };
+    let Ok(meta) = fs::read_to_string(game_dir.join("meta/meta.xml")) else {
+        return false;
+    };
+    let Ok(doc) = roxmltree::Document::parse(&meta) else {
+        return false;
+    };
+    doc.descendants()
+        .find(|n| n.has_tag_name("title_id"))
+        .and_then(|n| n.text())
+        .map(|t| t.trim().to_ascii_uppercase())
+        .is_some_and(|id| id.starts_with("0005000E") || id.starts_with("0005000C"))
+}
+
 fn wiiu_rpx_title(path: &Path) -> Option<String> {
     let code_dir = path.parent()?;
     if !code_dir
@@ -325,6 +352,9 @@ pub fn scan_directory(
                 continue;
             }
             if matches!(ext.as_str(), "nsp" | "xci") && is_switch_update_or_dlc(file_name) {
+                continue;
+            }
+            if ext == "rpx" && wiiu_rpx_is_update_or_dlc(&path) {
                 continue;
             }
             if ext == "m3u" {

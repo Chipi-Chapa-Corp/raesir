@@ -262,9 +262,35 @@ fn lsblk_command(flatpak: bool) -> Command {
         "--json",
         "--bytes",
         "--output",
-        "PATH,TYPE,FSTYPE,LABEL,UUID,PARTTYPE,SIZE,MOUNTPOINTS",
+        "PATH,TYPE,FSTYPE,LABEL,PARTLABEL,UUID,PARTTYPE,SIZE,MOUNTPOINTS",
     ]);
     command
+}
+
+fn is_system_partition_label(label: &str) -> bool {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    let stem = lower
+        .strip_suffix("-a")
+        .or_else(|| lower.strip_suffix("-b"))
+        .or_else(|| lower.strip_suffix("_a"))
+        .or_else(|| lower.strip_suffix("_b"))
+        .unwrap_or(&lower);
+    matches!(
+        stem,
+        "rootfs"
+            | "var"
+            | "efi"
+            | "esp"
+            | "boot"
+            | "xbootldr"
+            | "recovery"
+            | "steamos-recovery"
+            | "factory"
+            | "swap"
+    )
 }
 
 pub fn parse_lsblk(data: &Value) -> Vec<Volume> {
@@ -273,16 +299,23 @@ pub fn parse_lsblk(data: &Value) -> Vec<Volume> {
         let device_type = value["type"].as_str().unwrap_or("");
         let device_path = value["path"].as_str().unwrap_or("");
         let partition_type = value["parttype"].as_str().unwrap_or("");
+        let label = value["label"].as_str().unwrap_or("");
+        let partlabel = value["partlabel"].as_str().unwrap_or("");
         let virtual_device = matches!(device_type, "loop" | "rom")
             || device_path.starts_with("/dev/loop")
             || device_path.starts_with("/dev/zram")
             || device_path.starts_with("/dev/sr");
-        // Windows RE uses a designated GPT type or MBR type 0x27; Linux XBOOTLDR
-        // (/boot) uses bc13c2ff-59e6-4262-a352-b275fd6f7172.
+        // Exclude EFI, MSR, Windows RE, Linux XBOOTLDR (/boot), swap, and
+        // immutable OS A/B slots such as SteamOS rootfs / var-A / var-B / efi-A.
         let system_partition = partition_type
             .eq_ignore_ascii_case("de94bba4-06d1-4d40-a16a-bfd50179d6ac")
             || partition_type.eq_ignore_ascii_case("0x27")
-            || partition_type.eq_ignore_ascii_case("bc13c2ff-59e6-4262-a352-b275fd6f7172");
+            || partition_type.eq_ignore_ascii_case("bc13c2ff-59e6-4262-a352-b275fd6f7172")
+            || partition_type.eq_ignore_ascii_case("c12a7328-f81f-11d2-ba4b-00a0c93ec93b")
+            || partition_type.eq_ignore_ascii_case("e3c9e316-0b5c-4db8-817d-f92df00215ae")
+            || partition_type.eq_ignore_ascii_case("0657fd6d-a4ab-43c4-84e5-0933c84b4f4f")
+            || is_system_partition_label(label)
+            || is_system_partition_label(partlabel);
         if ["ntfs", "btrfs", "ext4", "crypto_LUKS", "BitLocker"]
             .iter()
             .any(|s| s.eq_ignore_ascii_case(filesystem))
@@ -631,5 +664,29 @@ mod tests {
         let volumes = parse_lsblk(&data);
         assert_eq!(volumes.len(), 1);
         assert_eq!(volumes[0].device, "/dev/nvme0n1p3");
+    }
+
+    #[test]
+    fn steamos_ab_rootfs_var_and_efi_partitions_are_excluded() {
+        let data = serde_json::json!({
+            "blockdevices": [{
+                "path": "/dev/nvme0n1",
+                "type": "disk",
+                "children": [
+                    {"path": "/dev/nvme0n1p1", "type": "part", "fstype": "vfat", "label": "esp", "partlabel": "esp", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "size": 67108864_u64, "mountpoints": ["/esp"]},
+                    {"path": "/dev/nvme0n1p2", "type": "part", "fstype": "vfat", "label": "efi-A", "partlabel": "efi-A", "size": 33554432_u64, "mountpoints": ["/efi"]},
+                    {"path": "/dev/nvme0n1p3", "type": "part", "fstype": "vfat", "label": "efi-B", "partlabel": "efi-B", "size": 33554432_u64, "mountpoints": [null]},
+                    {"path": "/dev/nvme0n1p4", "type": "part", "fstype": "btrfs", "label": "rootfs", "partlabel": "rootfs-A", "size": 5368709120_u64, "mountpoints": ["/"]},
+                    {"path": "/dev/nvme0n1p5", "type": "part", "fstype": "btrfs", "label": "rootfs", "partlabel": "rootfs-B", "size": 5368709120_u64, "mountpoints": [null]},
+                    {"path": "/dev/nvme0n1p6", "type": "part", "fstype": "ext4", "label": "var-A", "partlabel": "var-A", "size": 268435456_u64, "mountpoints": [null]},
+                    {"path": "/dev/nvme0n1p7", "type": "part", "fstype": "ext4", "label": "var-B", "partlabel": "var-B", "size": 268435456_u64, "mountpoints": ["/var"]},
+                    {"path": "/dev/nvme0n1p8", "type": "part", "fstype": "ext4", "label": "home", "partlabel": "home", "size": 490000000000_u64, "mountpoints": ["/home"]},
+                    {"path": "/dev/mmcblk0p1", "type": "part", "fstype": "ext4", "label": "SDCard", "size": 512000000000_u64, "mountpoints": [null]}
+                ]
+            }]
+        });
+        let volumes = parse_lsblk(&data);
+        let devices: Vec<&str> = volumes.iter().map(|v| v.device.as_str()).collect();
+        assert_eq!(devices, vec!["/dev/nvme0n1p8", "/dev/mmcblk0p1"]);
     }
 }

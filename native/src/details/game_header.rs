@@ -150,23 +150,13 @@ impl DetailsPage {
         info: Option<&Details>,
         cx: &mut Context<Self>,
     ) -> HeaderArt {
-        let headline = match self.hero_logo.clone() {
-            Some(logo) => {
-                let (w, h) = crate::console::deck_mode::logo_rems(&logo, 25., 4.8);
-                div().child(
-                    img(logo)
-                        .w(rems(w))
-                        .h(rems(h))
-                        .object_fit(ObjectFit::Contain),
-                )
-            }
-            None => div()
-                .text_size(rems(2.6))
-                .line_height(relative(1.15))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(theme::TEXT_HI))
-                .child(self.game.title.clone()),
-        };
+        let headline = div()
+            .text_size(rems(2.5))
+            .line_height(relative(1.12))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(theme::TEXT_HI))
+            .whitespace_normal()
+            .child(self.game.title.clone());
         let meta = div()
             .w_full()
             .flex()

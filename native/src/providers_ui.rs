@@ -927,42 +927,50 @@ impl Launcher {
             .get(raesir_backend::ferestre::RUNTIME_JOB)
             .is_some_and(|progress| progress.active());
 
-        modal(42., |panel| {
-            panel
-                .max_h(relative(0.85))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(rems(1.3))
-                                .child("Providers"),
-                        )
-                        .child(
-                            crate::header::button("close-providers", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.close_providers(cx);
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("providers-list")
-                        .w_full()
-                        .max_h(rems(32.))
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.providers_scroll)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(rems(0.65))
-                                .children(statuses.into_iter().enumerate().map(|(idx, status)| {
+        let console_active = self.console_mode;
+        let header_row = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(rems(1.3))
+                    .child("Providers"),
+            )
+            .child(if console_active {
+                div()
+                    .id("close-providers")
+                    .cursor_pointer()
+                    .child(crate::console::glyphs::glyph_badge(
+                        self.gamepad_family,
+                        crate::gamepad::Pad::B,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.close_providers(cx);
+                    }))
+            } else {
+                crate::header::button("close-providers", "close", false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.close_providers(cx);
+                    },
+                ))
+            });
+
+        let list_view = div()
+            .id("providers-list")
+            .w_full()
+            .when(console_active, |d| d.flex_1())
+            .when(!console_active, |d| d.max_h(rems(32.)))
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.providers_scroll)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.65))
+                    .children(statuses.into_iter().enumerate().map(|(idx, status)| {
                             let id = status.id;
                             let row_action = if id == ProviderId::Xbox {
                                 xbox_action.map(|action| match action {
@@ -1408,8 +1416,34 @@ impl Launcher {
                                     )
                             }))
                             .child(self.retro_provider_row(cx)),
-                        ),
+                );
+
+        if console_active {
+            return div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(crate::theme::SCRIM))
+                .p(rems(0.75))
+                .child(
+                    crate::theme::ink_panel()
+                        .size_full()
+                        .rounded(rems(1.35))
+                        .p(rems(1.2))
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.75))
+                        .child(header_row)
+                        .child(list_view),
                 )
+                .into_any_element();
+        }
+
+        modal(42., |panel| {
+            panel
+                .max_h(relative(0.85))
+                .child(header_row)
+                .child(list_view)
         })
         .into_any_element()
     }

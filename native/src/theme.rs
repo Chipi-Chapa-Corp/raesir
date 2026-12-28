@@ -79,7 +79,7 @@ pub fn accent_glow(blur: f32) -> Vec<BoxShadow> {
 }
 
 pub fn focus_ring<E: Styled>(element: E) -> E {
-    element.ring(px(2.)).ring_color(rgba(FOCUS_RING))
+    element.border_2().border_color(rgba(FOCUS_RING))
 }
 
 pub fn accent_dot(size_rems: f32) -> Div {

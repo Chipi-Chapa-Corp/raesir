@@ -939,7 +939,7 @@ mod tests {
         ]}]}]});
         let (xh, xl) = crate::details::xbox_hero_from_catalog(&xbox);
         assert_eq!(xh.as_deref(), Some("https://img.xbox/hero.jpg"));
-        assert_eq!(xl.as_deref(), Some("https://img.xbox/logo.png"));
+        assert_eq!(xl, None);
 
         let epic = serde_json::json!({"keyImages":[
             {"type":"OfferImageTall","url":"https://cdn.epic/tall.jpg"},

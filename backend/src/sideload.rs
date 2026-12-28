@@ -433,13 +433,26 @@ pub fn scan_folder_roms(folder: &RomFolder) -> Vec<ScannedRom> {
 pub fn catalog_entries(data_dir: &Path) -> Vec<LibraryGame> {
     let store = load(data_dir);
     let mut entries = Vec::new();
+    let mut seen_roms = std::collections::HashSet::new();
     for game in &store.games {
         entries.push(sideload_to_catalog(game));
     }
-    for folder in &store.rom_folders {
+    let mut folders = store.rom_folders.clone();
+    for auto in emulation::auto_discovered_rom_folders(data_dir) {
+        let key = normalize_dir_key(&auto.directory);
+        if !folders
+            .iter()
+            .any(|f| f.emulator_id == auto.emulator_id && normalize_dir_key(&f.directory) == key)
+        {
+            folders.push(auto);
+        }
+    }
+    for folder in &folders {
         for rom in scan_folder_roms(folder) {
             let rom_id = rom_id_for_path(&rom.path);
-            if store.removed_roms.iter().any(|removed| removed == &rom_id) {
+            if store.removed_roms.iter().any(|removed| removed == &rom_id)
+                || !seen_roms.insert(rom_id.clone())
+            {
                 continue;
             }
             let override_entry = store.rom_overrides.get(&rom_id);

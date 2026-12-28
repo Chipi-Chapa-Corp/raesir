@@ -879,6 +879,13 @@ impl Launcher {
             })
             .detach();
         }
+        if self.console_mode || self.desktop_pad.visible {
+            page.update(cx, |page, _| {
+                if !page.details_action_kinds().is_empty() {
+                    page.pad_focus = Some(DetailsPadFocus::Action(0));
+                }
+            });
+        }
         self.details = Some(page);
         cx.notify();
     }

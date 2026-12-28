@@ -271,7 +271,16 @@ pub fn install_emulator(data_dir: &Path, def_id: &str) -> Result<DetectedEmulato
                 .as_array()
                 .and_then(|arr| arr.first())
                 .unwrap_or(&releases);
-            let (filename, url) = pick_release_asset(latest, suffix).ok_or_else(|| {
+            let picked = if def_id == "eden"
+                && !cfg!(target_arch = "aarch64")
+                && super::setup::is_steam_deck()
+            {
+                pick_release_asset(latest, "steamdeck-gcc-standard.AppImage")
+                    .or_else(|| pick_release_asset(latest, suffix))
+            } else {
+                pick_release_asset(latest, suffix)
+            };
+            let (filename, url) = picked.ok_or_else(|| {
                 format!("No compatible Linux AppImage found in latest {} release", spec.name)
             })?;
 

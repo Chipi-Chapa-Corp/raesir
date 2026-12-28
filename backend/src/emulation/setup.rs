@@ -40,7 +40,10 @@ pub fn is_steam_deck() -> bool {
     if !cfg!(target_os = "linux") {
         return false;
     }
-    if std::env::var("SteamDeck").as_deref() == Ok("1") {
+    if std::env::var("SteamDeck").as_deref() == Ok("1")
+        || std::env::var("SteamGamepadUI").as_deref() == Ok("1")
+        || std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+    {
         return true;
     }
     if let Ok(product) = fs::read_to_string("/sys/devices/virtual/dmi/id/product_name") {
@@ -122,15 +125,247 @@ pub fn switch_firmware_dirs(home: &Path) -> Vec<(&'static str, PathBuf)> {
 }
 
 pub fn cemu_config_dir(home: &Path) -> PathBuf {
-    xdg_config_dir(home).join("Cemu")
+    let flatpak = home.join(".var/app/info.cemu.Cemu/config/Cemu");
+    let native = xdg_config_dir(home).join("Cemu");
+    if !native.join("settings.xml").is_file() && flatpak.join("settings.xml").is_file() {
+        flatpak
+    } else {
+        native
+    }
 }
 
 pub fn cemu_data_dir(home: &Path) -> PathBuf {
-    xdg_data_dir(home).join("Cemu")
+    let flatpak = home.join(".var/app/info.cemu.Cemu/data/Cemu");
+    let native = xdg_data_dir(home).join("Cemu");
+    if !native.join("mlc01").is_dir() && flatpak.join("mlc01").is_dir() {
+        flatpak
+    } else {
+        native
+    }
 }
 
 pub fn eden_config_dir(home: &Path) -> PathBuf {
+    for candidate in eden_config_candidates(home) {
+        if candidate.join("qt-config.ini").is_file() {
+            return candidate;
+        }
+    }
     xdg_config_dir(home).join("eden")
+}
+
+fn cemu_config_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
+        xdg_config_dir(home).join("Cemu"),
+        home.join(".var/app/info.cemu.Cemu/config/Cemu"),
+    ]
+}
+
+fn cemu_data_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
+        xdg_data_dir(home).join("Cemu"),
+        home.join(".var/app/info.cemu.Cemu/data/Cemu"),
+    ]
+}
+
+fn eden_config_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
+        xdg_config_dir(home).join("eden"),
+        home.join(".var/app/dev.eden_emu.eden/config/eden"),
+        home.join(".var/app/dev.eden_emu.eden/config/eden/config"),
+        home.join(".var/app/org.eden_emu.eden/config/eden"),
+        home.join(".var/app/org.eden_emu.eden/config/eden/config"),
+    ]
+}
+
+fn eden_keys_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
+        xdg_data_dir(home).join("eden/keys"),
+        home.join(".var/app/dev.eden_emu.eden/data/eden/keys"),
+        home.join(".var/app/org.eden_emu.eden/data/eden/keys"),
+    ]
+}
+
+fn eden_firmware_candidates(home: &Path) -> Vec<PathBuf> {
+    vec![
+        xdg_data_dir(home).join("eden/nand/system/Contents/registered"),
+        home.join(".var/app/dev.eden_emu.eden/data/eden/nand/system/Contents/registered"),
+        home.join(".var/app/org.eden_emu.eden/data/eden/nand/system/Contents/registered"),
+    ]
+}
+
+pub(crate) fn parse_cemu_settings_paths(xml: &str) -> (Vec<PathBuf>, Option<PathBuf>) {
+    let mut game_paths = Vec::new();
+    let mut mlc_path = None;
+    let Ok(doc) = roxmltree::Document::parse(xml) else {
+        return (game_paths, mlc_path);
+    };
+    for node in doc.descendants() {
+        if node.has_tag_name("GamePaths") {
+            for entry in node.children().filter(|c| c.has_tag_name("Entry")) {
+                if let Some(text) = entry.text().map(str::trim).filter(|s| !s.is_empty()) {
+                    game_paths.push(PathBuf::from(text));
+                }
+            }
+        } else if node.has_tag_name("mlc_path")
+            && let Some(text) = node.text().map(str::trim).filter(|s| !s.is_empty())
+        {
+            mlc_path = Some(PathBuf::from(text));
+        }
+    }
+    (game_paths, mlc_path)
+}
+
+pub(crate) fn parse_eden_game_dirs(ini: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut in_ui = false;
+    for raw in ini.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_ui = line.eq_ignore_ascii_case("[UI]");
+            continue;
+        }
+        if !in_ui {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.starts_with("Paths\\gamedirs\\") && key.ends_with("\\path") {
+            let trimmed = val.trim().trim_matches('"');
+            if trimmed.is_empty()
+                || matches!(trimmed, "SDMC" | "NAND" | "USER" | "sdmc" | "nand" | "user")
+            {
+                continue;
+            }
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    dirs
+}
+
+fn emudeck_rom_roots(home: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![home.join("Emulation/roms")];
+    if cfg!(target_os = "linux") {
+        let media = Path::new("/run/media");
+        if let Ok(entries) = fs::read_dir(media) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                let direct = p.join("Emulation/roms");
+                if direct.is_dir() {
+                    roots.push(direct);
+                }
+                if let Ok(sub) = fs::read_dir(&p) {
+                    for child in sub.flatten() {
+                        let nested = child.path().join("Emulation/roms");
+                        if nested.is_dir() {
+                            roots.push(nested);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    roots
+}
+
+pub fn auto_discovered_rom_folders(data_dir: &Path) -> Vec<sideload::RomFolder> {
+    let Some(home) = platform::home() else {
+        return Vec::new();
+    };
+    let detected = detect_emulators_with_data(&SystemEnv, Some(data_dir));
+    auto_discovered_rom_folders_in(&home, &detected)
+}
+
+pub(crate) fn auto_discovered_rom_folders_in(
+    home: &Path,
+    detected: &[super::detect::DetectedEmulator],
+) -> Vec<sideload::RomFolder> {
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(String, PathBuf)> = std::collections::HashSet::new();
+    let emudeck_roots = emudeck_rom_roots(home);
+
+    let mut push_dir = |emu: &super::detect::DetectedEmulator, dir: PathBuf| {
+        if !dir.is_dir() {
+            return;
+        }
+        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen.insert((emu.definition_id.clone(), canon)) {
+            return;
+        }
+        let Some(def) = definition(&emu.definition_id) else {
+            return;
+        };
+        let Some(profile) = definition_profile(&emu.definition_id, "") else {
+            return;
+        };
+        out.push(sideload::RomFolder {
+            id: format!("auto:{}:{}", emu.definition_id, dir.to_string_lossy()),
+            name: format!("{} ({})", profile.platform_name, def.name),
+            emulator_id: emu.definition_id.clone(),
+            profile_id: profile.id.to_owned(),
+            emulator_name: def.name.to_owned(),
+            platform_name: profile.platform_name.to_owned(),
+            launch_kind: emu.launch_kind,
+            executable: emu.executable.clone(),
+            flatpak_id: emu.flatpak_id.clone(),
+            args_template: profile.arguments.to_owned(),
+            directory: dir.to_string_lossy().into_owned(),
+            extensions: profile.extensions.iter().map(|s| (*s).to_owned()).collect(),
+            rom_glob: None,
+            scan_subfolders: true,
+            os: Os::host(),
+        });
+    };
+
+    for emu in detected {
+        match emu.definition_id.as_str() {
+            "cemu" => {
+                let mut mlc_dirs: Vec<PathBuf> = cemu_data_candidates(home)
+                    .into_iter()
+                    .map(|d| d.join("mlc01"))
+                    .collect();
+                for cfg_dir in cemu_config_candidates(home) {
+                    if let Ok(xml) = fs::read_to_string(cfg_dir.join("settings.xml")) {
+                        let (paths, custom_mlc) = parse_cemu_settings_paths(&xml);
+                        for p in paths {
+                            push_dir(emu, p);
+                        }
+                        if let Some(mlc) = custom_mlc {
+                            mlc_dirs.push(mlc);
+                        }
+                    }
+                }
+                for mlc in mlc_dirs {
+                    let base_titles = mlc.join("usr/title/00050000");
+                    push_dir(emu, base_titles);
+                }
+                for root in &emudeck_roots {
+                    push_dir(emu, root.join("wiiu/roms"));
+                    push_dir(emu, root.join("wiiu"));
+                }
+            }
+            "eden" | "ryubing" | "kenji_nx" => {
+                if emu.definition_id == "eden" {
+                    for cfg_dir in eden_config_candidates(home) {
+                        if let Ok(ini) = fs::read_to_string(cfg_dir.join("qt-config.ini")) {
+                            for p in parse_eden_game_dirs(&ini) {
+                                push_dir(emu, p);
+                            }
+                        }
+                    }
+                }
+                for root in &emudeck_roots {
+                    push_dir(emu, root.join("switch"));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn is_switch_emulator(def_id: &str) -> bool {
@@ -159,11 +394,22 @@ pub(crate) fn inspect_setup_in(
     deck: bool,
 ) -> EmulatorSetupStatus {
     let store = sideload::load(data_dir);
-    let folders: Vec<_> = store
+    let mut folders: Vec<sideload::RomFolder> = store
         .rom_folders
         .iter()
         .filter(|f| f.emulator_id == def_id)
+        .cloned()
         .collect();
+    if let Some(home) = home {
+        let detected = detect_emulators_with_data(&SystemEnv, Some(data_dir));
+        for auto in auto_discovered_rom_folders_in(home, &detected) {
+            if auto.emulator_id == def_id
+                && !folders.iter().any(|existing| existing.directory == auto.directory)
+            {
+                folders.push(auto);
+            }
+        }
+    }
     let rom_dirs: Vec<String> = folders.iter().map(|f| f.directory.clone()).collect();
     let rom_count = folders
         .iter()
@@ -194,18 +440,31 @@ pub(crate) fn inspect_setup_in(
     };
 
     if is_switch_emulator(def_id) {
-        let key_dir = switch_keys_dirs(home)
-            .into_iter()
-            .find(|(id, _)| *id == def_id)
-            .map(|(_, p)| p);
-        status.keys_installed = Some(
-            key_dir.is_some_and(|dir| dir.join("prod.keys").is_file()),
-        );
-        let fw_dir = switch_firmware_dirs(home)
-            .into_iter()
-            .find(|(id, _)| *id == def_id)
-            .map(|(_, p)| p);
-        status.firmware_installed = Some(fw_dir.is_some_and(|dir| dir_has_nca_files(&dir)));
+        if def_id == "eden" {
+            status.keys_installed = Some(
+                eden_keys_candidates(home)
+                    .into_iter()
+                    .any(|dir| dir.join("prod.keys").is_file()),
+            );
+            status.firmware_installed = Some(
+                eden_firmware_candidates(home)
+                    .into_iter()
+                    .any(|dir| dir_has_nca_files(&dir)),
+            );
+        } else {
+            let key_dir = switch_keys_dirs(home)
+                .into_iter()
+                .find(|(id, _)| *id == def_id)
+                .map(|(_, p)| p);
+            status.keys_installed = Some(
+                key_dir.is_some_and(|dir| dir.join("prod.keys").is_file()),
+            );
+            let fw_dir = switch_firmware_dirs(home)
+                .into_iter()
+                .find(|(id, _)| *id == def_id)
+                .map(|(_, p)| p);
+            status.firmware_installed = Some(fw_dir.is_some_and(|dir| dir_has_nca_files(&dir)));
+        }
         if def_id == "eden" {
             let ini = eden_config_dir(home).join("qt-config.ini");
             let ready = fs::read_to_string(&ini).ok().is_some_and(|text| {
@@ -1377,6 +1636,87 @@ mod tests {
         assert!(
             home.join(".local/share/Cemu/mlc01/usr/title/0005000e/101c9500/content/patch.bin")
                 .is_file()
+        );
+    }
+
+    #[test]
+    fn auto_discovers_cemu_settings_mlc01_and_eden_gamedirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+
+        let cemu_roms = home.join("wiiu-roms");
+        fs::create_dir_all(&cemu_roms).unwrap();
+        fs::write(cemu_roms.join("Mario Kart 8.wua"), b"wua").unwrap();
+
+        let mlc_game = home.join(".local/share/Cemu/mlc01/usr/title/00050000/101c9400");
+        fs::create_dir_all(mlc_game.join("code")).unwrap();
+        fs::create_dir_all(mlc_game.join("meta")).unwrap();
+        fs::write(mlc_game.join("code/U-King.rpx"), b"rpx").unwrap();
+        fs::write(
+            mlc_game.join("meta/meta.xml"),
+            "<menu><title_id>00050000101C9400</title_id><longname_en>The Legend of Zelda: Breath of the Wild</longname_en></menu>",
+        )
+        .unwrap();
+
+        let cemu_cfg = home.join(".config/Cemu");
+        fs::create_dir_all(&cemu_cfg).unwrap();
+        fs::write(
+            cemu_cfg.join("settings.xml"),
+            format!(
+                "<content><GamePaths><Entry>{}</Entry></GamePaths></content>",
+                cemu_roms.display()
+            ),
+        )
+        .unwrap();
+
+        let switch_roms = home.join("switch-roms");
+        fs::create_dir_all(&switch_roms).unwrap();
+        fs::write(switch_roms.join("Super Mario Odyssey.nsp"), b"nsp").unwrap();
+
+        let eden_cfg = home.join(".var/app/dev.eden_emu.eden/config/eden");
+        fs::create_dir_all(&eden_cfg).unwrap();
+        fs::write(
+            eden_cfg.join("qt-config.ini"),
+            format!(
+                "[UI]\nPaths\\gamedirs\\1\\path=SDMC\nPaths\\gamedirs\\2\\path={}\n",
+                switch_roms.display()
+            ),
+        )
+        .unwrap();
+
+        let detected = vec![
+            super::super::detect::DetectedEmulator {
+                definition_id: "cemu".into(),
+                name: "Cemu".into(),
+                executable: "/usr/bin/cemu".into(),
+                launch_kind: LaunchKind::Native,
+                flatpak_id: None,
+                source: "PATH".into(),
+            },
+            super::super::detect::DetectedEmulator {
+                definition_id: "eden".into(),
+                name: "Eden".into(),
+                executable: "flatpak".into(),
+                launch_kind: LaunchKind::Flatpak,
+                flatpak_id: Some("dev.eden_emu.eden".into()),
+                source: "Flatpak".into(),
+            },
+        ];
+
+        let folders = auto_discovered_rom_folders_in(home, &detected);
+        let mut found_titles: Vec<String> = folders
+            .iter()
+            .flat_map(crate::sideload::scan_folder_roms)
+            .map(|r| r.title)
+            .collect();
+        found_titles.sort();
+        assert_eq!(
+            found_titles,
+            vec![
+                "Mario Kart 8",
+                "Super Mario Odyssey",
+                "The Legend of Zelda: Breath of the Wild",
+            ]
         );
     }
 }

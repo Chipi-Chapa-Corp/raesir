@@ -423,6 +423,13 @@ pub fn render_osk(
                     } else {
                         FontWeight::MEDIUM
                     })
+                    .border_2()
+                    .border_color(if focused {
+                        rgb(theme::ACCENT).into()
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .when(focused, |d| d.shadow(theme::accent_glow(10.)))
                     .when(!focused, |d| d.hover(|s| s.bg(rgba(0xffffff26))))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         cx.stop_propagation();
@@ -529,7 +536,16 @@ pub fn render_osk(
                                 .text_color(rgb(theme::TEXT_HI))
                                 .child(display_text),
                         )
-                        .child(grid),
+                        .child(grid)
+                        .with_animation(
+                            "osk-slide-in",
+                            Animation::new(millis(190)).with_easing(ease_out_quint()),
+                            |sheet, progress| {
+                                sheet
+                                    .opacity(0.25 + 0.75 * progress)
+                                    .mt(rems((1.0 - progress) * 4.5))
+                            },
+                        ),
                 ),
         )
         .into_any_element()

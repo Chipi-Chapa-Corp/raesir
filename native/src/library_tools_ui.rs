@@ -2837,9 +2837,16 @@ impl Launcher {
         };
         let bounds = self.filters_bounds.get();
         let margin = self.zoom * 1.1;
-        let width = (self.zoom * 29.).min((self.header_state.viewport - margin * 2.).max(0.));
+        let console_active = self.console_mode;
+        let width = if console_active {
+            (self.header_state.viewport - margin * 2.).max(self.zoom * 24.)
+        } else {
+            (self.zoom * 29.).min((self.header_state.viewport - margin * 2.).max(0.))
+        };
         let right_edge = f32::from(bounds.origin.x + bounds.size.width);
-        let left = if right_edge > 0. {
+        let left = if console_active {
+            margin
+        } else if right_edge > 0. {
             (right_edge - width).clamp(
                 margin,
                 (self.header_state.viewport - width - margin).max(margin),

@@ -59,6 +59,8 @@ fn row_shell(id: impl Into<ElementId>) -> Stateful<Div> {
         .px(rems(0.65))
         .py(rems(0.65))
         .rounded(rems(0.75))
+        .border_2()
+        .border_color(rgba(0x00000000))
         .flex()
         .items_center()
         .justify_between()
@@ -413,52 +415,38 @@ impl Launcher {
                             }))
                     })),
             )
-            .child(
-                div()
-                    .id("settings-console-mode-btn")
-                    .w_full()
-                    .px(rems(0.55))
-                    .py(rems(0.55))
-                    .rounded(rems(0.75))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(rems(0.6))
-                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(if console_active {
-                        rgba(theme::SELECTED)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .text_color(if console_active {
-                        rgb(theme::TEXT_HI)
-                    } else {
-                        rgb(theme::TEXT_MID)
-                    })
-                    .hover(|s| {
-                        s.bg(rgba(theme::HOVER_WASH))
-                            .text_color(rgb(theme::TEXT_HI))
-                    })
-                    .child(
-                        icon("gamepad")
-                            .size(rems(1.1))
-                            .text_color(if console_active {
-                                rgb(theme::TEXT_HI)
-                            } else {
-                                rgb(theme::TEXT_MID)
-                            }),
-                    )
-                    .child(if console_active {
-                        "Exit Console Mode"
-                    } else {
-                        "Enter Console Mode"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.menu = false;
-                        this.toggle_console_mode(window, cx);
-                    })),
-            );
+            .when(!console_active, |d| {
+                d.child(
+                    div()
+                        .id("settings-console-mode-btn")
+                        .w_full()
+                        .px(rems(0.55))
+                        .py(rems(0.55))
+                        .rounded(rems(0.75))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.6))
+                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                        .font_weight(FontWeight::MEDIUM)
+                        .bg(rgba(0x00000000))
+                        .text_color(rgb(theme::TEXT_MID))
+                        .hover(|s| {
+                            s.bg(rgba(theme::HOVER_WASH))
+                                .text_color(rgb(theme::TEXT_HI))
+                        })
+                        .child(
+                            icon("gamepad")
+                                .size(rems(1.1))
+                                .text_color(rgb(theme::TEXT_MID)),
+                        )
+                        .child("Enter Console Mode")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.menu = false;
+                            this.toggle_console_mode(window, cx);
+                        })),
+                )
+            });
 
         let body = match active {
             SettingsSection::General => self.settings_general_view(cx),
@@ -468,26 +456,120 @@ impl Launcher {
             SettingsSection::Sync => self.settings_sync_view(warnings, cx),
         };
 
+        if console_active {
+            let family = self.gamepad_family;
+            let console_sections = SettingsSection::list(is_linux);
+            let top_tabs = div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(rems(0.75))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.35))
+                        .child(crate::console::glyphs::glyph_badge(
+                            family,
+                            crate::gamepad::Pad::LB,
+                        ))
+                        .children(console_sections.into_iter().enumerate().map(
+                            |(idx, section)| {
+                                let selected = section == active;
+                                div()
+                                    .id(("console-settings-tab", idx))
+                                    .px(rems(0.85))
+                                    .py(rems(0.35))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                    .font_weight(if selected {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .when(selected, |d| {
+                                        d.bg(rgba(0xffffff2c)).text_color(rgb(theme::TEXT_HI))
+                                    })
+                                    .when(!selected, |d| {
+                                        d.text_color(rgb(theme::TEXT_MID)).hover(|s| {
+                                            s.bg(rgba(0xffffff18)).text_color(rgb(theme::TEXT_HI))
+                                        })
+                                    })
+                                    .child(section.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.settings_section = section;
+                                        if section == SettingsSection::Performance {
+                                            this.refresh_steam_shader_settings(cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                            },
+                        ))
+                        .child(crate::console::glyphs::glyph_badge(
+                            family,
+                            crate::gamepad::Pad::RB,
+                        )),
+                )
+                .child(
+                    div()
+                        .id("close-settings")
+                        .cursor_pointer()
+                        .child(crate::console::glyphs::glyph_badge(
+                            family,
+                            crate::gamepad::Pad::B,
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.menu = false;
+                            cx.notify();
+                        })),
+                );
+
+            return div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(theme::SCRIM))
+                .p(rems(0.75))
+                .child(
+                    theme::ink_panel()
+                        .size_full()
+                        .rounded(rems(1.35))
+                        .p(rems(1.2))
+                        .flex()
+                        .flex_col()
+                        .gap(rems(0.75))
+                        .child(top_tabs)
+                        .child(
+                            div()
+                                .id("settings-content")
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.settings_scroll)
+                                .flex()
+                                .flex_col()
+                                .gap(rems(0.05))
+                                .child(body),
+                        ),
+                );
+        }
+
         let content = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(rems(0.75))
+            .gap(rems(0.6))
             .pl(rems(0.75))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
                     .px(rems(0.65))
-                    .child(
-                        div()
-                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                            .text_color(rgb(theme::TEXT_DIM))
-                            .child(format!("Raesir {} · {}", env!("CARGO_PKG_VERSION"), active.label())),
-                    )
                     .child(
                         div()
                             .id("close-settings")
@@ -498,13 +580,7 @@ impl Launcher {
                             .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                             .text_color(rgb(theme::TEXT_DIM))
                             .hover(|s| s.text_color(rgb(theme::TEXT_HI)))
-                            .when(console_active, |d| {
-                                d.child(crate::console::glyphs::glyph_badge(
-                                    self.gamepad_family,
-                                    crate::gamepad::Pad::B,
-                                ))
-                            })
-                            .when(!console_active, |d| d.child("Esc"))
+                            .child("Esc")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.menu = false;
                                 cx.notify();
@@ -520,7 +596,7 @@ impl Launcher {
                     .track_scroll(&self.settings_scroll)
                     .flex()
                     .flex_col()
-                    .gap(rems(0.1))
+                    .gap(rems(0.05))
                     .child(body),
             );
 
@@ -547,10 +623,12 @@ impl Launcher {
 
     fn settings_general_view(&self, cx: &mut Context<Self>) -> Div {
         let focused = self.desktop_pad.focused_settings();
+        let console_active = self.console_mode;
         let focus_row = |idx: usize, d: Stateful<Div>| {
-            d.when(focused == Some(idx), |d| {
-                d.bg(rgba(theme::FOCUSED))
-            })
+            d.when(console_active, |d| d.min_h(rems(2.55)).py(rems(0.28)))
+                .when(focused == Some(idx), |d| {
+                    theme::focus_ring(d.bg(rgba(theme::FOCUSED)))
+                })
         };
         div()
             .flex()
@@ -640,14 +718,71 @@ impl Launcher {
                     this.toggle_uri_handlers(cx);
                 })),
             )
+            .child(divider())
+            .child(
+                focus_row(
+                    5,
+                    switch_row(
+                        "console-sounds-setting",
+                        "Console UI sounds",
+                        "Play tactile audio cues during controller navigation",
+                        self.backend.console_sounds(),
+                    ),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let backend = this.backend.clone();
+                    backend.set_console_sounds(!backend.console_sounds());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    cx.notify();
+                })),
+            )
+            .child(divider())
+            .child(
+                focus_row(
+                    6,
+                    switch_row(
+                        "console-haptics-setting",
+                        "Controller haptics",
+                        "Subtle vibration pulse when moving and selecting",
+                        self.backend.console_haptics(),
+                    ),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let backend = this.backend.clone();
+                    backend.set_console_haptics(!backend.console_haptics());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    cx.notify();
+                })),
+            )
+            .when(console_active, |d| {
+                d.child(divider()).child(
+                    focus_row(7, row_shell("exit-console-mode-row"))
+                        .cursor_pointer()
+                        .child(row_copy(
+                            "Exit Console Mode",
+                            "Switch back to the desktop window interface",
+                        ))
+                        .child(action_link("exit-console-mode-action", "Switch"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.menu = false;
+                            this.toggle_console_mode(window, cx);
+                        })),
+                )
+            })
     }
 
     fn settings_performance_view(&self, cx: &mut Context<Self>) -> Div {
         let focused = self.desktop_pad.focused_settings();
+        let console_active = self.console_mode;
         let focus_row = |idx: usize, d: Stateful<Div>| {
-            d.when(focused == Some(idx), |d| {
-                d.bg(rgba(theme::FOCUSED))
-            })
+            d.when(console_active, |d| d.min_h(rems(2.55)).py(rems(0.28)))
+                .when(focused == Some(idx), |d| {
+                    theme::focus_ring(d.bg(rgba(theme::FOCUSED)))
+                })
         };
         let defaults = self.backend.launch_defaults();
         let gm_state = self.backend.gamemode_state();
@@ -830,10 +965,12 @@ impl Launcher {
 
     fn settings_overlay_view(&self, cx: &mut Context<Self>) -> Div {
         let focused = self.desktop_pad.focused_settings();
+        let console_active = self.console_mode;
         let focus_row = |idx: usize, d: Stateful<Div>| {
-            d.when(focused == Some(idx), |d| {
-                d.bg(rgba(theme::FOCUSED))
-            })
+            d.when(console_active, |d| d.min_h(rems(2.55)).py(rems(0.28)))
+                .when(focused == Some(idx), |d| {
+                    theme::focus_ring(d.bg(rgba(theme::FOCUSED)))
+                })
         };
         let overlay_enabled = self.backend.overlay_config().enabled;
         div()
@@ -887,10 +1024,12 @@ impl Launcher {
 
     fn settings_library_view(&self, cx: &mut Context<Self>) -> Div {
         let focused = self.desktop_pad.focused_settings();
+        let console_active = self.console_mode;
         let focus_row = |idx: usize, d: Stateful<Div>| {
-            d.when(focused == Some(idx), |d| {
-                d.bg(rgba(theme::FOCUSED))
-            })
+            d.when(console_active, |d| d.min_h(rems(2.55)).py(rems(0.28)))
+                .when(focused == Some(idx), |d| {
+                    theme::focus_ring(d.bg(rgba(theme::FOCUSED)))
+                })
         };
         div()
             .flex()
@@ -990,6 +1129,13 @@ impl Launcher {
 
     fn settings_sync_view(&self, warnings: Vec<String>, cx: &mut Context<Self>) -> Div {
         let focused = self.desktop_pad.focused_settings();
+        let console_active = self.console_mode;
+        let focus_row = |idx: usize, d: Stateful<Div>| {
+            d.when(console_active, |d| d.min_h(rems(2.55)).py(rems(0.28)))
+                .when(focused == Some(idx), |d| {
+                    theme::focus_ring(d.bg(rgba(theme::FOCUSED)))
+                })
+        };
         let lan_status = self.backend.lan_share_status();
         let lan_desc = if lan_status.running {
             lan_status
@@ -1005,11 +1151,8 @@ impl Launcher {
             .flex()
             .flex_col()
             .child(
-                row_shell("configure-sync-row")
+                focus_row(0, row_shell("configure-sync-row"))
                     .cursor_pointer()
-                    .when(focused == Some(0), |d| {
-                        d.bg(rgba(theme::FOCUSED))
-                    })
                     .child(row_copy("Sync & Backups", "Cloud save snapshots and cross-device sync"))
                     .child(action_link("configure-sync-setting", "Configure"))
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -1018,11 +1161,8 @@ impl Launcher {
             )
             .child(divider())
             .child(
-                row_shell("configure-lan-share-row")
+                focus_row(1, row_shell("configure-lan-share-row"))
                     .cursor_pointer()
-                    .when(focused == Some(1), |d| {
-                        d.bg(rgba(theme::FOCUSED))
-                    })
                     .child(
                         div()
                             .flex_1()

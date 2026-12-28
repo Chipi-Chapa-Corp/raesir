@@ -1,4 +1,4 @@
-use super::{GlyphFamily, PadButton, PadEvent, RawEvent, StickAxis, Translator};
+use super::{GlyphFamily, HapticCue, PadButton, PadEvent, RawEvent, StickAxis, Translator};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::{
     sync::{
@@ -67,6 +67,8 @@ impl Source {
             self.control.changed.notify_all();
         }
     }
+
+    pub fn rumble(&self, _cue: HapticCue) {}
 }
 
 impl Drop for Source {

@@ -217,6 +217,20 @@ fn detect_one(
     None
 }
 
+fn matches_appimage_name(name: &str, prefixes: &[&str]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if !lower.ends_with(".appimage") {
+        return false;
+    }
+    prefixes.iter().any(|prefix| {
+        lower.starts_with(prefix)
+            && lower
+                .as_bytes()
+                .get(prefix.len())
+                .is_none_or(|b| !b.is_ascii_alphanumeric())
+    })
+}
+
 fn detect_linux_appimage(env: &dyn DetectEnv, def: &EmulatorDefinition) -> Option<String> {
     if def.appimage_prefixes.is_empty() {
         return None;
@@ -226,25 +240,33 @@ fn detect_linux_appimage(env: &dyn DetectEnv, def: &EmulatorDefinition) -> Optio
         home.join("Applications"),
         home.join("AppImages"),
         home.join(".local/bin"),
+        home.join("Emulation/tools/launchers"),
+        home.join("Downloads"),
+        home.join("Desktop"),
     ];
-    for dir in search_dirs {
-        let mut names = env.read_dir_names(&dir);
+    for dir in &search_dirs {
+        let mut names = env.read_dir_names(dir);
         names.sort();
-        for name in names {
-            let lower = name.to_ascii_lowercase();
-            if !lower.ends_with(".appimage") {
-                continue;
-            }
-            if def.appimage_prefixes.iter().any(|prefix| {
-                lower.starts_with(prefix)
-                    && lower
-                        .as_bytes()
-                        .get(prefix.len())
-                        .is_none_or(|b| !b.is_ascii_alphanumeric())
-            }) {
-                let path = dir.join(&name);
+        for name in &names {
+            if matches_appimage_name(name, def.appimage_prefixes) {
+                let path = dir.join(name);
                 if env.is_file(&path) {
                     return Some(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if dir == &home.join("Applications") || dir == &home.join("AppImages") {
+            for sub in &names {
+                let sub_dir = dir.join(sub);
+                let mut nested = env.read_dir_names(&sub_dir);
+                nested.sort();
+                for name in nested {
+                    if matches_appimage_name(&name, def.appimage_prefixes) {
+                        let path = sub_dir.join(&name);
+                        if env.is_file(&path) {
+                            return Some(path.to_string_lossy().into_owned());
+                        }
+                    }
                 }
             }
         }

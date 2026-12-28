@@ -1,7 +1,7 @@
 use crate::{
     Launcher, STORES,
-    console::ShelfTab,
-    gamepad::Pad,
+    console::{ShelfTab, feedback::UiSound},
+    gamepad::{HapticCue, Pad},
     library::CompatibilityBadge,
 };
 use gpui::{prelude::*, *};
@@ -374,7 +374,7 @@ impl Launcher {
     pub(crate) fn settings_item_count(&self) -> usize {
         use crate::settings_ui::SettingsSection;
         match self.settings_section {
-            SettingsSection::General => 5,
+            SettingsSection::General => 7 + usize::from(self.console_mode),
             SettingsSection::Performance => {
                 5 + usize::from(self.show_anti_lag_setting())
                     + if self.show_steam_shader_settings() {
@@ -478,23 +478,45 @@ impl Launcher {
             let idx = self.desktop_pad.focused_providers().unwrap_or(0);
             match pad {
                 Pad::Up | Pad::Left => {
-                    self.desktop_pad.focus =
-                        DesktopFocus::Providers(DesktopPadState::step_linear(idx, count.max(1), -1));
+                    let next = DesktopPadState::step_linear(idx, count.max(1), -1);
+                    self.desktop_pad.focus = DesktopFocus::Providers(next);
                     self.desktop_pad.show();
+                    let row = next / 2;
+                    self.providers_scroll
+                        .set_offset(point(px(0.), px(-((row.saturating_sub(2)) as f32 * 96.))));
+                    self.feedback(UiSound::Move, HapticCue::Tick);
                     cx.notify();
                 }
                 Pad::Down | Pad::Right => {
-                    self.desktop_pad.focus =
-                        DesktopFocus::Providers(DesktopPadState::step_linear(idx, count.max(1), 1));
+                    let next = DesktopPadState::step_linear(idx, count.max(1), 1);
+                    self.desktop_pad.focus = DesktopFocus::Providers(next);
                     self.desktop_pad.show();
+                    let row = next / 2;
+                    self.providers_scroll
+                        .set_offset(point(px(0.), px(-((row.saturating_sub(2)) as f32 * 96.))));
+                    self.feedback(UiSound::Move, HapticCue::Tick);
+                    cx.notify();
+                }
+                Pad::ScrollUp => {
+                    let off = self.providers_scroll.offset();
+                    self.providers_scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::ScrollDown => {
+                    let off = self.providers_scroll.offset();
+                    self.providers_scroll
+                        .set_offset(point(off.x, off.y - px(110.)));
                     cx.notify();
                 }
                 Pad::A => {
+                    self.feedback(UiSound::Confirm, HapticCue::Confirm);
                     self.activate_provider_action(idx, cx);
                 }
                 Pad::B => {
                     self.providers_open = false;
                     self.desktop_pad.return_to_grid(self.visible.len());
+                    self.feedback(UiSound::Close, HapticCue::Back);
                     cx.notify();
                 }
                 _ => {}
@@ -507,21 +529,40 @@ impl Launcher {
             let idx = self.desktop_pad.focused_settings().unwrap_or(0);
             match pad {
                 Pad::Up => {
-                    self.desktop_pad.focus =
-                        DesktopFocus::Settings(DesktopPadState::step_linear(idx, count, -1));
+                    let next = DesktopPadState::step_linear(idx, count, -1);
+                    self.desktop_pad.focus = DesktopFocus::Settings(next);
                     self.desktop_pad.show();
+                    self.settings_scroll
+                        .set_offset(point(px(0.), px(-((next.saturating_sub(3)) as f32 * 64.))));
+                    self.feedback(UiSound::Move, HapticCue::Tick);
                     cx.notify();
                 }
                 Pad::Down => {
-                    self.desktop_pad.focus =
-                        DesktopFocus::Settings(DesktopPadState::step_linear(idx, count, 1));
+                    let next = DesktopPadState::step_linear(idx, count, 1);
+                    self.desktop_pad.focus = DesktopFocus::Settings(next);
                     self.desktop_pad.show();
+                    self.settings_scroll
+                        .set_offset(point(px(0.), px(-((next.saturating_sub(3)) as f32 * 64.))));
+                    self.feedback(UiSound::Move, HapticCue::Tick);
                     cx.notify();
                 }
-                Pad::A => {
+                Pad::ScrollUp => {
+                    let off = self.settings_scroll.offset();
+                    self.settings_scroll
+                        .set_offset(point(off.x, (off.y + px(96.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::ScrollDown => {
+                    let off = self.settings_scroll.offset();
+                    self.settings_scroll
+                        .set_offset(point(off.x, off.y - px(96.)));
+                    cx.notify();
+                }
+                Pad::A | Pad::Left | Pad::Right => {
+                    self.feedback(UiSound::Confirm, HapticCue::Confirm);
                     self.activate_settings_item(idx, window, cx);
                 }
-                Pad::LB | Pad::RB => {
+                Pad::LB | Pad::LT | Pad::RB | Pad::RT => {
                     let sections = crate::settings_ui::SettingsSection::list(
                         self.host == raesir_backend::model::Os::Linux,
                     );
@@ -529,18 +570,29 @@ impl Launcher {
                         .iter()
                         .position(|&s| s == self.settings_section)
                         .unwrap_or(0) as isize;
-                    let delta = if pad == Pad::LB { -1 } else { 1 };
+                    let going_left = matches!(pad, Pad::LB | Pad::LT);
+                    let delta = if going_left { -1 } else { 1 };
                     self.settings_section =
                         sections[(pos + delta).rem_euclid(sections.len() as isize) as usize];
                     if self.settings_section == crate::settings_ui::SettingsSection::Performance {
                         self.refresh_steam_shader_settings(cx);
                     }
                     self.desktop_pad.focus = DesktopFocus::Settings(0);
+                    self.settings_scroll.set_offset(point(px(0.), px(0.)));
+                    self.feedback(
+                        if going_left {
+                            UiSound::TabLeft
+                        } else {
+                            UiSound::TabRight
+                        },
+                        HapticCue::Tab,
+                    );
                     cx.notify();
                 }
                 Pad::B | Pad::Start => {
                     self.menu = false;
                     self.desktop_pad.return_to_grid(self.visible.len());
+                    self.feedback(UiSound::Close, HapticCue::Back);
                     cx.notify();
                 }
                 _ => {}
@@ -553,26 +605,44 @@ impl Launcher {
             let idx = self.desktop_pad.focused_downloads().unwrap_or(0);
             match pad {
                 Pad::Up => {
-                    self.desktop_pad.focus =
-                        DesktopFocus::Downloads(DesktopPadState::step_linear(idx, count.max(1), -1));
+                    let next = DesktopPadState::step_linear(idx, count.max(1), -1);
+                    self.desktop_pad.focus = DesktopFocus::Downloads(next);
                     self.desktop_pad.show();
+                    self.download_rows.scroll_to_reveal_item(next);
+                    self.feedback(UiSound::Move, HapticCue::Tick);
                     cx.notify();
                 }
                 Pad::Down => {
-                    self.desktop_pad.focus =
-                        DesktopFocus::Downloads(DesktopPadState::step_linear(idx, count.max(1), 1));
+                    let next = DesktopPadState::step_linear(idx, count.max(1), 1);
+                    self.desktop_pad.focus = DesktopFocus::Downloads(next);
                     self.desktop_pad.show();
+                    self.download_rows.scroll_to_reveal_item(next);
+                    self.feedback(UiSound::Move, HapticCue::Tick);
+                    cx.notify();
+                }
+                Pad::ScrollUp => {
+                    let cur = self.download_rows.logical_scroll_top().item_ix;
+                    self.download_rows.scroll_to_reveal_item(cur.saturating_sub(1));
+                    cx.notify();
+                }
+                Pad::ScrollDown => {
+                    let cur = self.download_rows.logical_scroll_top().item_ix;
+                    let max = self.download_rows.item_count().saturating_sub(1);
+                    self.download_rows.scroll_to_reveal_item((cur + 1).min(max));
                     cx.notify();
                 }
                 Pad::A => {
+                    self.feedback(UiSound::Confirm, HapticCue::Confirm);
                     self.activate_download_row(idx, cx);
                 }
                 Pad::X => {
+                    self.feedback(UiSound::Confirm, HapticCue::Confirm);
                     self.open_download_row_details(idx, cx);
                 }
                 Pad::B | Pad::Select => {
                     self.close_downloads(cx);
                     self.desktop_pad.return_to_grid(self.visible.len());
+                    self.feedback(UiSound::Close, HapticCue::Back);
                     cx.notify();
                 }
                 _ => {}
@@ -830,10 +900,26 @@ impl Launcher {
             return true;
         }
 
-        if self.storage_modal.is_some() {
-            if pad == Pad::B {
-                self.storage_modal = None;
-                cx.notify();
+        if let Some(state) = self.storage_modal.as_mut() {
+            match pad {
+                Pad::Up | Pad::ScrollUp => {
+                    let off = state.scroll.offset();
+                    state
+                        .scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let off = state.scroll.offset();
+                    state.scroll.set_offset(point(off.x, off.y - px(110.)));
+                    cx.notify();
+                }
+                Pad::B => {
+                    self.storage_modal = None;
+                    self.feedback(UiSound::Close, HapticCue::Back);
+                    cx.notify();
+                }
+                _ => {}
             }
             return true;
         }
@@ -852,7 +938,7 @@ impl Launcher {
     pub(crate) fn activate_settings_item(
         &mut self,
         idx: usize,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use crate::settings_ui::SettingsSection;
@@ -878,6 +964,26 @@ impl Launcher {
                 2 => self.toggle_close_to_tray(cx),
                 3 => self.toggle_start_with_system(cx),
                 4 => self.toggle_uri_handlers(cx),
+                5 => {
+                    let backend = self.backend.clone();
+                    backend.set_console_sounds(!backend.console_sounds());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    cx.notify();
+                }
+                6 => {
+                    let backend = self.backend.clone();
+                    backend.set_console_haptics(!backend.console_haptics());
+                    cx.background_executor()
+                        .spawn(async move { backend.save_ui() })
+                        .detach();
+                    cx.notify();
+                }
+                7 if self.console_mode => {
+                    self.menu = false;
+                    self.toggle_console_mode(window, cx);
+                }
                 _ => {}
             },
             SettingsSection::Performance => {
@@ -975,13 +1081,19 @@ impl Launcher {
 
         match pad {
             Pad::Up | Pad::Down | Pad::Left | Pad::Right => {
+                let effective_header_len = if self.console_mode {
+                    0
+                } else {
+                    header_list.len()
+                };
                 if self.desktop_pad.step_main(
                     pad,
                     self.visible.len(),
                     self.columns,
-                    header_list.len(),
+                    effective_header_len,
                     banner_actions.len(),
                 ) {
+                    self.feedback(UiSound::Move, HapticCue::Tick);
                     if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus {
                         let row = 1 + vis_pos / self.columns.max(1);
                         self.rows.scroll_to_reveal_item(row);
@@ -1000,6 +1112,8 @@ impl Launcher {
                         self.rows.scroll_to_reveal_item(0);
                     }
                     cx.notify();
+                } else {
+                    self.feedback(UiSound::Boundary, HapticCue::Boundary);
                 }
             }
             Pad::ScrollUp => {
@@ -1013,77 +1127,34 @@ impl Launcher {
                 self.rows.scroll_to_reveal_item((cur + 1).min(max));
                 cx.notify();
             }
-            Pad::A => match self.desktop_pad.focus {
-                DesktopFocus::Grid(vis_pos) => {
-                    if let Some(&game_idx) = self.visible.get(vis_pos)
-                        && let Some(game) = self.active_games().get(game_idx)
-                    {
-                        let key = game.source.key.clone();
-                        if self.console_mode {
-                            let scope = self.library_scope();
-                            let installed_here = game.installed(scope, self.host) == 1;
-                            let playable = installed_here && game.source.launch.is_some();
-                            let installable =
-                                scope != 2 && raesir_backend::actions::can_install(&game.source);
-                            if playable {
-                                self.action(key, "launch", cx);
-                            } else if installable {
-                                if !self.primary_download_action(&key, cx) {
-                                    self.action(key, "install", cx);
-                                }
-                            } else {
-                                self.open_details(&key, cx);
-                            }
-                        } else {
+            Pad::A => {
+                self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                match self.desktop_pad.focus {
+                    DesktopFocus::Grid(vis_pos) => {
+                        if let Some(&game_idx) = self.visible.get(vis_pos)
+                            && let Some(game) = self.active_games().get(game_idx)
+                        {
+                            let key = game.source.key.clone();
                             self.open_details(&key, cx);
                         }
                     }
-                }
-                DesktopFocus::Banner(idx) => {
-                    if let Some(action) = banner_actions.get(idx).cloned() {
-                        self.run_banner_action(action, cx);
+                    DesktopFocus::Banner(idx) => {
+                        if let Some(action) = banner_actions.get(idx).cloned() {
+                            self.run_banner_action(action, cx);
+                        }
                     }
-                }
-                DesktopFocus::Header(idx) => {
-                    if let Some(&target) = header_list.get(idx) {
-                        self.activate_header_target(target, window, cx);
+                    DesktopFocus::Header(idx) => {
+                        if let Some(&target) = header_list.get(idx) {
+                            self.activate_header_target(target, window, cx);
+                        }
                     }
-                }
-                _ => {}
-            },
-            Pad::RT if self.console_mode => {
-                if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus
-                    && let Some(&game_idx) = self.visible.get(vis_pos)
-                    && let Some(game) = self.active_games().get(game_idx)
-                {
-                    let key = game.source.key.clone();
-                    self.open_details(&key, cx);
-                }
-            }
-            Pad::LT if self.console_mode => {
-                if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus
-                    && let Some(&game_idx) = self.visible.get(vis_pos)
-                    && let Some(game) = self.active_games().get(game_idx)
-                {
-                    let key = game.source.key.clone();
-                    let actions = self.game_menu_actions(&key, cx);
-                    if !actions.is_empty() {
-                        let center = point(
-                            px(self.header_state.viewport * 0.5 - self.zoom * 8.5),
-                            px(self.viewport_height * 0.35),
-                        );
-                        self.game_menu = Some((key, center));
-                        self.desktop_pad.enter_game_menu();
-                        cx.notify();
-                    }
+                    _ => {}
                 }
             }
             Pad::X => {
                 if self.console_mode {
+                    self.feedback(UiSound::Open, HapticCue::Open);
                     self.toggle_filters(cx);
-                    if self.filters_open {
-                        self.desktop_pad.enter_filters();
-                    }
                 } else if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus
                     && let Some(&game_idx) = self.visible.get(vis_pos)
                     && let Some(game) = self.active_games().get(game_idx)
@@ -1097,6 +1168,7 @@ impl Launcher {
                         );
                         self.game_menu = Some((key, center));
                         self.desktop_pad.enter_game_menu();
+                        self.feedback(UiSound::Open, HapticCue::Open);
                         cx.notify();
                     }
                 }
@@ -1104,13 +1176,17 @@ impl Launcher {
             Pad::Y => {
                 self.open_pad_search(window, cx);
             }
-            Pad::LB | Pad::RB => {
-                if self.console_mode {
-                    let next = self.deck.shelf.step(if pad == Pad::LB { -1 } else { 1 });
-                    self.set_deck_shelf(next, cx);
+            Pad::LB | Pad::LT | Pad::RB | Pad::RT => {
+                let delta = if matches!(pad, Pad::LB | Pad::LT) {
+                    -1
                 } else {
+                    1
+                };
+                if self.console_mode {
+                    self.step_console_access(delta, cx);
+                } else if matches!(pad, Pad::LB | Pad::RB) {
                     let current = ShelfTab::from_filters(self.access, self.status);
-                    let next = ShelfTab::step(current, if pad == Pad::LB { -1 } else { 1 });
+                    let next = ShelfTab::step(current, delta);
                     let (access, status) = next.to_filters();
                     self.access = access;
                     self.status = status;
@@ -1125,17 +1201,24 @@ impl Launcher {
                     self.deck.menu_open = !self.deck.menu_open;
                     self.deck.menu_focus = 0;
                     self.deck.power_confirm = None;
+                    if self.deck.menu_open {
+                        self.deck.menu_anim_seq = self.deck.menu_anim_seq.wrapping_add(1);
+                        self.feedback(UiSound::Open, HapticCue::Open);
+                    } else {
+                        self.feedback(UiSound::Close, HapticCue::Back);
+                    }
                     cx.notify();
                 } else {
                     self.menu = true;
                     self.refresh_steam_shader_settings(cx);
                     self.desktop_pad.enter_settings();
+                    self.feedback(UiSound::Open, HapticCue::Open);
                     cx.notify();
                 }
             }
             Pad::Select => {
                 if self.console_mode {
-                    self.toggle_overlay_window(cx);
+                    self.toggle_deck_qam(cx);
                 } else if self.download_summary().is_some() {
                     self.toggle_downloads(cx);
                     if self.downloads_open {
@@ -1144,6 +1227,7 @@ impl Launcher {
                 }
             }
             Pad::B => {
+                self.feedback(UiSound::Back, HapticCue::Back);
                 if !self.query.is_empty() {
                     self.search.update(cx, |s, cx| s.emplace("", cx));
                 } else if !matches!(self.desktop_pad.focus, DesktopFocus::Grid(_)) {
@@ -1154,7 +1238,6 @@ impl Launcher {
                     cx.notify();
                 }
             }
-            _ => {}
         }
     }
 

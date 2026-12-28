@@ -1,4 +1,4 @@
-use super::{GlyphFamily, PadButton, PadEvent, RawEvent, StickAxis, Translator};
+use super::{GlyphFamily, HapticCue, PadButton, PadEvent, RawEvent, StickAxis, Translator};
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use std::{
     collections::HashMap,
@@ -10,12 +10,15 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
     },
     time::Instant,
 };
 
 const EV_KEY: u16 = 0x01;
 const EV_ABS: u16 = 0x03;
+const EV_FF: u16 = 0x15;
+const FF_RUMBLE: u16 = 0x50;
 
 const BTN_SOUTH: u16 = 0x130;
 const BTN_EAST: u16 = 0x131;
@@ -43,7 +46,63 @@ const ABS_HAT0X: u16 = 0x10;
 const ABS_HAT0Y: u16 = 0x11;
 
 const KEY_MAX_BYTES: usize = 96;
-const LETTER_DRIVERS: [&str; 1] = ["xpad"];
+const FF_MAX_BYTES: usize = 16;
+const LETTER_DRIVERS: [&str; 5] = ["xpad", "xpadneo", "xone", "hid-steam", "hid-microsoft"];
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FfTrigger {
+    button: u16,
+    interval: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FfReplay {
+    length: u16,
+    delay: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FfRumbleEffect {
+    strong_magnitude: u16,
+    weak_magnitude: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FfEffect {
+    type_: u16,
+    id: i16,
+    direction: u16,
+    trigger: FfTrigger,
+    replay: FfReplay,
+    _pad: u16,
+    rumble: FfRumbleEffect,
+    _rest: [u8; 28],
+}
+
+impl Default for FfEffect {
+    fn default() -> Self {
+        Self {
+            type_: FF_RUMBLE,
+            id: -1,
+            direction: 0,
+            trigger: FfTrigger::default(),
+            replay: FfReplay::default(),
+            _pad: 0,
+            rumble: FfRumbleEffect::default(),
+            _rest: [0; 28],
+        }
+    }
+}
+
+const fn ioc_write(ty: u8, nr: u8, size: usize) -> libc::Ioctl {
+    ((1_u64 << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | (nr as u64)) as libc::Ioctl
+}
+
+const EVIOCSFF: libc::Ioctl = ioc_write(b'E', 0x80, size_of::<FfEffect>());
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -89,6 +148,8 @@ struct Device {
     name: String,
     family: GlyphFamily,
     swap_north_west: bool,
+    ff_rumble: bool,
+    ff_id: i16,
     axes: HashMap<u16, InputAbsInfo>,
 }
 
@@ -103,10 +164,20 @@ impl Drop for Device {
 pub(crate) struct Source {
     stop: Arc<AtomicBool>,
     wake_write: libc::c_int,
+    haptic_tx: std_mpsc::SyncSender<HapticCue>,
 }
 
 impl Source {
     pub fn set_paused(&self, _paused: bool) {}
+
+    pub fn rumble(&self, cue: HapticCue) {
+        if self.haptic_tx.try_send(cue).is_ok() {
+            let byte: u8 = 2;
+            unsafe {
+                libc::write(self.wake_write, (&raw const byte).cast(), 1);
+            }
+        }
+    }
 }
 
 impl Drop for Source {
@@ -127,11 +198,12 @@ pub(crate) fn start() -> Option<(Source, UnboundedReceiver<PadEvent>)> {
     }
     let (wake_read, wake_write) = (pipe_fds[0], pipe_fds[1]);
     let (tx, rx) = unbounded();
+    let (haptic_tx, haptic_rx) = std_mpsc::sync_channel(8);
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
     if std::thread::Builder::new()
         .name("raesir-gamepad".into())
-        .spawn(move || run(tx, flag, wake_read))
+        .spawn(move || run(tx, haptic_rx, flag, wake_read))
         .is_err()
     {
         unsafe {
@@ -144,6 +216,7 @@ pub(crate) fn start() -> Option<(Source, UnboundedReceiver<PadEvent>)> {
         Source {
             stop,
             wake_write,
+            haptic_tx,
         },
         rx,
     ))
@@ -171,9 +244,34 @@ fn driver_of(root: &Path, vendor: u16, product: u16) -> Option<String> {
     })
 }
 
+fn should_swap_north_west(family: GlyphFamily, driver: Option<&str>) -> bool {
+    if driver.is_some_and(|d| LETTER_DRIVERS.contains(&d)) {
+        return true;
+    }
+    matches!(family, GlyphFamily::SteamDeck | GlyphFamily::Xbox)
+}
+
 fn open_gamepad(path: &Path) -> Option<Device> {
     let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+    let (fd, writable) = {
+        let rw = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if rw >= 0 {
+            (rw, true)
+        } else {
+            let ro = unsafe {
+                libc::open(
+                    cpath.as_ptr(),
+                    libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                )
+            };
+            (ro, false)
+        }
+    };
     if fd < 0 {
         return None;
     }
@@ -184,6 +282,13 @@ fn open_gamepad(path: &Path) -> Option<Device> {
             libc::close(fd);
         }
         return None;
+    }
+    let mut ff_rumble = false;
+    if writable {
+        let mut ff_bits = [0u8; FF_MAX_BYTES];
+        if unsafe { libc::ioctl(fd, eviocgbit(EV_FF as u8, ff_bits.len()), ff_bits.as_mut_ptr()) } >= 0 {
+            ff_rumble = bit_is_set(&ff_bits, FF_RUMBLE as usize);
+        }
     }
     let mut name_buf = [0u8; 256];
     let name_len =
@@ -201,9 +306,10 @@ fn open_gamepad(path: &Path) -> Option<Device> {
     let has_id = unsafe { libc::ioctl(fd, EVIOCGID, &raw mut id) } >= 0;
     let vendor = has_id.then_some(id.vendor);
     let family = GlyphFamily::detect(&name, vendor);
-    let swap_north_west = has_id
-        && driver_of(Path::new("/sys/class/input"), id.vendor, id.product)
-            .is_some_and(|driver| LETTER_DRIVERS.contains(&driver.as_str()));
+    let driver = has_id
+        .then(|| driver_of(Path::new("/sys/class/input"), id.vendor, id.product))
+        .flatten();
+    let swap_north_west = should_swap_north_west(family, driver.as_deref());
     let mut axes = HashMap::new();
     for code in [ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y] {
         let mut info = InputAbsInfo::default();
@@ -219,8 +325,57 @@ fn open_gamepad(path: &Path) -> Option<Device> {
         name,
         family,
         swap_north_west,
+        ff_rumble,
+        ff_id: -1,
         axes,
     })
+}
+
+fn haptic_params(cue: HapticCue) -> (u16, u16, u16) {
+    match cue {
+        HapticCue::Tick => (0x0000, 0x2600, 18),
+        HapticCue::Confirm => (0x1800, 0x4800, 28),
+        HapticCue::Back => (0x1400, 0x2a00, 24),
+        HapticCue::Tab => (0x2400, 0x4200, 32),
+        HapticCue::Open => (0x2000, 0x3800, 28),
+        HapticCue::Boundary => (0x3800, 0x2000, 40),
+    }
+}
+
+fn play_rumble(devices: &mut [Device], cue: HapticCue) {
+    let (strong, weak, length_ms) = haptic_params(cue);
+    for dev in devices.iter_mut() {
+        if !dev.ff_rumble {
+            continue;
+        }
+        let mut effect = FfEffect {
+            type_: FF_RUMBLE,
+            id: dev.ff_id,
+            replay: FfReplay {
+                length: length_ms,
+                delay: 0,
+            },
+            rumble: FfRumbleEffect {
+                strong_magnitude: strong,
+                weak_magnitude: weak,
+            },
+            ..Default::default()
+        };
+        if unsafe { libc::ioctl(dev.fd, EVIOCSFF, &raw mut effect) } >= 0 {
+            dev.ff_id = effect.id;
+            let mut play: libc::input_event = unsafe { std::mem::zeroed() };
+            play.type_ = EV_FF;
+            play.code = effect.id as u16;
+            play.value = 1;
+            let _ = unsafe {
+                libc::write(
+                    dev.fd,
+                    (&raw const play).cast(),
+                    size_of::<libc::input_event>(),
+                )
+            };
+        }
+    }
 }
 
 fn scan_devices(devices: &mut Vec<Device>, plugged: bool, tx: &UnboundedSender<PadEvent>, tr: &mut Translator) {
@@ -372,7 +527,12 @@ fn drain_fd(fd: libc::c_int) {
     }
 }
 
-fn run(tx: UnboundedSender<PadEvent>, stop: Arc<AtomicBool>, wake_read: libc::c_int) {
+fn run(
+    tx: UnboundedSender<PadEvent>,
+    haptic_rx: std_mpsc::Receiver<HapticCue>,
+    stop: Arc<AtomicBool>,
+    wake_read: libc::c_int,
+) {
     let inotify_fd = setup_inotify();
     let mut devices = Vec::new();
     let mut tr = Translator::default();
@@ -425,6 +585,13 @@ fn run(tx: UnboundedSender<PadEvent>, stop: Arc<AtomicBool>, wake_read: libc::c_
             drain_fd(wake_read);
             if stop.load(Ordering::Relaxed) {
                 break;
+            }
+            let mut latest_cue = None;
+            while let Ok(cue) = haptic_rx.try_recv() {
+                latest_cue = Some(cue);
+            }
+            if let Some(cue) = latest_cue {
+                play_rumble(&mut devices, cue);
             }
         }
 
@@ -569,5 +736,16 @@ mod tests {
             Some("xpad")
         );
         assert_eq!(driver_of(&root.path().join("class"), 0x045e, 0x028e), None);
+    }
+
+    #[test]
+    fn swaps_north_west_for_steam_deck_and_xbox_but_not_sony_or_nintendo() {
+        assert!(should_swap_north_west(GlyphFamily::SteamDeck, None));
+        assert!(should_swap_north_west(GlyphFamily::Xbox, None));
+        assert!(should_swap_north_west(GlyphFamily::Xbox, Some("xpad")));
+        assert!(should_swap_north_west(GlyphFamily::SteamDeck, Some("hid-steam")));
+        assert!(!should_swap_north_west(GlyphFamily::PlayStation, Some("hid-playstation")));
+        assert!(!should_swap_north_west(GlyphFamily::Nintendo, Some("hid-nintendo")));
+        assert_eq!(size_of::<FfEffect>(), 48);
     }
 }

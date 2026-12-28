@@ -1,54 +1,34 @@
 use crate::{
     Launcher,
-    artwork::HeroImages,
-    console::glyphs::glyph_badge,
-    gamepad::{GlyphFamily, Pad},
+    console::{feedback::UiSound, glyphs::glyph_badge},
+    gamepad::{GlyphFamily, HapticCue, Pad},
     header::{BAR_HEIGHT, pill},
     icons::icon,
     theme,
 };
 use gpui::{prelude::*, *};
 use raesir_backend::overlay::system::{NetworkStatus, PowerAction, SystemStatus, run_power_action};
-use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DeckShelf {
-    #[default]
-    Home,
-    Library,
-    Installed,
-    Store,
-}
-
-impl DeckShelf {
-    pub const ALL: [Self; 4] = [Self::Home, Self::Library, Self::Installed, Self::Store];
-
-    pub fn step(self, delta: isize) -> Self {
-        let len = Self::ALL.len() as isize;
-        let idx = Self::ALL.iter().position(|&s| s == self).unwrap_or(0) as isize;
-        Self::ALL[(idx + delta).rem_euclid(len) as usize]
-    }
-
-    pub fn icon_name(self) -> &'static str {
-        match self {
-            Self::Home => "home",
-            Self::Library => "all",
-            Self::Installed => "installed",
-            Self::Store => "shopping-cart-symbolic",
-        }
-    }
-}
+pub const CONSOLE_TABS: [(u8, &str, &str); 5] = [
+    (0, "all", "All"),
+    (1, "library-symbolic", "Owned"),
+    (2, "play-symbolic", "Available"),
+    (3, "shopping-cart-symbolic", "Store"),
+    (4, "tag-add-symbolic", "Discounts"),
+];
 
 #[derive(Default)]
 pub struct DeckState {
-    pub shelf: DeckShelf,
-    pub home_index: usize,
-    pub hero_cache: HashMap<String, HeroImages>,
-    pub hero_pending: HashSet<String>,
+    pub shelf_anim_seq: u64,
+    pub shelf_slide_dir: f32,
+    pub menu_anim_seq: u64,
+    pub qam_anim_seq: u64,
     pub menu_open: bool,
     pub menu_focus: usize,
+    pub menu_scroll: ScrollHandle,
     pub qam_open: bool,
     pub qam_focus: usize,
+    pub qam_scroll: ScrollHandle,
     pub qam_fps_index: usize,
     pub qam_mangohud_hidden: bool,
     pub qam_audio: Option<raesir_backend::overlay::audio::AudioState>,
@@ -57,22 +37,7 @@ pub struct DeckState {
     pub status_task: Option<Task<()>>,
 }
 
-impl DeckState {
-    pub fn clear_textures(&mut self, window: &mut Window) {
-        for (_, images) in self.hero_cache.drain() {
-            if let Some(hero) = images.hero {
-                let _ = window.drop_image(hero);
-            }
-            if let Some(logo) = images.logo {
-                let _ = window.drop_image(logo);
-            }
-        }
-        self.hero_pending.clear();
-    }
-}
-
-const DECK_MENU_ITEMS: [(&str, &str); 7] = [
-    ("home", "Home"),
+const DECK_MENU_ITEMS: [(&str, &str); 6] = [
     ("all", "Library"),
     ("install", "Downloads"),
     ("users", "Friends"),
@@ -87,6 +52,11 @@ const POWER_ACTIONS: [(PowerAction, &str); 4] = [
     (PowerAction::Reboot, "rotate-cw"),
     (PowerAction::Shutdown, "power"),
 ];
+
+pub fn step_access(current: u8, delta: isize) -> u8 {
+    let len = CONSOLE_TABS.len() as isize;
+    ((current as isize + delta).rem_euclid(len)) as u8
+}
 
 impl Launcher {
     pub(crate) fn start_deck_status_polling(&mut self, cx: &mut Context<Self>) {
@@ -117,163 +87,44 @@ impl Launcher {
         }));
     }
 
-    pub(crate) fn set_deck_shelf(&mut self, shelf: DeckShelf, cx: &mut Context<Self>) {
-        self.deck.shelf = shelf;
+    pub(crate) fn set_console_access(&mut self, access: u8, cx: &mut Context<Self>) {
+        let target = access.min((CONSOLE_TABS.len() - 1) as u8);
+        if self.access != target {
+            let len = CONSOLE_TABS.len() as isize;
+            let diff = (target as isize - self.access as isize).rem_euclid(len);
+            let going_right = diff > 0 && diff <= len / 2;
+            self.deck.shelf_slide_dir = if going_right { 1.0 } else { -1.0 };
+            self.deck.shelf_anim_seq = self.deck.shelf_anim_seq.wrapping_add(1);
+            self.feedback(
+                if going_right {
+                    UiSound::TabRight
+                } else {
+                    UiSound::TabLeft
+                },
+                HapticCue::Tab,
+            );
+        }
         self.deck.menu_open = false;
         self.deck.power_confirm = None;
-        match shelf {
-            DeckShelf::Home => {
-                self.access = 0;
-                self.status = 0;
-            }
-            DeckShelf::Library => {
-                self.access = 0;
-                self.status = 0;
-            }
-            DeckShelf::Installed => {
-                self.access = 0;
-                self.status = 1;
-            }
-            DeckShelf::Store => {
-                self.access = 3;
-                self.status = 0;
-                self.os = 0;
-            }
+        self.access = target;
+        if matches!(target, 3 | 4) {
+            self.status = 0;
+            self.os = 0;
+            self.previous_status = None;
+        } else if target == 1
+            && self.os == 0
+            && self.store.is_some_and(|s| crate::STORES[s] == "xbox")
+        {
+            self.status = 0;
         }
         self.filter(cx);
+        self.desktop_pad.focus = crate::desktop_pad::DesktopFocus::Grid(0);
+        self.desktop_pad.last_grid = 0;
     }
 
-    pub(crate) fn deck_home_games(&self) -> Vec<usize> {
-        let mut installed: Vec<usize> = self
-            .games
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| raesir_backend::catalog::local(&g.source.installations))
-            .map(|(i, _)| i)
-            .collect();
-        if installed.is_empty() {
-            installed = self.visible.iter().copied().take(8).collect();
-        }
-        installed.sort_by(|&a, &b| {
-            let ga = &self.games[a].source;
-            let gb = &self.games[b].source;
-            let ha = ga.steam_play_history.unwrap_or_default();
-            let hb = gb.steam_play_history.unwrap_or_default();
-            hb.last_played
-                .unwrap_or_default()
-                .cmp(&ha.last_played.unwrap_or_default())
-                .then_with(|| {
-                    let pa = self
-                        .backend
-                        .local_playtime_seconds(&ga.key)
-                        .max(u64::from(ha.minutes_played.unwrap_or_default()) * 60);
-                    let pb = self
-                        .backend
-                        .local_playtime_seconds(&gb.key)
-                        .max(u64::from(hb.minutes_played.unwrap_or_default()) * 60);
-                    pb.cmp(&pa)
-                })
-                .then_with(|| ga.title.to_lowercase().cmp(&gb.title.to_lowercase()))
-        });
-        installed.truncate(8);
-        installed
-    }
-
-    pub(crate) fn request_deck_hero(&mut self, game_idx: usize, cx: &mut Context<Self>) {
-        let Some(game) = self.games.get(game_idx) else {
-            return;
-        };
-        let key = game.source.key.clone();
-        if self.deck.hero_cache.contains_key(&key) || !self.deck.hero_pending.insert(key.clone()) {
-            return;
-        }
-        let backend = self.backend.clone();
-        let source = game.source.clone();
-        cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { crate::artwork::load_hero(&backend, &source) })
-                .await;
-            this.update(cx, |this, cx| {
-                this.deck.hero_pending.remove(&key);
-                this.deck.hero_cache.insert(key, loaded);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    pub(crate) fn on_deck_home_pad(
-        &mut self,
-        pad: Pad,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let home = self.deck_home_games();
-        let count = home.len();
-        if count > 0 {
-            self.deck.home_index = self.deck.home_index.min(count - 1);
-        }
-        match pad {
-            Pad::Left if count > 0 => {
-                self.deck.home_index = if self.deck.home_index == 0 {
-                    count - 1
-                } else {
-                    self.deck.home_index - 1
-                };
-                cx.notify();
-            }
-            Pad::Right if count > 0 => {
-                self.deck.home_index = (self.deck.home_index + 1) % count;
-                cx.notify();
-            }
-            Pad::Down => {
-                self.set_deck_shelf(DeckShelf::Library, cx);
-            }
-            Pad::LB => {
-                self.set_deck_shelf(self.deck.shelf.step(-1), cx);
-            }
-            Pad::RB => {
-                self.set_deck_shelf(self.deck.shelf.step(1), cx);
-            }
-            Pad::A => {
-                if let Some(&idx) = home.get(self.deck.home_index)
-                    && let Some(game) = self.games.get(idx)
-                {
-                    let key = game.source.key.clone();
-                    if raesir_backend::catalog::local(&game.source.installations)
-                        && game.source.launch.is_some()
-                    {
-                        self.action(key, "launch", cx);
-                    } else {
-                        self.open_details(&key, cx);
-                    }
-                }
-            }
-            Pad::X | Pad::RT => {
-                if let Some(&idx) = home.get(self.deck.home_index)
-                    && let Some(game) = self.games.get(idx)
-                {
-                    let key = game.source.key.clone();
-                    self.open_details(&key, cx);
-                }
-            }
-            Pad::Y => {
-                self.set_deck_shelf(DeckShelf::Library, cx);
-                self.open_pad_search(window, cx);
-            }
-            Pad::Start => {
-                self.deck.menu_open = true;
-                self.deck.menu_focus = 0;
-                self.deck.power_confirm = None;
-                cx.notify();
-            }
-            Pad::Select => {
-                self.toggle_overlay_window(cx);
-            }
-            _ => {}
-        }
+    pub(crate) fn step_console_access(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let next = step_access(self.access, delta);
+        self.set_console_access(next, cx);
     }
 
     pub(crate) fn on_deck_menu_pad(
@@ -288,10 +139,12 @@ impl Launcher {
             match pad {
                 Pad::A => {
                     self.deck.power_confirm = None;
+                    self.feedback(UiSound::Confirm, HapticCue::Confirm);
                     self.trigger_power_action(action, cx);
                 }
                 Pad::B | Pad::Start => {
                     self.deck.power_confirm = None;
+                    self.feedback(UiSound::Back, HapticCue::Back);
                     cx.notify();
                 }
                 _ => {}
@@ -305,17 +158,35 @@ impl Launcher {
                 } else {
                     self.deck.menu_focus - 1
                 };
+                self.feedback(UiSound::Move, HapticCue::Tick);
                 cx.notify();
             }
             Pad::Down | Pad::Right => {
                 self.deck.menu_focus = (self.deck.menu_focus + 1) % total;
+                self.feedback(UiSound::Move, HapticCue::Tick);
+                cx.notify();
+            }
+            Pad::ScrollUp => {
+                let offset = self.deck.menu_scroll.offset();
+                self.deck
+                    .menu_scroll
+                    .set_offset(point(offset.x, (offset.y + px(72.)).min(px(0.))));
+                cx.notify();
+            }
+            Pad::ScrollDown => {
+                let offset = self.deck.menu_scroll.offset();
+                self.deck
+                    .menu_scroll
+                    .set_offset(point(offset.x, offset.y - px(72.)));
                 cx.notify();
             }
             Pad::B | Pad::Start => {
                 self.deck.menu_open = false;
+                self.feedback(UiSound::Close, HapticCue::Back);
                 cx.notify();
             }
             Pad::A => {
+                self.feedback(UiSound::Confirm, HapticCue::Confirm);
                 let mut idx = self.deck.menu_focus;
                 if has_running {
                     if idx == 0 {
@@ -331,19 +202,23 @@ impl Launcher {
                 if idx < DECK_MENU_ITEMS.len() {
                     self.deck.menu_open = false;
                     match idx {
-                        0 => self.set_deck_shelf(DeckShelf::Home, cx),
-                        1 => self.set_deck_shelf(DeckShelf::Library, cx),
-                        2 => {
+                        0 => {
+                            self.details = None;
+                            self.mods = None;
+                            cx.notify();
+                        }
+                        1 => {
                             self.toggle_downloads(cx);
                             if self.downloads_open {
                                 self.desktop_pad.enter_downloads();
                             }
                         }
-                        3 => self.toggle_friends(cx),
-                        4 => self.open_statistics(cx),
-                        5 => self.open_lan_share_modal(cx),
-                        6 => {
+                        2 => self.toggle_friends(cx),
+                        3 => self.open_statistics(cx),
+                        4 => self.open_lan_share_modal(cx),
+                        5 => {
                             self.menu = true;
+                            self.refresh_steam_shader_settings(cx);
                             self.desktop_pad.enter_settings();
                             cx.notify();
                         }
@@ -389,350 +264,13 @@ impl Launcher {
         .detach();
     }
 
-    pub(crate) fn render_deck_home(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let home_indices = self.deck_home_games();
-        if !home_indices.is_empty() {
-            self.deck.home_index = self.deck.home_index.min(home_indices.len() - 1);
-        }
-        for &idx in &home_indices {
-            crate::artwork::request(self, idx, cx);
-            crate::compatibility::request(self, idx, cx);
-        }
-        let focused_idx = home_indices.get(self.deck.home_index).copied();
-        if let Some(idx) = focused_idx {
-            self.request_deck_hero(idx, cx);
-        }
-
-        let focused_game = focused_idx.and_then(|idx| self.games.get(idx));
-        let focused_key = focused_game.map(|g| g.source.key.clone());
-        let focused_title = focused_game
-            .map(|g| g.title.clone())
-            .unwrap_or_default();
-        let focused_hours = focused_game
-            .map(|g| {
-                let steam_secs = u64::from(
-                    g.source
-                        .steam_play_history
-                        .and_then(|h| h.minutes_played)
-                        .unwrap_or_default(),
-                ) * 60;
-                self.backend
-                    .local_playtime_seconds(&g.source.key)
-                    .max(steam_secs)
-            })
-            .filter(|&secs| secs >= 60)
-            .map(|secs| {
-                let hours = secs as f64 / 3600.0;
-                if hours >= 10.0 {
-                    format!("{:.0}h", hours)
-                } else {
-                    format!("{:.1}h", hours)
-                }
-            });
-        let hero_images = focused_key
-            .as_deref()
-            .and_then(|key| self.deck.hero_cache.get(key))
-            .cloned()
-            .unwrap_or_default();
-        let fallback_backdrop = focused_key
-            .as_deref()
-            .and_then(|key| self.artwork_cache.peek(key))
-            .map(|ready| ready.background);
-
-        let viewport_w = f32::from(window.viewport_size().width);
-        let zoom = self.zoom.max(12.);
-        let rail_slots = 5_usize;
-        let window_start = if home_indices.len() <= rail_slots {
-            0
-        } else {
-            self.deck
-                .home_index
-                .saturating_sub(rail_slots / 2)
-                .min(home_indices.len() - rail_slots)
-        };
-        let visible_rail: Vec<(usize, usize)> = home_indices
-            .iter()
-            .enumerate()
-            .skip(window_start)
-            .take(rail_slots)
-            .map(|(pos, &idx)| (pos, idx))
-            .collect();
-
-        let usable_rems = (viewport_w / zoom - 3.2).max(36.);
-        let card_w = ((usable_rems - 4.0) / 5.15).clamp(8.5, 16.5);
-        let focused_w = card_w * 1.15;
-
-        let hero_layer = if let Some(hero) = hero_images.hero {
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(rems(36.))
-                .overflow_hidden()
-                .child(img(hero).size_full().object_fit(ObjectFit::Cover))
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    90.,
-                    linear_color_stop(rgba(0x07080ad6), 0.),
-                    linear_color_stop(rgba(0x07080a18), 1.),
-                )))
-                .child(div().absolute().inset_0().bg(linear_gradient(
-                    180.,
-                    linear_color_stop(rgba(0x07080a44), 0.),
-                    linear_color_stop(rgba(0x07080aff), 1.),
-                )))
-        } else if let Some(bg) = fallback_backdrop {
-            div()
-                .absolute()
-                .inset_0()
-                .overflow_hidden()
-                .child(img(bg).size_full().object_fit(ObjectFit::Cover))
-                .child(div().absolute().inset_0().bg(rgba(0x07080a99)))
-        } else {
-            div().absolute().inset_0().bg(rgb(0x07080a))
-        };
-
-        let mut hero_pills = div().flex().items_center().gap(rems(0.65));
-        if let Some(key) = focused_key.clone() {
-            let launch_key = key.clone();
-            let details_key = key.clone();
-            let mods_key = key.clone();
-            let is_installed = focused_game
-                .is_some_and(|g| raesir_backend::catalog::local(&g.source.installations));
-            let can_mods = focused_game
-                .is_some_and(|g| raesir_backend::mods::can_browse_mods(&g.source));
-            let play_label = if is_installed { "Play" } else { "Open" };
-            hero_pills = hero_pills
-                .child(
-                    div()
-                        .id("deck-home-play")
-                        .h(rems(3.1))
-                        .px(rems(1.5))
-                        .rounded_full()
-                        .bg(rgb(theme::TEXT_HI))
-                        .text_color(rgb(0x141618))
-                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                        .font_weight(FontWeight::BOLD)
-                        .shadow(theme::floating_shadow())
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(rems(0.5))
-                        .child(icon("play").size(rems(1.2)).text_color(rgb(0x141618)))
-                        .child(play_label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if is_installed {
-                                this.action(launch_key.clone(), "launch", cx);
-                            } else {
-                                this.open_details(&launch_key, cx);
-                            }
-                        })),
-                )
-                .when(can_mods, |d| {
-                    d.child(
-                        pill()
-                            .id("deck-home-mods")
-                            .h(rems(3.1))
-                            .px(rems(0.95))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
-                            .gap(rems(0.5))
-                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                            .child(icon("mods").size(rems(1.25)))
-                            .child("Mods")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_mods(&mods_key, window, cx);
-                            })),
-                    )
-                })
-                .child(
-                    pill()
-                        .id("deck-home-details")
-                        .h(rems(3.1))
-                        .px(rems(0.85))
-                        .gap(rems(0.45))
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
-                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                        .child("Details")
-                        .child(glyph_badge(self.gamepad_family, Pad::X))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_details(&details_key, cx);
-                        })),
-                )
-                .when_some(focused_hours, |d, hours| {
-                    d.child(
-                        pill()
-                            .h(rems(3.1))
-                            .px(rems(1.0))
-                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                            .text_color(rgb(theme::TEXT_MID))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(hours),
-                    )
-                });
-        }
-
-        let rail = div()
-            .w_full()
-            .flex()
-            .items_end()
-            .justify_between()
-            .gap(rems(1.0))
-            .children(visible_rail.into_iter().map(|(pos, idx)| {
-                let is_focused = pos == self.deck.home_index;
-                let game = &self.games[idx];
-                let poster = game.poster.clone().or_else(|| game.card_poster.clone());
-                let store_icon = game.source.store.as_str();
-                let compat = self
-                    .compatibility
-                    .status(&game.source, &game.title, self.show_linux_compatibility())
-                    .and_then(|s| s.badge);
-                let w = if is_focused { focused_w } else { card_w };
-                let h = w * crate::CARD_POSTER_RATIO;
-                let card_key = game.source.key.clone();
-                let title = game.title.clone();
-                div()
-                    .id(("deck-rail", idx))
-                    .relative()
-                    .w(rems(w))
-                    .h(rems(h))
-                    .flex_none()
-                    .rounded(rems(1.05))
-                    .overflow_hidden()
-                    .bg(rgb(0x141618))
-                    .cursor_pointer()
-                    .when(!is_focused, |d| d.opacity(0.76))
-                    .when(is_focused, |d| {
-                        d.mb(rems(0.45)).shadow(theme::floating_shadow())
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.deck.home_index == pos {
-                            this.open_details(&card_key, cx);
-                        } else {
-                            this.deck.home_index = pos;
-                            cx.notify();
-                        }
-                    }))
-                    .child(match poster {
-                        Some(image) => img(image)
-                            .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .rounded(rems(1.05))
-                            .into_any_element(),
-                        None => div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .p(rems(0.8))
-                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                            .text_color(rgb(theme::TEXT_MID))
-                            .child(title)
-                            .into_any_element(),
-                    })
-                    .child(
-                        div()
-                            .absolute()
-                            .top(rems(0.55))
-                            .left(rems(0.55))
-                            .flex()
-                            .gap(rems(0.35))
-                            .child(
-                                div()
-                                    .size(rems(1.8))
-                                    .rounded_full()
-                                    .bg(rgba(0x0a0b0db8))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icon(store_badge_icon(store_icon)).size(rems(1.05))),
-                            )
-                            .when_some(compat, |d, badge| {
-                                d.child(
-                                    div()
-                                        .size(rems(1.8))
-                                        .rounded_full()
-                                        .bg(rgba(0x0a0b0db8))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(badge.icon().size(rems(1.05))),
-                                )
-                            }),
-                    )
-                    .when(is_focused, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left(rems(w * 0.2))
-                                .right(rems(w * 0.2))
-                                .h(px(3.5))
-                                .rounded_full()
-                                .bg(rgb(theme::ACCENT))
-                                .shadow(theme::accent_glow(10.)),
-                        )
-                    })
-            }));
-
-        div()
-            .absolute()
-            .inset_0()
-            .bg(rgb(0x07080a))
-            .child(hero_layer)
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .justify_between()
-                    .pt(rems(5.6))
-                    .pb(rems(1.5))
-                    .px(rems(1.6))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(rems(0.9))
-                            .max_w(rems(36.))
-                            .child(if let Some(logo) = hero_images.logo {
-                                let (w, h) = logo_rems(&logo, 28., 5.6);
-                                div()
-                                    .flex()
-                                    .items_end()
-                                    .child(
-                                        img(logo)
-                                            .w(rems(w))
-                                            .h(rems(h))
-                                            .object_fit(ObjectFit::Contain),
-                                    )
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_size(rems(2.3))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT_HI))
-                                    .child(focused_title)
-                                    .into_any_element()
-                            })
-                            .child(hero_pills),
-                    )
-                    .child(rail),
-            )
-    }
-
     pub(crate) fn toggle_deck_qam(&mut self, cx: &mut Context<Self>) {
         self.deck.qam_open = !self.deck.qam_open;
         if self.deck.qam_open {
             self.deck.menu_open = false;
             self.deck.qam_focus = 0;
+            self.deck.qam_anim_seq = self.deck.qam_anim_seq.wrapping_add(1);
+            self.feedback(UiSound::Open, HapticCue::Open);
             cx.spawn(async move |this, cx| {
                 let (sys, audio) = cx
                     .background_executor()
@@ -751,6 +289,8 @@ impl Launcher {
                 .ok();
             })
             .detach();
+        } else {
+            self.feedback(UiSound::Close, HapticCue::Back);
         }
         cx.notify();
     }
@@ -784,17 +324,37 @@ impl Launcher {
         match pad {
             Pad::Up => {
                 self.deck.qam_focus = if cur == 0 { count - 1 } else { cur - 1 };
+                self.deck.qam_scroll.scroll_to_item(self.deck.qam_focus);
+                self.feedback(UiSound::Move, HapticCue::Tick);
                 cx.notify();
             }
             Pad::Down => {
                 self.deck.qam_focus = (cur + 1) % count;
+                self.deck.qam_scroll.scroll_to_item(self.deck.qam_focus);
+                self.feedback(UiSound::Move, HapticCue::Tick);
+                cx.notify();
+            }
+            Pad::ScrollUp => {
+                let offset = self.deck.qam_scroll.offset();
+                self.deck
+                    .qam_scroll
+                    .set_offset(point(offset.x, (offset.y + px(72.)).min(px(0.))));
+                cx.notify();
+            }
+            Pad::ScrollDown => {
+                let offset = self.deck.qam_scroll.offset();
+                self.deck
+                    .qam_scroll
+                    .set_offset(point(offset.x, offset.y - px(72.)));
                 cx.notify();
             }
             Pad::B | Pad::Select => {
                 self.deck.qam_open = false;
+                self.feedback(UiSound::Close, HapticCue::Back);
                 cx.notify();
             }
             Pad::Left | Pad::Right => {
+                self.feedback(UiSound::Move, HapticCue::Tick);
                 let delta: i32 = if pad == Pad::Left { -1 } else { 1 };
                 match rows[cur] {
                     "brightness" => {
@@ -803,7 +363,9 @@ impl Launcher {
                             self.deck.system_status.brightness_percent = Some(next);
                             cx.background_executor()
                                 .spawn(async move {
-                                    let _ = raesir_backend::overlay::system::set_brightness_percent(next);
+                                    let _ = raesir_backend::overlay::system::set_brightness_percent(
+                                        next,
+                                    );
                                 })
                                 .detach();
                             cx.notify();
@@ -843,107 +405,112 @@ impl Launcher {
                     _ => {}
                 }
             }
-            Pad::A => match rows[cur] {
-                "airplane" => {
-                    let enabling = !self.deck.system_status.airplane_mode;
-                    self.deck.system_status.airplane_mode = enabling;
-                    if enabling {
-                        self.deck.system_status.network = NetworkStatus::Offline;
-                        self.deck.system_status.wifi_connected = false;
-                        self.deck.system_status.bluetooth_powered = Some(false);
-                    }
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = raesir_backend::overlay::system::toggle_airplane_mode(enabling);
-                        })
-                        .detach();
-                    cx.notify();
-                }
-                "offline" => {
-                    let going_offline = self.deck.system_status.network != NetworkStatus::Offline;
-                    self.deck.system_status.network = if going_offline {
-                        NetworkStatus::Offline
-                    } else {
-                        NetworkStatus::Wifi
-                    };
-                    self.deck.system_status.wifi_connected = !going_offline;
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = raesir_backend::overlay::system::toggle_offline_mode(
-                                going_offline,
-                            );
-                        })
-                        .detach();
-                    cx.notify();
-                }
-                "wifi" => {
-                    let target = !self.deck.system_status.wifi_connected;
-                    self.deck.system_status.wifi_connected = target;
-                    self.deck.system_status.network = if target {
-                        NetworkStatus::Wifi
-                    } else {
-                        NetworkStatus::Offline
-                    };
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = raesir_backend::overlay::system::toggle_wifi(target);
-                        })
-                        .detach();
-                    cx.notify();
-                }
-                "bluetooth" => {
-                    let target = !self.deck.system_status.bluetooth_powered.unwrap_or(false);
-                    self.deck.system_status.bluetooth_powered = Some(target);
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = raesir_backend::overlay::system::toggle_bluetooth(target);
-                        })
-                        .detach();
-                    cx.notify();
-                }
-                "lan_share" => {
-                    self.toggle_lan_share(cx);
-                }
-                #[cfg(target_os = "linux")]
-                "mangohud" => {
-                    self.deck.qam_mangohud_hidden = !self.deck.qam_mangohud_hidden;
-                    let hidden = self.deck.qam_mangohud_hidden;
-                    let limit = raesir_backend::overlay::linux_tools::FPS_LIMIT_PRESETS
-                        [self.deck.qam_fps_index];
-                    cx.background_executor()
-                        .spawn(async move {
-                            let _ = raesir_backend::overlay::linux_tools::set_mangohud_override(
-                                Some(&raesir_backend::overlay::linux_tools::MangoHudOverride {
-                                    hidden,
-                                    fps_limit: (limit > 0).then_some(limit),
-                                }),
-                            );
-                        })
-                        .detach();
-                    cx.notify();
-                }
-                "mic" => {
-                    if let Some(audio) = self.deck.qam_audio.as_mut() {
-                        let next = !audio.mic_muted.unwrap_or(false);
-                        audio.mic_muted = Some(next);
+            Pad::A => {
+                self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                match rows[cur] {
+                    "airplane" => {
+                        let enabling = !self.deck.system_status.airplane_mode;
+                        self.deck.system_status.airplane_mode = enabling;
+                        if enabling {
+                            self.deck.system_status.network = NetworkStatus::Offline;
+                            self.deck.system_status.wifi_connected = false;
+                            self.deck.system_status.bluetooth_powered = Some(false);
+                        }
                         cx.background_executor()
                             .spawn(async move {
-                                raesir_backend::overlay::audio::set_mic_muted(next);
+                                let _ =
+                                    raesir_backend::overlay::system::toggle_airplane_mode(enabling);
                             })
                             .detach();
                         cx.notify();
                     }
+                    "offline" => {
+                        let going_offline =
+                            self.deck.system_status.network != NetworkStatus::Offline;
+                        self.deck.system_status.network = if going_offline {
+                            NetworkStatus::Offline
+                        } else {
+                            NetworkStatus::Wifi
+                        };
+                        self.deck.system_status.wifi_connected = !going_offline;
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = raesir_backend::overlay::system::toggle_offline_mode(
+                                    going_offline,
+                                );
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                    "wifi" => {
+                        let target = !self.deck.system_status.wifi_connected;
+                        self.deck.system_status.wifi_connected = target;
+                        self.deck.system_status.network = if target {
+                            NetworkStatus::Wifi
+                        } else {
+                            NetworkStatus::Offline
+                        };
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = raesir_backend::overlay::system::toggle_wifi(target);
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                    "bluetooth" => {
+                        let target = !self.deck.system_status.bluetooth_powered.unwrap_or(false);
+                        self.deck.system_status.bluetooth_powered = Some(target);
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = raesir_backend::overlay::system::toggle_bluetooth(target);
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                    "lan_share" => {
+                        self.toggle_lan_share(cx);
+                    }
+                    #[cfg(target_os = "linux")]
+                    "mangohud" => {
+                        self.deck.qam_mangohud_hidden = !self.deck.qam_mangohud_hidden;
+                        let hidden = self.deck.qam_mangohud_hidden;
+                        let limit = raesir_backend::overlay::linux_tools::FPS_LIMIT_PRESETS
+                            [self.deck.qam_fps_index];
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = raesir_backend::overlay::linux_tools::set_mangohud_override(
+                                    Some(&raesir_backend::overlay::linux_tools::MangoHudOverride {
+                                        hidden,
+                                        fps_limit: (limit > 0).then_some(limit),
+                                    }),
+                                );
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                    "mic" => {
+                        if let Some(audio) = self.deck.qam_audio.as_mut() {
+                            let next = !audio.mic_muted.unwrap_or(false);
+                            audio.mic_muted = Some(next);
+                            cx.background_executor()
+                                .spawn(async move {
+                                    raesir_backend::overlay::audio::set_mic_muted(next);
+                                })
+                                .detach();
+                            cx.notify();
+                        }
+                    }
+                    "replay" => {
+                        self.deck.qam_open = false;
+                        self.trigger_save_replay(cx);
+                    }
+                    "screenshot" => {
+                        self.deck.qam_open = false;
+                        self.trigger_screenshot(cx);
+                    }
+                    _ => {}
                 }
-                "replay" => {
-                    self.deck.qam_open = false;
-                    self.trigger_save_replay(cx);
-                }
-                "screenshot" => {
-                    self.deck.qam_open = false;
-                    self.trigger_screenshot(cx);
-                }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
@@ -961,13 +528,20 @@ impl Launcher {
             div()
                 .id(id)
                 .w_full()
-                .rounded(rems(0.95))
-                .px(rems(0.85))
-                .py(rems(0.65))
+                .flex_none()
+                .rounded(rems(0.85))
+                .border_2()
+                .border_color(if focused {
+                    rgba(theme::FOCUS_RING)
+                } else {
+                    rgba(0x00000000)
+                })
+                .px(rems(0.8))
+                .py(rems(0.42))
                 .flex()
                 .items_center()
                 .justify_between()
-                .gap(rems(0.6))
+                .gap(rems(0.55))
                 .cursor_pointer()
                 .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
                 .bg(if focused {
@@ -975,7 +549,7 @@ impl Launcher {
                 } else {
                     rgba(theme::INK_ELEVATED)
                 })
-                };
+        };
 
         let airplane_focused = next_focused();
         let offline_focused = next_focused();
@@ -1006,50 +580,16 @@ impl Launcher {
             .first()
             .map(|u| u.trim_start_matches("http://").to_owned());
 
-        let panel = theme::ink_panel()
-            .absolute()
-            .top(rems(4.3))
-            .bottom(rems(1.1))
-            .right(rems(1.1))
-            .w(rems(22.5))
-            .rounded(rems(1.5))
-            .p(rems(1.0))
+        let qam_anim_seq = self.deck.qam_anim_seq;
+        let rows_list = div()
+            .id("deck-qam-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.deck.qam_scroll)
             .flex()
             .flex_col()
-            .gap(rems(0.65))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(rems(0.25))
-                    .pb(rems(0.15))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(rems(0.5))
-                            .child(icon("gauge").size(rems(1.2)).text_color(rgb(theme::ACCENT)))
-                            .child(
-                                div()
-                                    .text_size(rems(1.25))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme::TEXT_HI))
-                                    .child("Quick Access"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("deck-qam-close")
-                            .cursor_pointer()
-                            .child(glyph_badge(self.gamepad_family, Pad::B))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.deck.qam_open = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .gap(rems(0.4))
             .child(
                 row_box("deck-qam-airplane", airplane_focused)
                     .child(
@@ -1057,7 +597,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(rems(0.55))
-                            .child(icon("plane").size(rems(1.2)))
+                            .child(icon("plane").size(rems(1.15)))
                             .child("Airplane Mode"),
                     )
                     .child(theme::filament_switch(airplane_on, true))
@@ -1071,9 +611,8 @@ impl Launcher {
                         }
                         cx.background_executor()
                             .spawn(async move {
-                                let _ = raesir_backend::overlay::system::toggle_airplane_mode(
-                                    enabling,
-                                );
+                                let _ =
+                                    raesir_backend::overlay::system::toggle_airplane_mode(enabling);
                             })
                             .detach();
                         cx.notify();
@@ -1086,7 +625,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(rems(0.55))
-                            .child(icon("wifi-off").size(rems(1.2)))
+                            .child(icon("wifi-off").size(rems(1.15)))
                             .child("Offline Mode"),
                     )
                     .child(theme::filament_switch(offline_on, true))
@@ -1116,7 +655,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(rems(0.55))
-                            .child(icon("wifi").size(rems(1.2)))
+                            .child(icon("wifi").size(rems(1.15)))
                             .child("Wi-Fi"),
                     )
                     .child(theme::filament_switch(wifi_on, true))
@@ -1138,7 +677,7 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(rems(0.55))
-                            .child(icon("bluetooth").size(rems(1.2)))
+                            .child(icon("bluetooth").size(rems(1.15)))
                             .child("Bluetooth"),
                     )
                     .child(theme::filament_switch(bt_on, true))
@@ -1166,7 +705,7 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .gap(rems(0.55))
-                                    .child(icon("cloud").size(rems(1.2)).when(lan_on, |i| {
+                                    .child(icon("cloud").size(rems(1.15)).when(lan_on, |i| {
                                         i.text_color(rgb(0x8be0b0))
                                     }))
                                     .child("LAN Share"),
@@ -1194,7 +733,7 @@ impl Launcher {
                                 .flex()
                                 .items_center()
                                 .gap(rems(0.55))
-                                .child(icon("sun").size(rems(1.2)))
+                                .child(icon("sun").size(rems(1.15)))
                                 .child("Brightness"),
                         )
                         .child(
@@ -1223,7 +762,7 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .gap(rems(0.55))
-                                    .child(icon("zap").size(rems(1.2)))
+                                    .child(icon("zap").size(rems(1.15)))
                                     .child("FPS Limit"),
                             )
                             .child(
@@ -1244,7 +783,7 @@ impl Launcher {
                                     .flex()
                                     .items_center()
                                     .gap(rems(0.55))
-                                    .child(icon("gauge").size(rems(1.2)))
+                                    .child(icon("gauge").size(rems(1.15)))
                                     .child("MangoHud"),
                             )
                             .child(theme::filament_switch(mh_on, true))
@@ -1277,41 +816,88 @@ impl Launcher {
                 )
             })
             .child(
-                div()
-                    .mt_auto()
-                    .flex()
-                    .flex_col()
-                    .gap(rems(0.5))
+                row_box("deck-qam-replay", replay_focused)
                     .child(
-                        row_box("deck-qam-replay", replay_focused)
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.55))
+                            .child(icon("camera").size(rems(1.15)))
+                            .child("Save Replay"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.deck.qam_open = false;
+                        this.trigger_save_replay(cx);
+                    })),
+            )
+            .child(
+                row_box("deck-qam-shot", shot_focused)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.55))
+                            .child(icon("camera").size(rems(1.15)))
+                            .child("Screenshot"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.deck.qam_open = false;
+                        this.trigger_screenshot(cx);
+                    })),
+            );
+
+        let panel = theme::ink_panel()
+            .absolute()
+            .top(rems(4.1))
+            .bottom(rems(0.9))
+            .right(rems(1.0))
+            .w(rems(22.5))
+            .rounded(rems(1.35))
+            .p(rems(0.85))
+            .flex()
+            .flex_col()
+            .gap(rems(0.55))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(rems(0.2))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.5))
+                            .child(icon("gauge").size(rems(1.2)).text_color(rgb(theme::ACCENT)))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(0.55))
-                                    .child(icon("camera").size(rems(1.2)))
-                                    .child("Save Replay"),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.deck.qam_open = false;
-                                this.trigger_save_replay(cx);
-                            })),
+                                    .text_size(rems(1.25))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(theme::TEXT_HI))
+                                    .child("Quick Access"),
+                            ),
                     )
                     .child(
-                        row_box("deck-qam-shot", shot_focused)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(rems(0.55))
-                                    .child(icon("camera").size(rems(1.2)))
-                                    .child("Screenshot"),
-                            )
+                        div()
+                            .id("deck-qam-close")
+                            .cursor_pointer()
+                            .child(glyph_badge(self.gamepad_family, Pad::B))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.deck.qam_open = false;
-                                this.trigger_screenshot(cx);
+                                cx.notify();
                             })),
                     ),
+            )
+            .child(rows_list)
+            .with_animation(
+                ("deck-qam-in", qam_anim_seq),
+                Animation::new(millis(200)).with_easing(ease_out_quint()),
+                |panel, p| {
+                    panel
+                        .opacity(0.35 + 0.65 * p)
+                        .mr(rems(-(1.0 - p) * 14.0))
+                },
             );
 
         div()
@@ -1334,18 +920,19 @@ impl Launcher {
         let has_running = running.is_some();
         let focus = self.deck.menu_focus;
         let power_confirm = self.deck.power_confirm;
+        let menu_anim_seq = self.deck.menu_anim_seq;
 
         let panel = theme::ink_panel()
             .absolute()
-            .top(rems(4.3))
-            .bottom(rems(1.1))
-            .left(rems(1.1))
+            .top(rems(4.1))
+            .bottom(rems(0.9))
+            .left(rems(1.0))
             .w(rems(19.5))
-            .rounded(rems(1.5))
-            .p(rems(1.0))
+            .rounded(rems(1.35))
+            .p(rems(0.85))
             .flex()
             .flex_col()
-            .gap(rems(0.85))
+            .gap(rems(0.65))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when_some(running, |d, (game, _)| {
                 let stop_key = game.key.clone();
@@ -1354,6 +941,12 @@ impl Launcher {
                     div()
                         .id("deck-menu-running")
                         .rounded(rems(1.05))
+                        .border_2()
+                        .border_color(if active_focused {
+                            rgba(theme::FOCUS_RING)
+                        } else {
+                            rgba(0x00000000)
+                        })
                         .bg(if active_focused {
                             rgba(theme::FOCUSED)
                         } else {
@@ -1414,9 +1007,15 @@ impl Launcher {
                         let is_focused = focus == item_idx;
                         div()
                             .id(("deck-menu-nav", i))
-                            .rounded(rems(0.95))
-                            .px(rems(0.85))
-                            .py(rems(0.65))
+                            .rounded(rems(0.85))
+                            .border_2()
+                            .border_color(if is_focused {
+                                rgba(theme::FOCUS_RING)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .px(rems(0.8))
+                            .py(rems(0.5))
                             .flex()
                             .items_center()
                             .gap(rems(0.75))
@@ -1430,19 +1029,24 @@ impl Launcher {
                                 d.text_color(rgb(theme::TEXT_MID))
                                     .hover(|s| s.bg(rgba(0xffffff14)))
                             })
-                            .child(icon(ic).size(rems(1.3)))
+                            .child(icon(ic).size(rems(1.25)))
                             .child(label)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.deck.menu_open = false;
                                 match i {
-                                    0 => this.set_deck_shelf(DeckShelf::Home, cx),
-                                    1 => this.set_deck_shelf(DeckShelf::Library, cx),
-                                    2 => this.toggle_downloads(cx),
-                                    3 => this.toggle_friends(cx),
-                                    4 => this.open_statistics(cx),
-                                    5 => this.open_lan_share_modal(cx),
-                                    6 => {
+                                    0 => {
+                                        this.details = None;
+                                        this.mods = None;
+                                        cx.notify();
+                                    }
+                                    1 => this.toggle_downloads(cx),
+                                    2 => this.toggle_friends(cx),
+                                    3 => this.open_statistics(cx),
+                                    4 => this.open_lan_share_modal(cx),
+                                    5 => {
                                         this.menu = true;
+                                        this.refresh_steam_shader_settings(cx);
+                                        this.desktop_pad.enter_settings();
                                         cx.notify();
                                     }
                                     _ => {}
@@ -1525,6 +1129,12 @@ impl Launcher {
                             .id(("deck-power", i))
                             .h(rems(3.2))
                             .rounded(rems(0.95))
+                            .border_2()
+                            .border_color(if is_focused {
+                                rgba(theme::FOCUS_RING)
+                            } else {
+                                rgba(0x00000000)
+                            })
                             .bg(if is_focused {
                                 rgb(theme::TEXT_HI)
                             } else if danger {
@@ -1547,6 +1157,15 @@ impl Launcher {
                                 this.request_power_action(action, cx);
                             }))
                     })),
+            )
+            .with_animation(
+                ("deck-menu-in", menu_anim_seq),
+                Animation::new(millis(200)).with_easing(ease_out_quint()),
+                |panel, p| {
+                    panel
+                        .opacity(0.35 + 0.65 * p)
+                        .ml(rems(-(1.0 - p) * 14.0))
+                },
             );
 
         div()
@@ -1566,31 +1185,8 @@ impl Launcher {
     }
 }
 
-pub(crate) fn logo_rems(logo: &RenderImage, max_w: f32, max_h: f32) -> (f32, f32) {
-    let sz = logo.size(0);
-    let ratio = (sz.width.0 as f32 / sz.height.0.max(1) as f32).clamp(0.4, 8.);
-    let h = max_h.min(max_w / ratio);
-    (h * ratio, h)
-}
-
-pub(crate) fn store_badge_icon(store: &str) -> &'static str {
-    match store {
-        "steam" => "steam",
-        "epic" => "epic",
-        "epic_v2" => "epic_v2",
-        "gog" => "gog",
-        "ea" => "ea",
-        "ubisoft" => "ubisoft",
-        "xbox" => "xbox",
-        "wargaming" => "wargaming",
-        "sideload" => "sideload",
-        "emulated" => "emulated",
-        _ => "gamepad",
-    }
-}
-
 pub(crate) fn render_deck_topbar(
-    shelf: DeckShelf,
+    access: u8,
     family: GlyphFamily,
     status: &SystemStatus,
     downloads: Option<String>,
@@ -1608,32 +1204,33 @@ pub(crate) fn render_deck_topbar(
 
     let left_nav = pill()
         .h(rems(BAR_HEIGHT))
-        .px(rems(0.65))
-        .gap(rems(0.35))
-        .child(glyph_badge(family, Pad::LB).mr(rems(0.15)))
-        .children(DeckShelf::ALL.into_iter().map(|tab| {
-            let active = tab == shelf;
+        .px(rems(0.55))
+        .gap(rems(0.25))
+        .child(glyph_badge(family, Pad::LB).mr(rems(0.1)))
+        .children(CONSOLE_TABS.into_iter().map(|(tab_access, ic, _)| {
+            let active = tab_access == access;
             let o = nav_owner.clone();
             div()
-                .id(("deck-tab", tab as usize))
+                .id(("deck-tab", tab_access as usize))
                 .size(rems(2.3))
                 .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .when(active, |d| d.bg(rgba(0xffffff28)))
+                .when(active, |d| d.bg(rgba(0xffffff2c)))
                 .when(!active, |d| d.hover(|s| s.bg(rgba(0xffffff18))))
-                .child(icon(tab.icon_name()).size(rems(1.25)).text_color(if active {
+                .child(icon(ic).size(rems(1.25)).text_color(if active {
                     rgb(theme::TEXT_HI)
                 } else {
                     rgb(theme::TEXT_MID)
                 }))
                 .on_click(move |_, _, cx| {
-                    o.update(cx, |this, cx| this.set_deck_shelf(tab, cx)).ok();
+                    o.update(cx, |this, cx| this.set_console_access(tab_access, cx))
+                        .ok();
                 })
         }))
-        .child(glyph_badge(family, Pad::RB).ml(rems(0.15)));
+        .child(glyph_badge(family, Pad::RB).ml(rems(0.1)));
 
     let search_pill = pill()
         .id("deck-search-pill")
@@ -1647,45 +1244,40 @@ pub(crate) fn render_deck_topbar(
         .on_click(move |_, window, cx| {
             search_owner
                 .update(cx, |this, cx| {
-                    if this.deck.shelf == DeckShelf::Home {
-                        this.set_deck_shelf(DeckShelf::Library, cx);
-                    }
                     this.open_pad_search(window, cx);
                 })
                 .ok();
         });
 
-    let filter_pill = (shelf != DeckShelf::Home).then(|| {
-        pill()
-            .id("deck-filter-pill")
-            .h(rems(BAR_HEIGHT))
-            .px(rems(0.65))
-            .gap(rems(0.45))
-            .cursor_pointer()
-            .when(filters_open || has_active_filters, |d| {
-                d.bg(rgba(theme::SELECTED))
-            })
-            .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
-            .on_prepaint(move |paint, _, _| {
-                filters_bounds.set(paint.bounds);
-            })
-            .child(icon("filters").size(rems(1.2)).when(has_active_filters, |i| {
-                i.text_color(rgb(theme::ACCENT_HI))
-            }))
-            .child(glyph_badge(family, Pad::X))
-            .on_click(move |_, _, cx| {
-                filter_owner
-                    .update(cx, |this, cx| {
-                        this.toggle_filters(cx);
-                    })
-                    .ok();
-            })
-    });
+    let filter_pill = pill()
+        .id("deck-filter-pill")
+        .h(rems(BAR_HEIGHT))
+        .px(rems(0.65))
+        .gap(rems(0.45))
+        .cursor_pointer()
+        .when(filters_open || has_active_filters, |d| {
+            d.bg(rgba(theme::SELECTED))
+        })
+        .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
+        .on_prepaint(move |paint, _, _| {
+            filters_bounds.set(paint.bounds);
+        })
+        .child(icon("filters").size(rems(1.15)).when(has_active_filters, |i| {
+            i.text_color(rgb(theme::ACCENT_HI))
+        }))
+        .child(glyph_badge(family, Pad::X))
+        .on_click(move |_, _, cx| {
+            filter_owner
+                .update(cx, |this, cx| {
+                    this.toggle_filters(cx);
+                })
+                .ok();
+        });
 
     let sys_pill = pill()
         .h(rems(BAR_HEIGHT))
         .px(rems(0.65))
-        .gap(rems(0.65))
+        .gap(rems(0.6))
         .when_some(downloads, |d, label| {
             let o = dl_owner.clone();
             d.child(
@@ -1713,7 +1305,7 @@ pub(crate) fn render_deck_topbar(
                     .cursor_pointer()
                     .child(icon("bluetooth").size(rems(1.15)).text_color(rgb(0x8ec5ff)))
                     .on_click(move |_, _, cx| {
-                        o.update(cx, |this, cx| this.toggle_overlay_window(cx)).ok();
+                        o.update(cx, |this, cx| this.toggle_deck_qam(cx)).ok();
                     }),
             )
         })
@@ -1733,7 +1325,7 @@ pub(crate) fn render_deck_topbar(
                 .cursor_pointer()
                 .child(icon(net_icon).size(rems(1.2)).text_color(net_color))
                 .on_click(move |_, _, cx| {
-                    o.update(cx, |this, cx| this.toggle_overlay_window(cx)).ok();
+                    o.update(cx, |this, cx| this.toggle_deck_qam(cx)).ok();
                 })
         })
         .when_some(status.battery_percent, |d, pct| {
@@ -1767,7 +1359,7 @@ pub(crate) fn render_deck_topbar(
                     .child(icon(bat_icon).size(rems(1.25)).text_color(bat_color))
                     .child(format!("{pct}%"))
                     .on_click(move |_, _, cx| {
-                        o.update(cx, |this, cx| this.toggle_overlay_window(cx)).ok();
+                        o.update(cx, |this, cx| this.toggle_deck_qam(cx)).ok();
                     }),
             )
         })
@@ -1785,7 +1377,7 @@ pub(crate) fn render_deck_topbar(
                 .child(glyph_badge(family, Pad::Select))
                 .on_click(move |_, _, cx| {
                     qam_owner
-                        .update(cx, |this, cx| this.toggle_overlay_window(cx))
+                        .update(cx, |this, cx| this.toggle_deck_qam(cx))
                         .ok();
                 }),
         );
@@ -1805,6 +1397,9 @@ pub(crate) fn render_deck_topbar(
                     this.deck.menu_open = !this.deck.menu_open;
                     this.deck.menu_focus = 0;
                     this.deck.power_confirm = None;
+                    if this.deck.menu_open {
+                        this.deck.menu_anim_seq = this.deck.menu_anim_seq.wrapping_add(1);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -1817,16 +1412,16 @@ pub(crate) fn render_deck_topbar(
             div()
                 .flex()
                 .items_center()
-                .gap(rems(0.55))
+                .gap(rems(0.5))
                 .child(left_nav)
                 .child(search_pill)
-                .children(filter_pill),
+                .child(filter_pill),
         )
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(rems(0.55))
+                .gap(rems(0.5))
                 .child(sys_pill)
                 .child(menu_pill),
         )
@@ -1834,12 +1429,13 @@ pub(crate) fn render_deck_topbar(
 
 #[cfg(test)]
 mod tests {
-    use super::DeckShelf;
+    use super::step_access;
 
     #[test]
-    fn deck_shelf_steps_cyclically_in_both_directions() {
-        assert_eq!(DeckShelf::Home.step(1), DeckShelf::Library);
-        assert_eq!(DeckShelf::Home.step(-1), DeckShelf::Store);
-        assert_eq!(DeckShelf::Store.step(1), DeckShelf::Home);
+    fn console_tabs_step_cyclically_across_all_five_sections() {
+        assert_eq!(step_access(0, 1), 1);
+        assert_eq!(step_access(0, -1), 4);
+        assert_eq!(step_access(4, 1), 0);
+        assert_eq!(step_access(2, -1), 1);
     }
 }
