@@ -30,7 +30,7 @@ mpv = library("libmpv-2.dll", "mpv-2.dll")
 archive = library("archive.dll", "libarchive-13.dll")
 pending = [stage / "raesir.exe", mpv, archive]
 copied = set()
-packages = set()
+staged_dlls = []
 while pending:
     path = pending.pop()
     if path.name.lower() in copied:
@@ -38,8 +38,7 @@ while pending:
     copied.add(path.name.lower())
     if path.parent != stage:
         shutil.copyfile(path, stage / path.name)
-        unix_path = subprocess.check_output(["cygpath", "-u", str(path)], text=True).strip()
-        packages.add(subprocess.check_output(["pacman", "-Qqo", unix_path], text=True).strip())
+        staged_dlls.append(str(path))
     output = subprocess.check_output(["objdump", "-p", str(path)], text=True)
     for name in re.findall(r"DLL Name:\s*(\S+)", output):
         if name.lower() in dlls:
@@ -49,20 +48,33 @@ while pending:
         ).is_file():
             raise RuntimeError(f"Unresolved dependency of {path.name}: {name}")
 
+packages = set()
+if staged_dlls:
+    unix_paths = subprocess.check_output(["cygpath", "-u", *staged_dlls], text=True).splitlines()
+    packages.update(
+        line.strip()
+        for line in subprocess.check_output(["pacman", "-Qqo", *unix_paths], text=True).splitlines()
+        if line.strip()
+    )
+
 # The mod archive loader uses this platform-independent Windows filename.
 if archive.name.lower() != "archive.dll":
     shutil.copyfile(stage / archive.name, stage / "archive.dll")
 licenses = stage / "third-party"
-for package in sorted(packages):
-    listing = subprocess.check_output(["pacman", "-Ql", package], text=True)
+license_unix = []
+if packages:
+    listing = subprocess.check_output(["pacman", "-Ql", *sorted(packages)], text=True)
     for line in listing.splitlines():
         unix_path = line.split(" ", 1)[1]
         if "/share/licenses/" not in unix_path or unix_path.endswith("/"):
             continue
-        path = pathlib.Path(subprocess.check_output(["cygpath", "-w", unix_path], text=True).strip())
+        license_unix.append(unix_path)
+if license_unix:
+    win_paths = subprocess.check_output(["cygpath", "-w", *license_unix], text=True).splitlines()
+    for unix_path, win_path in zip(license_unix, win_paths):
         output = licenses / "runtime" / unix_path.split("/share/licenses/", 1)[1]
         output.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, output)
+        shutil.copyfile(pathlib.Path(win_path), output)
 subprocess.run(["python", "scripts/collect-licenses.py", str(licenses)], check=True)
 
 # Check both optional dlopen dependencies, and start the executable without a GUI.

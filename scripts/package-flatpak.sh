@@ -35,7 +35,17 @@ if [[ -n "${RAESIR_FLATPAK_STATE_DIR:-}" ]]; then
   vendor_dir="$state_dir/vendor"
   vendor_stamp="$state_dir/vendor.lock.sha256"
   vendor_config="$state_dir/vendor.config.toml"
-  lock_hash="$(sha256sum Cargo.lock | awk '{print $1}')"
+  lock_hash="$(python3 - <<'PY'
+import hashlib, pathlib, re
+text = pathlib.Path("Cargo.lock").read_text()
+stripped = re.sub(
+    r'(\[\[package\]\]\nname = "raesir(?:-backend)?"\nversion = ")[^"]+(")',
+    r'\1WORKSPACE\2',
+    text,
+)
+print(hashlib.sha256(stripped.encode()).hexdigest())
+PY
+)"
   if [[ ! -d "$vendor_dir" || ! -f "$vendor_config" || "$(cat "$vendor_stamp" 2>/dev/null || true)" != "$lock_hash" ]]; then
     rm -rf -- "$vendor_dir"
     cargo vendor --locked --versioned-dirs "$vendor_dir" > "$vendor_config"

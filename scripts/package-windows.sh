@@ -9,6 +9,9 @@ if [[ "${MSYSTEM:-}" != UCRT64 ]]; then
 fi
 export CARGO_INCREMENTAL=0
 export CARGO_PROFILE_RELEASE_STRIP=symbols
+if [[ -z "${RUSTFLAGS:-}" ]] && command -v ld.lld >/dev/null 2>&1; then
+  export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+fi
 cargo build --release --locked --package raesir --bin raesir
 python scripts/package-windows.py
 version="$(python -c 'import tomllib; print(tomllib.load(open("native/Cargo.toml", "rb"))["package"]["version"])')"
