@@ -4371,7 +4371,7 @@ impl Backend {
                 catalog: Vec::new(),
                 scanned_at: raesir_backend::util::unix_now(),
             });
-        raesir_backend::sideload::hydrate_catalog(&self.data, &mut report.catalog);
+        raesir_backend::sideload::hydrate_report(&self.data, &mut report);
         if self.fixture.is_none() {
             let _ = storage::write_json(&self.data.join("inventory.json"), &report);
         }

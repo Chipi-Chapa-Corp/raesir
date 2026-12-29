@@ -67,11 +67,10 @@ fn xdg_config_dir(home: &Path) -> PathBuf {
             .then(|| std::env::var_os("APPDATA").map(PathBuf::from))
             .flatten()
             .unwrap_or_else(|| home.join("AppData/Roaming"))
+    } else if is_host_home {
+        crate::ferestre::host_dir(home, "XDG_CONFIG_HOME", ".config")
     } else {
-        is_host_home
-            .then(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
-            .flatten()
-            .unwrap_or_else(|| home.join(".config"))
+        home.join(".config")
     }
 }
 
@@ -82,11 +81,10 @@ fn xdg_data_dir(home: &Path) -> PathBuf {
             .then(|| std::env::var_os("APPDATA").map(PathBuf::from))
             .flatten()
             .unwrap_or_else(|| home.join("AppData/Roaming"))
+    } else if is_host_home {
+        crate::ferestre::host_dir(home, "XDG_DATA_HOME", ".local/share")
     } else {
-        is_host_home
-            .then(|| std::env::var_os("XDG_DATA_HOME").map(PathBuf::from))
-            .flatten()
-            .unwrap_or_else(|| home.join(".local/share"))
+        home.join(".local/share")
     }
 }
 
@@ -145,7 +143,7 @@ pub fn cemu_data_dir(home: &Path) -> PathBuf {
 }
 
 pub fn eden_config_dir(home: &Path) -> PathBuf {
-    for candidate in eden_config_candidates(home) {
+    for candidate in eden_config_candidates(home, None) {
         if candidate.join("qt-config.ini").is_file() {
             return candidate;
         }
@@ -153,44 +151,174 @@ pub fn eden_config_dir(home: &Path) -> PathBuf {
     xdg_config_dir(home).join("eden")
 }
 
-fn cemu_config_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
+fn detected_exe_dir(detected: &[super::detect::DetectedEmulator], def_id: &str) -> Option<PathBuf> {
+    let emu = detected.iter().find(|d| d.definition_id == def_id)?;
+    if emu.launch_kind != LaunchKind::Native {
+        return None;
+    }
+    let exe = Path::new(&emu.executable);
+    exe.parent().filter(|p| p.is_dir()).map(Path::to_path_buf)
+}
+
+fn cemu_config_candidates(home: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
         xdg_config_dir(home).join("Cemu"),
         home.join(".var/app/info.cemu.Cemu/config/Cemu"),
-    ]
+    ];
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.join("portable"));
+        dirs.push(dir.to_path_buf());
+    }
+    dirs
 }
 
-fn cemu_data_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
+fn cemu_data_candidates(home: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
         xdg_data_dir(home).join("Cemu"),
         home.join(".var/app/info.cemu.Cemu/data/Cemu"),
-    ]
+    ];
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.join("portable"));
+        dirs.push(dir.to_path_buf());
+    }
+    dirs
 }
 
-fn eden_config_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
+fn eden_config_candidates(home: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
         xdg_config_dir(home).join("eden"),
         home.join(".var/app/dev.eden_emu.eden/config/eden"),
         home.join(".var/app/dev.eden_emu.eden/config/eden/config"),
         home.join(".var/app/org.eden_emu.eden/config/eden"),
         home.join(".var/app/org.eden_emu.eden/config/eden/config"),
-    ]
+    ];
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.join("user/config"));
+    }
+    dirs
 }
 
-fn eden_keys_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
+fn eden_keys_candidates(home: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
         xdg_data_dir(home).join("eden/keys"),
         home.join(".var/app/dev.eden_emu.eden/data/eden/keys"),
         home.join(".var/app/org.eden_emu.eden/data/eden/keys"),
-    ]
+    ];
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.join("user/keys"));
+    }
+    dirs
 }
 
-fn eden_firmware_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
+fn eden_firmware_candidates(home: &Path, exe_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
         xdg_data_dir(home).join("eden/nand/system/Contents/registered"),
         home.join(".var/app/dev.eden_emu.eden/data/eden/nand/system/Contents/registered"),
         home.join(".var/app/org.eden_emu.eden/data/eden/nand/system/Contents/registered"),
-    ]
+    ];
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.join("user/nand/system/Contents/registered"));
+    }
+    for cfg_dir in eden_config_candidates(home, exe_dir) {
+        if let Ok(ini) = fs::read_to_string(cfg_dir.join("qt-config.ini"))
+            && let Some(nand) = parse_eden_nand_dir(&ini, home)
+        {
+            dirs.push(nand.join("system/Contents/registered"));
+        }
+    }
+    dirs
+}
+
+fn expand_tilde(path: &str, home: &Path) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn parse_eden_nand_dir(ini: &str, home: &Path) -> Option<PathBuf> {
+    let mut in_storage = false;
+    for raw in ini.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            in_storage = line.eq_ignore_ascii_case("[Data Storage]");
+            continue;
+        }
+        if !in_storage {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("nand_directory") {
+            let trimmed = val.trim().trim_matches('"');
+            if !trimmed.is_empty() {
+                return Some(expand_tilde(trimmed, home));
+            }
+        }
+    }
+    None
+}
+
+fn dir_has_prod_keys(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.eq_ignore_ascii_case("prod.keys"))
+            && entry.path().is_file()
+    })
+}
+
+fn eden_ini_has_controller(ini: &str) -> bool {
+    let mut connected_disabled = false;
+    let mut has_binding = false;
+    for raw in ini.lines() {
+        let line = raw.trim();
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim().trim_matches('"');
+        if key == "player_0_connected" && val.eq_ignore_ascii_case("false") {
+            connected_disabled = true;
+        }
+        if matches!(key, "player_0_lstick" | "player_0_button_a")
+            && !val.is_empty()
+            && !val.eq_ignore_ascii_case("[empty]")
+        {
+            has_binding = true;
+        }
+    }
+    !connected_disabled && has_binding
+}
+
+fn cemu_dir_has_controller(cfg_dir: &Path) -> bool {
+    let profiles = cfg_dir.join("controllerProfiles");
+    let Ok(entries) = fs::read_dir(&profiles) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            && fs::read_to_string(&path)
+                .ok()
+                .is_some_and(|xml| xml.contains("<controller>") && xml.contains("<mappings>"))
+    })
+}
+
+fn cemu_settings_audio_ready(xml: &str) -> bool {
+    let empty_device = xml.contains("<TVDevice></TVDevice>") || xml.contains("<TVDevice/>");
+    if empty_device {
+        return false;
+    }
+    xml.contains("<TVDevice>") || xml.contains("<api>1</api>") || xml.contains("<api>2</api>")
 }
 
 pub(crate) fn parse_cemu_settings_paths(xml: &str) -> (Vec<PathBuf>, Option<PathBuf>) {
@@ -215,7 +343,7 @@ pub(crate) fn parse_cemu_settings_paths(xml: &str) -> (Vec<PathBuf>, Option<Path
     (game_paths, mlc_path)
 }
 
-pub(crate) fn parse_eden_game_dirs(ini: &str) -> Vec<PathBuf> {
+pub(crate) fn parse_eden_game_dirs(ini: &str, home: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut in_ui = false;
     for raw in ini.lines() {
@@ -230,15 +358,15 @@ pub(crate) fn parse_eden_game_dirs(ini: &str) -> Vec<PathBuf> {
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
-        let key = key.trim();
-        if key.starts_with("Paths\\gamedirs\\") && key.ends_with("\\path") {
+        let norm_key = key.trim().replace("%5C", "\\").replace("%5c", "\\").replace('/', "\\");
+        if norm_key.starts_with("Paths\\gamedirs\\") && norm_key.ends_with("\\path") {
             let trimmed = val.trim().trim_matches('"');
             if trimmed.is_empty()
                 || matches!(trimmed, "SDMC" | "NAND" | "USER" | "sdmc" | "nand" | "user")
             {
                 continue;
             }
-            dirs.push(PathBuf::from(trimmed));
+            dirs.push(expand_tilde(trimmed, home));
         }
     }
     dirs
@@ -322,13 +450,16 @@ pub(crate) fn auto_discovered_rom_folders_in(
     };
 
     for emu in detected {
+        let exe_dir = (emu.launch_kind == LaunchKind::Native)
+            .then(|| Path::new(&emu.executable).parent().filter(|p| p.is_dir()))
+            .flatten();
         match emu.definition_id.as_str() {
             "cemu" => {
-                let mut mlc_dirs: Vec<PathBuf> = cemu_data_candidates(home)
+                let mut mlc_dirs: Vec<PathBuf> = cemu_data_candidates(home, exe_dir)
                     .into_iter()
                     .map(|d| d.join("mlc01"))
                     .collect();
-                for cfg_dir in cemu_config_candidates(home) {
+                for cfg_dir in cemu_config_candidates(home, exe_dir) {
                     if let Ok(xml) = fs::read_to_string(cfg_dir.join("settings.xml")) {
                         let (paths, custom_mlc) = parse_cemu_settings_paths(&xml);
                         for p in paths {
@@ -350,9 +481,9 @@ pub(crate) fn auto_discovered_rom_folders_in(
             }
             "eden" | "ryubing" | "kenji_nx" => {
                 if emu.definition_id == "eden" {
-                    for cfg_dir in eden_config_candidates(home) {
+                    for cfg_dir in eden_config_candidates(home, exe_dir) {
                         if let Ok(ini) = fs::read_to_string(cfg_dir.join("qt-config.ini")) {
-                            for p in parse_eden_game_dirs(&ini) {
+                            for p in parse_eden_game_dirs(&ini, home) {
                                 push_dir(emu, p);
                             }
                         }
@@ -400,8 +531,12 @@ pub(crate) fn inspect_setup_in(
         .filter(|f| f.emulator_id == def_id)
         .cloned()
         .collect();
+    let detected = if home.is_some() {
+        detect_emulators_with_data(&SystemEnv, Some(data_dir))
+    } else {
+        Vec::new()
+    };
     if let Some(home) = home {
-        let detected = detect_emulators_with_data(&SystemEnv, Some(data_dir));
         for auto in auto_discovered_rom_folders_in(home, &detected) {
             if auto.emulator_id == def_id
                 && !folders.iter().any(|existing| existing.directory == auto.directory)
@@ -439,15 +574,17 @@ pub(crate) fn inspect_setup_in(
         return status;
     };
 
+    let exe_dir = detected_exe_dir(&detected, def_id);
+
     if is_switch_emulator(def_id) {
         if def_id == "eden" {
             status.keys_installed = Some(
-                eden_keys_candidates(home)
+                eden_keys_candidates(home, exe_dir.as_deref())
                     .into_iter()
-                    .any(|dir| dir.join("prod.keys").is_file()),
+                    .any(|dir| dir_has_prod_keys(&dir)),
             );
             status.firmware_installed = Some(
-                eden_firmware_candidates(home)
+                eden_firmware_candidates(home, exe_dir.as_deref())
                     .into_iter()
                     .any(|dir| dir_has_nca_files(&dir)),
             );
@@ -457,7 +594,7 @@ pub(crate) fn inspect_setup_in(
                 .find(|(id, _)| *id == def_id)
                 .map(|(_, p)| p);
             status.keys_installed = Some(
-                key_dir.is_some_and(|dir| dir.join("prod.keys").is_file()),
+                key_dir.is_some_and(|dir| dir_has_prod_keys(&dir)),
             );
             let fw_dir = switch_firmware_dirs(home)
                 .into_iter()
@@ -466,25 +603,24 @@ pub(crate) fn inspect_setup_in(
             status.firmware_installed = Some(fw_dir.is_some_and(|dir| dir_has_nca_files(&dir)));
         }
         if def_id == "eden" {
-            let ini = eden_config_dir(home).join("qt-config.ini");
-            let ready = fs::read_to_string(&ini).ok().is_some_and(|text| {
-                text.contains("player_0_connected=true") && text.contains("player_0_lstick=")
-            });
+            let ready = eden_config_candidates(home, exe_dir.as_deref())
+                .into_iter()
+                .any(|dir| {
+                    fs::read_to_string(dir.join("qt-config.ini"))
+                        .ok()
+                        .is_some_and(|text| eden_ini_has_controller(&text))
+                });
             status.controller_ready = Some(ready);
         }
     } else if def_id == "cemu" {
-        let cfg = cemu_config_dir(home);
-        let settings = fs::read_to_string(cfg.join("settings.xml")).ok();
-        let audio_ok = settings.as_deref().is_some_and(|xml| {
-            xml.contains("<TVDevice>")
-                && !xml.contains("<TVDevice></TVDevice>")
-                && !xml.contains("<TVDevice/>")
+        let cfg_dirs = cemu_config_candidates(home, exe_dir.as_deref());
+        let audio_ok = cfg_dirs.iter().any(|cfg| {
+            fs::read_to_string(cfg.join("settings.xml"))
+                .ok()
+                .is_some_and(|xml| cemu_settings_audio_ready(&xml))
         });
         status.audio_ready = Some(audio_ok);
-        let ctrl_xml = fs::read_to_string(cfg.join("controllerProfiles/controller0.xml")).ok();
-        let ctrl_ok = ctrl_xml.as_deref().is_some_and(|xml| {
-            xml.matches("<controller>").count() == 1 && xml.contains("<mappings>")
-        });
+        let ctrl_ok = cfg_dirs.iter().any(|cfg| cemu_dir_has_controller(cfg));
         status.controller_ready = Some(ctrl_ok);
     }
 
@@ -1718,5 +1854,65 @@ mod tests {
                 "The Legend of Zelda: Breath of the Wild",
             ]
         );
+    }
+
+    #[test]
+    fn detects_eden_gui_defaults_custom_nand_and_cemu_named_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let data = home.join("raesir-data");
+
+        let custom_nand = home.join("custom-nand");
+        fs::create_dir_all(custom_nand.join("system/Contents/registered")).unwrap();
+        fs::write(
+            custom_nand.join("system/Contents/registered/00000001.nca"),
+            b"nca",
+        )
+        .unwrap();
+
+        let eden_keys = home.join(".local/share/eden/keys");
+        fs::create_dir_all(&eden_keys).unwrap();
+        fs::write(eden_keys.join("prod.keys"), b"key=1\n").unwrap();
+
+        let eden_cfg = home.join(".config/eden");
+        fs::create_dir_all(&eden_cfg).unwrap();
+        fs::write(
+            eden_cfg.join("qt-config.ini"),
+            format!(
+                "[Data Storage]\nnand_directory={}\n[Controls]\nplayer_0_connected\\default=true\nplayer_0_lstick=\"engine:sdl,port:0\"\n[UI]\nPaths%5Cgamedirs%5C1%5Cpath=~/switch-roms\n",
+                custom_nand.display()
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            parse_eden_game_dirs(
+                &fs::read_to_string(eden_cfg.join("qt-config.ini")).unwrap(),
+                home
+            ),
+            vec![home.join("switch-roms")]
+        );
+        assert!(eden_ini_has_controller(
+            &fs::read_to_string(eden_cfg.join("qt-config.ini")).unwrap()
+        ));
+        assert!(eden_firmware_candidates(home, None).iter().any(|d| dir_has_nca_files(d)));
+        assert!(eden_keys_candidates(home, None).iter().any(|d| dir_has_prod_keys(d)));
+
+        let cemu_cfg = home.join(".config/Cemu");
+        fs::create_dir_all(cemu_cfg.join("controllerProfiles")).unwrap();
+        fs::write(
+            cemu_cfg.join("settings.xml"),
+            "<content><Audio><api>1</api></Audio></content>",
+        )
+        .unwrap();
+        fs::write(
+            cemu_cfg.join("controllerProfiles/MyDeck.xml"),
+            "<emulated_controller><controller><mappings></mappings></controller></emulated_controller>",
+        )
+        .unwrap();
+
+        let cemu_status = inspect_setup_in(&data, Some(home), "cemu", true);
+        assert_eq!(cemu_status.audio_ready, Some(true));
+        assert_eq!(cemu_status.controller_ready, Some(true));
     }
 }

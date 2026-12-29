@@ -1,10 +1,12 @@
 use super::read_text;
 use crate::{
-    model::{ActionTarget, LibraryGame, Report, SteamPlayHistory},
-    platform, vdf,
+    catalog,
+    emulation::steam_sync::{SteamShortcut, parse_shortcuts_vdf},
+    model::{ActionTarget, GameAction, Installation, LibraryGame, Os, Report, SteamPlayHistory},
+    platform, util, vdf,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -295,9 +297,235 @@ fn parse_compatdata_shortcut(path: &str) -> Option<u32> {
     (id >= 0x8000_0000).then_some(id)
 }
 
+pub fn non_steam_shortcut_games(report: &Report, removed: &[String]) -> Vec<LibraryGame> {
+    if report.libraries.is_empty() && report.owned_account.is_none() {
+        return Vec::new();
+    }
+    let configs: Vec<PathBuf> = account_configs(report)
+        .into_iter()
+        .map(|(_, config)| config)
+        .collect();
+    let playtimes = shortcut_playtimes(report);
+    non_steam_shortcut_games_from_configs(&configs, &report.catalog, &playtimes, report.host_os, removed)
+}
+
+fn non_steam_shortcut_games_from_configs(
+    configs: &[PathBuf],
+    existing_catalog: &[LibraryGame],
+    playtimes: &HashMap<u32, ShortcutPlaytime>,
+    host_os: Os,
+    removed: &[String],
+) -> Vec<LibraryGame> {
+    let mut existing_titles: HashSet<String> = existing_catalog
+        .iter()
+        .map(|g| catalog::title_key(&g.title))
+        .filter(|k| !k.is_empty())
+        .collect();
+    let mut seen_appids: HashSet<u32> = existing_catalog
+        .iter()
+        .filter_map(steam_shortcut_appid)
+        .collect();
+    let os = if host_os == Os::Unknown {
+        Os::host()
+    } else {
+        host_os
+    };
+    let now = util::unix_now();
+    let mut out = Vec::new();
+
+    for config in configs {
+        let Ok(bytes) = fs::read(config.join("shortcuts.vdf")) else {
+            continue;
+        };
+        let Ok(shortcuts) = parse_shortcuts_vdf(&bytes) else {
+            continue;
+        };
+        for shortcut in shortcuts {
+            if shortcut.is_hidden != 0 || is_raesir_shortcut(&shortcut) {
+                continue;
+            }
+            let title = shortcut.app_name.trim();
+            if title.is_empty() {
+                continue;
+            }
+            let id = format!("steam-shortcut-{}", shortcut.appid);
+            if removed.iter().any(|r| r == &id) {
+                continue;
+            }
+            let title_key = catalog::title_key(title);
+            if !seen_appids.insert(shortcut.appid)
+                || (!title_key.is_empty() && !existing_titles.insert(title_key))
+            {
+                continue;
+            }
+            let install_path = shortcut_install_path(&shortcut);
+            let install = Installation {
+                library: "steam-shortcuts".into(),
+                path: install_path,
+                os,
+                state: "installed".into(),
+                last_seen: now,
+            };
+            let mut item = catalog::entry("sideload", &id, title, vec![install], "steam-shortcut");
+            item.in_library = true;
+            item.client = "Steam (Non-Steam)".into();
+            let rungameid = (u64::from(shortcut.appid) << 32) | 0x0200_0000;
+            item.launch = Some(GameAction {
+                client: "Steam".into(),
+                target: ActionTarget::Url {
+                    url: format!("steam://rungameid/{rungameid}"),
+                },
+                note: None,
+            });
+            item.cover = shortcut_grid_cover(config, &shortcut);
+            let pt = playtimes.get(&shortcut.appid).copied().unwrap_or_default();
+            let last_played = pt
+                .last_played
+                .max((shortcut.last_play_time > 0).then_some(u64::from(shortcut.last_play_time)));
+            let minutes_played = (pt.playtime_seconds > 0).then_some(pt.playtime_seconds / 60);
+            if last_played.is_some() || minutes_played.is_some() {
+                item.steam_play_history = Some(SteamPlayHistory {
+                    last_played,
+                    minutes_played,
+                });
+            }
+            out.push(item);
+        }
+    }
+    out
+}
+
+fn is_raesir_shortcut(shortcut: &SteamShortcut) -> bool {
+    if shortcut.tags.iter().any(|t| t.eq_ignore_ascii_case("raesir")) {
+        return true;
+    }
+    let fields = [
+        shortcut.app_name.as_str(),
+        shortcut.exe.as_str(),
+        shortcut.launch_options.as_str(),
+        shortcut.flatpak_app_id.as_str(),
+    ];
+    fields.iter().any(|f| {
+        let lower = f.to_ascii_lowercase();
+        lower.contains("com.chipichapa.raesir")
+            || lower.contains("raesir://")
+            || lower.trim_matches('"') == "raesir"
+            || lower.ends_with("/raesir")
+            || lower.ends_with("/raesir\"")
+            || lower.ends_with("\\raesir.exe")
+            || lower.ends_with("\\raesir.exe\"")
+    })
+}
+
+fn shortcut_install_path(shortcut: &SteamShortcut) -> String {
+    let start = shortcut.start_dir.trim().trim_matches('"');
+    if !start.is_empty() {
+        return start.to_owned();
+    }
+    let exe = shortcut.exe.trim().trim_matches('"');
+    if !exe.is_empty() {
+        return Path::new(exe)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| exe.to_owned());
+    }
+    String::new()
+}
+
+fn shortcut_grid_cover(config: &Path, shortcut: &SteamShortcut) -> Option<String> {
+    let grid = config.join("grid");
+    let appid = shortcut.appid;
+    for suffix in ["p", ""] {
+        for ext in ["png", "jpg", "jpeg", "webp"] {
+            let candidate = grid.join(format!("{appid}{suffix}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let icon = shortcut.icon.trim().trim_matches('"');
+    if !icon.is_empty() {
+        let path = Path::new(icon);
+        let is_image = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp"));
+        if is_image && path.is_file() {
+            return Some(icon.to_owned());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::emulation::steam_sync::serialize_shortcuts_vdf;
+
+    #[test]
+    fn non_steam_shortcut_games_imports_real_shortcuts_and_skips_raesir_and_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        fs::create_dir_all(config.join("grid")).unwrap();
+
+        let game1 = SteamShortcut::new(
+            "Hollow Knight Silksong".into(),
+            "\"/home/deck/Games/Silksong/Silksong.exe\"".into(),
+            "\"/home/deck/Games/Silksong\"".into(),
+            String::new(),
+            vec![],
+        );
+        let mut hidden = SteamShortcut::new(
+            "Hidden Tool".into(),
+            "\"/usr/bin/tool\"".into(),
+            String::new(),
+            String::new(),
+            vec![],
+        );
+        hidden.is_hidden = 1;
+        let raesir_self = SteamShortcut::new(
+            "Raesir".into(),
+            "\"/usr/bin/flatpak\"".into(),
+            String::new(),
+            "run com.chipichapa.raesir".into(),
+            vec![],
+        );
+        let synced = SteamShortcut::new(
+            "Mario Kart 8".into(),
+            "\"/usr/bin/cemu\"".into(),
+            String::new(),
+            String::new(),
+            vec!["Raesir".into()],
+        );
+        let existing_dup = SteamShortcut::new(
+            "Existing Epic Game".into(),
+            "\"/home/deck/Games/Epic/game.exe\"".into(),
+            String::new(),
+            String::new(),
+            vec![],
+        );
+
+        let cover_path = config.join("grid").join(format!("{}p.png", game1.appid));
+        fs::write(&cover_path, b"png").unwrap();
+
+        let vdf_bytes = serialize_shortcuts_vdf(&[game1.clone(), hidden, raesir_self, synced, existing_dup]);
+        fs::write(config.join("shortcuts.vdf"), vdf_bytes).unwrap();
+
+        let existing = vec![catalog::entry("epic", "1", "Existing Epic Game", vec![], "epic")];
+        let imported = non_steam_shortcut_games_from_configs(
+            &[config],
+            &existing,
+            &HashMap::new(),
+            Os::Linux,
+            &[],
+        );
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].title, "Hollow Knight Silksong");
+        assert!(imported[0].in_library);
+        assert_eq!(imported[0].cover.as_deref(), Some(cover_path.to_string_lossy().as_ref()));
+        assert_eq!(steam_shortcut_appid(&imported[0]), Some(game1.appid));
+    }
 
     #[test]
     fn parses_signed_non_steam_shortcut_ids() {

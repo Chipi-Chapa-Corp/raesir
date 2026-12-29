@@ -43,10 +43,15 @@ pub fn default_config_paths(env: &dyn DetectEnv) -> Vec<PathBuf> {
         paths.push(appdata.join("steam-rom-manager/userData/userConfigurations.json"));
         return paths;
     }
-    let config = env
-        .env_var("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".config"));
+    let config = if Path::new("/.flatpak-info").is_file() {
+        env.env_var("HOST_XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+    } else {
+        env.env_var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"))
+    };
     paths.push(config.join("steam-rom-manager/userData/userConfigurations.json"));
     paths.push(
         home.join(".var/app/com.steamgriddb.steam-rom-manager/config/steam-rom-manager/userData/userConfigurations.json"),

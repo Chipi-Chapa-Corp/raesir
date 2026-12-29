@@ -268,9 +268,16 @@ pub fn remove_rom_folder(data_dir: &Path, folder_id: &str) -> Result<bool, Strin
 pub fn remove_entry(data_dir: &Path, key: &str) -> Result<bool, String> {
     let mut store = load(data_dir);
     let changed = if let Some(id) = key.strip_prefix("sideload:") {
-        let before = store.games.len();
-        store.games.retain(|g| g.id != id);
-        store.games.len() != before
+        if id.starts_with("steam-shortcut-") {
+            if !store.removed_roms.iter().any(|removed| removed == id) {
+                store.removed_roms.push(id.to_owned());
+            }
+            true
+        } else {
+            let before = store.games.len();
+            store.games.retain(|g| g.id != id);
+            store.games.len() != before
+        }
     } else if let Some(rom_id) = key.strip_prefix("emulated:") {
         if !store.removed_roms.iter().any(|id| id == rom_id) {
             store.removed_roms.push(rom_id.to_owned());
@@ -470,6 +477,17 @@ pub fn hydrate_catalog(data_dir: &Path, catalog_games: &mut Vec<LibraryGame>) {
     catalog_games.sort_by_cached_key(|g| (g.title.to_lowercase(), g.key.clone()));
 }
 
+pub fn hydrate_report(data_dir: &Path, report: &mut crate::model::Report) {
+    hydrate_catalog(data_dir, &mut report.catalog);
+    let store = load(data_dir);
+    for shortcut in crate::steam::userdata::non_steam_shortcut_games(report, &store.removed_roms) {
+        catalog::merge(&mut report.catalog, shortcut);
+    }
+    report
+        .catalog
+        .sort_by_cached_key(|g| (g.title.to_lowercase(), g.key.clone()));
+}
+
 pub fn emulated_platform_hint(game: &LibraryGame) -> Option<&str> {
     if game.store != "emulated" {
         return None;
@@ -582,6 +600,28 @@ fn is_unix_executable(_path: &Path) -> bool {
     false
 }
 
+fn wrap_host_command(
+    program: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+) -> (String, Vec<String>, Option<String>) {
+    if cfg!(target_os = "linux")
+        && Path::new("/.flatpak-info").is_file()
+        && !program.starts_with("/app/")
+        && program != "flatpak-spawn"
+    {
+        let mut spawn_args = vec!["--host".to_owned()];
+        if let Some(dir) = &cwd {
+            spawn_args.push(format!("--directory={dir}"));
+        }
+        spawn_args.push(program);
+        spawn_args.extend(args);
+        ("flatpak-spawn".to_owned(), spawn_args, None)
+    } else {
+        (program, args, cwd)
+    }
+}
+
 fn sideload_launch_action(game: &SideloadGame) -> Option<GameAction> {
     if game.os != Os::host() && game.os != Os::Unknown {
         return None;
@@ -627,6 +667,8 @@ fn sideload_launch_action(game: &SideloadGame) -> Option<GameAction> {
     } else {
         (executable.to_string_lossy().into_owned(), extra_args)
     };
+
+    let (program, args, cwd) = wrap_host_command(program, args, cwd);
 
     Some(GameAction {
         client: "Sideloaded".into(),
@@ -722,7 +764,7 @@ fn emulated_launch_action(
                 .parent()
                 .filter(|p| p.is_dir())
                 .map(|p| p.to_string_lossy().into_owned());
-            (exe, expanded, cwd)
+            wrap_host_command(exe, expanded, cwd)
         }
     };
 

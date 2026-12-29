@@ -67,7 +67,7 @@ pub fn cached(dir: &Path) -> Option<Report> {
     crate::adapters::hydrate_game_pass(&mut report.catalog);
     crate::xbox_store::load(dir, report.host_os, &mut report.catalog);
     crate::game_pass::load(dir, &mut report);
-    crate::sideload::hydrate_catalog(dir, &mut report.catalog);
+    crate::sideload::hydrate_report(dir, &mut report);
     report.catalog.retain(crate::catalog::visible);
     crate::catalog::hydrate_os(&mut report);
     crate::catalog::hydrate_install_actions(&mut report);
@@ -154,7 +154,7 @@ pub fn scan_and_save(dir: &Path, options: &ScanOptions) -> Report {
     let mut report = inventory::scan(&options, &owned, &online, previous.as_ref());
     crate::xbox_store::refresh(dir, &mut report);
     crate::game_pass::load(dir, &mut report);
-    crate::sideload::hydrate_catalog(dir, &mut report.catalog);
+    crate::sideload::hydrate_report(dir, &mut report);
     report.warnings.extend(warnings);
     if let Err(e) = write_json(&dir.join("inventory.json"), &report) {
         report.warnings.push(e);
