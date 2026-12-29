@@ -1250,6 +1250,7 @@ impl Launcher {
                             mods.update(cx, |m, cx| m.set_profile_name(&text, cx));
                         }
                     }
+                    OskTarget::WifiPassword { .. } => {}
                 }
                 cx.notify();
             }
@@ -1277,6 +1278,9 @@ impl Launcher {
                             });
                         }
                     }
+                    OskTarget::WifiPassword { ssid } => {
+                        self.connect_wifi_network(ssid, Some(text), cx);
+                    }
                 }
                 window.focus(&self.focus, cx);
                 cx.notify();
@@ -1301,6 +1305,7 @@ impl Launcher {
                             mods.update(cx, |m, cx| m.set_profile_name(&target.1, cx));
                         }
                     }
+                    OskTarget::WifiPassword { .. } => {}
                 }
                 window.focus(&self.focus, cx);
                 cx.notify();
@@ -1426,6 +1431,9 @@ impl Launcher {
                             }
                             console::osk::OskTarget::LibrarySearch => {
                                 ("Search library", self.query.clone())
+                            }
+                            console::osk::OskTarget::WifiPassword { .. } => {
+                                ("Wi-Fi password", String::new())
                             }
                         };
                         self.open_osk(title, target, &initial, cx);

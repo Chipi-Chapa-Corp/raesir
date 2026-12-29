@@ -34,6 +34,10 @@ export RAESIR_CONSOLE=1
 export XDG_CURRENT_DESKTOP=gamescope
 export SDL_VIDEODRIVER=wayland
 
+if command -v steam >/dev/null 2>&1 && ! pgrep -x steam >/dev/null 2>&1; then
+    steam -silent -nochatui -nofriendsui >/dev/null 2>&1 &
+fi
+
 if command -v gamescope >/dev/null 2>&1; then
     exec gamescope -W 1280 -H 800 -f -- ${raesir_cmd}
 fi

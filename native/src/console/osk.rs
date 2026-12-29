@@ -156,6 +156,7 @@ pub enum OskTarget {
     LibrarySearch,
     ModSearch,
     ModProfileName,
+    WifiPassword { ssid: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

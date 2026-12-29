@@ -1,13 +1,15 @@
 use crate::{
     Launcher,
-    console::{feedback::UiSound, glyphs::glyph_badge},
+    console::{feedback::UiSound, glyphs::glyph_badge, osk::OskTarget},
     gamepad::{GlyphFamily, HapticCue, Pad},
     header::{BAR_HEIGHT, pill},
     icons::icon,
     theme,
 };
 use gpui::{prelude::*, *};
-use raesir_backend::overlay::system::{NetworkStatus, PowerAction, SystemStatus, run_power_action};
+use raesir_backend::overlay::system::{
+    BluetoothDevice, NetworkStatus, PowerAction, SystemStatus, WifiNetwork, run_power_action,
+};
 
 pub const CONSOLE_TABS: [(u8, &str, &str); 5] = [
     (0, "all", "All"),
@@ -16,6 +18,14 @@ pub const CONSOLE_TABS: [(u8, &str, &str); 5] = [
     (3, "shopping-cart-symbolic", "Store"),
     (4, "tag-add-symbolic", "Discounts"),
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum QamPage {
+    #[default]
+    Main,
+    Wifi,
+    Bluetooth,
+}
 
 #[derive(Default)]
 pub struct DeckState {
@@ -27,11 +37,19 @@ pub struct DeckState {
     pub menu_focus: usize,
     pub menu_scroll: ScrollHandle,
     pub qam_open: bool,
+    pub qam_page: QamPage,
     pub qam_focus: usize,
     pub qam_scroll: ScrollHandle,
     pub qam_fps_index: usize,
     pub qam_mangohud_hidden: bool,
     pub qam_audio: Option<raesir_backend::overlay::audio::AudioState>,
+    pub qam_wifi_networks: Vec<WifiNetwork>,
+    pub qam_wifi_busy: bool,
+    pub qam_wifi_status: Option<String>,
+    pub qam_bt_devices: Vec<BluetoothDevice>,
+    pub qam_bt_busy: bool,
+    pub qam_bt_status: Option<String>,
+    pub steam_autostarted: bool,
     pub power_confirm: Option<PowerAction>,
     pub system_status: SystemStatus,
     pub status_task: Option<Task<()>>,
@@ -60,6 +78,18 @@ pub fn step_access(current: u8, delta: isize) -> u8 {
 
 impl Launcher {
     pub(crate) fn start_deck_status_polling(&mut self, cx: &mut Context<Self>) {
+        if !self.deck.steam_autostarted
+            && self.console_mode
+            && std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none()
+        {
+            self.deck.steam_autostarted = true;
+            let backend = self.backend.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = backend.social_start_steam();
+                })
+                .detach();
+        }
         if self.deck.status_task.is_some() {
             return;
         }
@@ -268,6 +298,7 @@ impl Launcher {
         self.deck.qam_open = !self.deck.qam_open;
         if self.deck.qam_open {
             self.deck.menu_open = false;
+            self.deck.qam_page = QamPage::Main;
             self.deck.qam_focus = 0;
             self.deck.qam_anim_seq = self.deck.qam_anim_seq.wrapping_add(1);
             self.feedback(UiSound::Open, HapticCue::Open);
@@ -295,12 +326,461 @@ impl Launcher {
         cx.notify();
     }
 
+    fn open_qam_wifi(&mut self, cx: &mut Context<Self>) {
+        self.deck.qam_page = QamPage::Wifi;
+        self.deck.qam_focus = 0;
+        self.deck.qam_wifi_status = None;
+        self.refresh_wifi_networks(true, cx);
+        cx.notify();
+    }
+
+    fn refresh_wifi_networks(&mut self, rescan: bool, cx: &mut Context<Self>) {
+        self.deck.qam_wifi_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (res, sys) = cx
+                .background_executor()
+                .spawn(async move {
+                    let list = raesir_backend::overlay::system::list_wifi_networks(rescan);
+                    let sys = raesir_backend::overlay::system::read_system_status();
+                    (list, sys)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.qam_wifi_busy = false;
+                this.deck.system_status = sys;
+                match res {
+                    Ok(list) => {
+                        this.deck.qam_wifi_networks = list;
+                        this.deck.qam_wifi_status = None;
+                    }
+                    Err(err) => {
+                        this.deck.qam_wifi_status = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn connect_wifi_network(
+        &mut self,
+        ssid: String,
+        password: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.deck.qam_wifi_busy = true;
+        self.deck.qam_wifi_status = Some(format!("Connecting to {ssid}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ssid_bg = ssid.clone();
+            let (res, list, sys) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = raesir_backend::overlay::system::connect_wifi(
+                        &ssid_bg,
+                        password.as_deref(),
+                    );
+                    let list = raesir_backend::overlay::system::list_wifi_networks(false).ok();
+                    let sys = raesir_backend::overlay::system::read_system_status();
+                    (res, list, sys)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.qam_wifi_busy = false;
+                this.deck.system_status = sys;
+                if let Some(list) = list {
+                    this.deck.qam_wifi_networks = list;
+                }
+                match res {
+                    Ok(()) => {
+                        this.deck.qam_wifi_status = Some(format!("Connected to {ssid}"));
+                    }
+                    Err(err) => {
+                        this.deck.qam_wifi_status = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn disconnect_wifi_network(&mut self, ssid: String, cx: &mut Context<Self>) {
+        self.deck.qam_wifi_busy = true;
+        self.deck.qam_wifi_status = Some(format!("Disconnecting {ssid}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ssid_bg = ssid.clone();
+            let (res, list, sys) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = raesir_backend::overlay::system::disconnect_wifi(&ssid_bg);
+                    let list = raesir_backend::overlay::system::list_wifi_networks(false).ok();
+                    let sys = raesir_backend::overlay::system::read_system_status();
+                    (res, list, sys)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.qam_wifi_busy = false;
+                this.deck.system_status = sys;
+                if let Some(list) = list {
+                    this.deck.qam_wifi_networks = list;
+                }
+                this.deck.qam_wifi_status = res.err();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn forget_wifi_network(&mut self, ssid: String, cx: &mut Context<Self>) {
+        self.deck.qam_wifi_busy = true;
+        self.deck.qam_wifi_status = Some(format!("Forgetting {ssid}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let ssid_bg = ssid.clone();
+            let (res, list, sys) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = raesir_backend::overlay::system::forget_wifi(&ssid_bg);
+                    let list = raesir_backend::overlay::system::list_wifi_networks(false).ok();
+                    let sys = raesir_backend::overlay::system::read_system_status();
+                    (res, list, sys)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.qam_wifi_busy = false;
+                this.deck.system_status = sys;
+                if let Some(list) = list {
+                    this.deck.qam_wifi_networks = list;
+                }
+                this.deck.qam_wifi_status = match res {
+                    Ok(()) => Some(format!("Forgot {ssid}")),
+                    Err(err) => Some(err),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_qam_bluetooth(&mut self, cx: &mut Context<Self>) {
+        self.deck.qam_page = QamPage::Bluetooth;
+        self.deck.qam_focus = 0;
+        self.deck.qam_bt_status = None;
+        self.refresh_bluetooth_devices(0, cx);
+        cx.notify();
+    }
+
+    fn refresh_bluetooth_devices(&mut self, scan_secs: u64, cx: &mut Context<Self>) {
+        self.deck.qam_bt_busy = true;
+        if scan_secs > 0 {
+            self.deck.qam_bt_status = Some("Scanning for devices…".into());
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (res, sys) = cx
+                .background_executor()
+                .spawn(async move {
+                    let list = raesir_backend::overlay::system::list_bluetooth_devices(scan_secs);
+                    let sys = raesir_backend::overlay::system::read_system_status();
+                    (list, sys)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.qam_bt_busy = false;
+                this.deck.system_status = sys;
+                match res {
+                    Ok(list) => {
+                        this.deck.qam_bt_devices = list;
+                        this.deck.qam_bt_status = None;
+                    }
+                    Err(err) => {
+                        this.deck.qam_bt_status = Some(err);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn activate_bluetooth_device(&mut self, dev: BluetoothDevice, cx: &mut Context<Self>) {
+        self.deck.qam_bt_busy = true;
+        let label = dev.name.clone();
+        self.deck.qam_bt_status = Some(if dev.connected {
+            format!("Disconnecting {label}…")
+        } else if dev.paired {
+            format!("Connecting {label}…")
+        } else {
+            format!("Pairing {label}…")
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let (res, list) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = if dev.connected {
+                        raesir_backend::overlay::system::disconnect_bluetooth(&dev.mac)
+                    } else {
+                        raesir_backend::overlay::system::connect_bluetooth(&dev.mac, dev.paired)
+                    };
+                    let list = raesir_backend::overlay::system::list_bluetooth_devices(0).ok();
+                    (res, list)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.qam_bt_busy = false;
+                if let Some(list) = list {
+                    this.deck.qam_bt_devices = list;
+                }
+                this.deck.qam_bt_status = res.err();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn remove_bluetooth_device(&mut self, dev: BluetoothDevice, cx: &mut Context<Self>) {
+        self.deck.qam_bt_busy = true;
+        self.deck.qam_bt_status = Some(format!("Removing {}…", dev.name));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let name = dev.name.clone();
+            let (res, list) = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = raesir_backend::overlay::system::remove_bluetooth(&dev.mac);
+                    let list = raesir_backend::overlay::system::list_bluetooth_devices(0).ok();
+                    (res, list)
+                })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.qam_bt_busy = false;
+                if let Some(list) = list {
+                    this.deck.qam_bt_devices = list;
+                }
+                this.deck.qam_bt_status = match res {
+                    Ok(()) => Some(format!("Removed {name}")),
+                    Err(err) => Some(err),
+                };
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn on_deck_qam_wifi_pad(&mut self, pad: Pad, cx: &mut Context<Self>) {
+        let count = 2 + self.deck.qam_wifi_networks.len();
+        let cur = self.deck.qam_focus.min(count.saturating_sub(1));
+        match pad {
+            Pad::Up => {
+                self.deck.qam_focus = if cur == 0 { count - 1 } else { cur - 1 };
+                self.deck.qam_scroll.scroll_to_item(self.deck.qam_focus);
+                self.feedback(UiSound::Move, HapticCue::Tick);
+                cx.notify();
+            }
+            Pad::Down => {
+                self.deck.qam_focus = (cur + 1) % count;
+                self.deck.qam_scroll.scroll_to_item(self.deck.qam_focus);
+                self.feedback(UiSound::Move, HapticCue::Tick);
+                cx.notify();
+            }
+            Pad::ScrollUp => {
+                let offset = self.deck.qam_scroll.offset();
+                self.deck
+                    .qam_scroll
+                    .set_offset(point(offset.x, (offset.y + px(72.)).min(px(0.))));
+                cx.notify();
+            }
+            Pad::ScrollDown => {
+                let offset = self.deck.qam_scroll.offset();
+                self.deck
+                    .qam_scroll
+                    .set_offset(point(offset.x, offset.y - px(72.)));
+                cx.notify();
+            }
+            Pad::B => {
+                self.deck.qam_page = QamPage::Main;
+                self.deck.qam_focus = 2;
+                self.feedback(UiSound::Back, HapticCue::Back);
+                cx.notify();
+            }
+            Pad::Select => {
+                self.deck.qam_open = false;
+                self.feedback(UiSound::Close, HapticCue::Back);
+                cx.notify();
+            }
+            Pad::X if cur >= 2 => {
+                if let Some(net) = self.deck.qam_wifi_networks.get(cur - 2).cloned()
+                    && (net.known || net.active)
+                {
+                    self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                    self.forget_wifi_network(net.ssid, cx);
+                }
+            }
+            Pad::A => {
+                self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                match cur {
+                    0 => {
+                        let target = !self.deck.system_status.wifi_connected;
+                        self.deck.system_status.wifi_connected = target;
+                        cx.spawn(async move |this, cx| {
+                            let _ = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    raesir_backend::overlay::system::toggle_wifi(target)
+                                })
+                                .await;
+                            this.update(cx, |this, cx| {
+                                if target {
+                                    this.refresh_wifi_networks(true, cx);
+                                } else {
+                                    this.deck.qam_wifi_networks.clear();
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        })
+                        .detach();
+                        cx.notify();
+                    }
+                    1 => {
+                        self.refresh_wifi_networks(true, cx);
+                    }
+                    idx => {
+                        if let Some(net) = self.deck.qam_wifi_networks.get(idx - 2).cloned() {
+                            if net.active {
+                                self.disconnect_wifi_network(net.ssid, cx);
+                            } else if net.known || !net.secured {
+                                self.connect_wifi_network(net.ssid, None, cx);
+                            } else {
+                                let title = format!("Wi-Fi password · {}", net.ssid);
+                                self.open_osk(&title, OskTarget::WifiPassword { ssid: net.ssid }, "", cx);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_deck_qam_bt_pad(&mut self, pad: Pad, cx: &mut Context<Self>) {
+        let count = 2 + self.deck.qam_bt_devices.len();
+        let cur = self.deck.qam_focus.min(count.saturating_sub(1));
+        match pad {
+            Pad::Up => {
+                self.deck.qam_focus = if cur == 0 { count - 1 } else { cur - 1 };
+                self.deck.qam_scroll.scroll_to_item(self.deck.qam_focus);
+                self.feedback(UiSound::Move, HapticCue::Tick);
+                cx.notify();
+            }
+            Pad::Down => {
+                self.deck.qam_focus = (cur + 1) % count;
+                self.deck.qam_scroll.scroll_to_item(self.deck.qam_focus);
+                self.feedback(UiSound::Move, HapticCue::Tick);
+                cx.notify();
+            }
+            Pad::ScrollUp => {
+                let offset = self.deck.qam_scroll.offset();
+                self.deck
+                    .qam_scroll
+                    .set_offset(point(offset.x, (offset.y + px(72.)).min(px(0.))));
+                cx.notify();
+            }
+            Pad::ScrollDown => {
+                let offset = self.deck.qam_scroll.offset();
+                self.deck
+                    .qam_scroll
+                    .set_offset(point(offset.x, offset.y - px(72.)));
+                cx.notify();
+            }
+            Pad::B => {
+                self.deck.qam_page = QamPage::Main;
+                self.deck.qam_focus = 3;
+                self.feedback(UiSound::Back, HapticCue::Back);
+                cx.notify();
+            }
+            Pad::Select => {
+                self.deck.qam_open = false;
+                self.feedback(UiSound::Close, HapticCue::Back);
+                cx.notify();
+            }
+            Pad::X if cur >= 2 => {
+                if let Some(dev) = self.deck.qam_bt_devices.get(cur - 2).cloned()
+                    && (dev.paired || dev.connected)
+                {
+                    self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                    self.remove_bluetooth_device(dev, cx);
+                }
+            }
+            Pad::A => {
+                self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                match cur {
+                    0 => {
+                        let target = !self.deck.system_status.bluetooth_powered.unwrap_or(false);
+                        self.deck.system_status.bluetooth_powered = Some(target);
+                        cx.spawn(async move |this, cx| {
+                            let _ = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    raesir_backend::overlay::system::toggle_bluetooth(target)
+                                })
+                                .await;
+                            this.update(cx, |this, cx| {
+                                if target {
+                                    this.refresh_bluetooth_devices(0, cx);
+                                } else {
+                                    this.deck.qam_bt_devices.clear();
+                                    cx.notify();
+                                }
+                            })
+                            .ok();
+                        })
+                        .detach();
+                        cx.notify();
+                    }
+                    1 => {
+                        self.refresh_bluetooth_devices(5, cx);
+                    }
+                    idx => {
+                        if let Some(dev) = self.deck.qam_bt_devices.get(idx - 2).cloned() {
+                            self.activate_bluetooth_device(dev, cx);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn on_deck_qam_pad(
         &mut self,
         pad: Pad,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match self.deck.qam_page {
+            QamPage::Wifi => {
+                self.on_deck_qam_wifi_pad(pad, cx);
+                return;
+            }
+            QamPage::Bluetooth => {
+                self.on_deck_qam_bt_pad(pad, cx);
+                return;
+            }
+            QamPage::Main => {}
+        }
         let has_brightness = self.deck.system_status.brightness_percent.is_some();
         let has_audio = self.deck.qam_audio.is_some();
         let mut rows: Vec<&'static str> =
@@ -443,29 +923,10 @@ impl Launcher {
                         cx.notify();
                     }
                     "wifi" => {
-                        let target = !self.deck.system_status.wifi_connected;
-                        self.deck.system_status.wifi_connected = target;
-                        self.deck.system_status.network = if target {
-                            NetworkStatus::Wifi
-                        } else {
-                            NetworkStatus::Offline
-                        };
-                        cx.background_executor()
-                            .spawn(async move {
-                                let _ = raesir_backend::overlay::system::toggle_wifi(target);
-                            })
-                            .detach();
-                        cx.notify();
+                        self.open_qam_wifi(cx);
                     }
                     "bluetooth" => {
-                        let target = !self.deck.system_status.bluetooth_powered.unwrap_or(false);
-                        self.deck.system_status.bluetooth_powered = Some(target);
-                        cx.background_executor()
-                            .spawn(async move {
-                                let _ = raesir_backend::overlay::system::toggle_bluetooth(target);
-                            })
-                            .detach();
-                        cx.notify();
+                        self.open_qam_bluetooth(cx);
                     }
                     "lan_share" => {
                         self.toggle_lan_share(cx);
@@ -511,6 +972,37 @@ impl Launcher {
                     _ => {}
                 }
             }
+            Pad::X => {
+                self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                match rows[cur] {
+                    "wifi" => {
+                        let target = !self.deck.system_status.wifi_connected;
+                        self.deck.system_status.wifi_connected = target;
+                        self.deck.system_status.network = if target {
+                            NetworkStatus::Wifi
+                        } else {
+                            NetworkStatus::Offline
+                        };
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = raesir_backend::overlay::system::toggle_wifi(target);
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                    "bluetooth" => {
+                        let target = !self.deck.system_status.bluetooth_powered.unwrap_or(false);
+                        self.deck.system_status.bluetooth_powered = Some(target);
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = raesir_backend::overlay::system::toggle_bluetooth(target);
+                            })
+                            .detach();
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -518,6 +1010,7 @@ impl Launcher {
     pub(crate) fn render_deck_qam(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let sys = &self.deck.system_status;
         let focus = self.deck.qam_focus;
+        let page = self.deck.qam_page;
         let mut slot = 0usize;
         let mut next_focused = || {
             let hit = focus == slot;
@@ -658,16 +1151,24 @@ impl Launcher {
                             .child(icon("wifi").size(rems(1.15)))
                             .child("Wi-Fi"),
                     )
-                    .child(theme::filament_switch(wifi_on, true))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let target = !this.deck.system_status.wifi_connected;
-                        this.deck.system_status.wifi_connected = target;
-                        cx.background_executor()
-                            .spawn(async move {
-                                let _ = raesir_backend::overlay::system::toggle_wifi(target);
-                            })
-                            .detach();
-                        cx.notify();
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.4))
+                            .child(
+                                div()
+                                    .text_color(if wifi_on {
+                                        rgb(0x8be0b0)
+                                    } else {
+                                        rgb(theme::TEXT_MID)
+                                    })
+                                    .child(if wifi_on { "On" } else { "Off" }),
+                            )
+                            .child(icon("next").size(rems(1.0)).text_color(rgb(theme::TEXT_MID))),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_qam_wifi(cx);
                     })),
             )
             .child(
@@ -680,16 +1181,24 @@ impl Launcher {
                             .child(icon("bluetooth").size(rems(1.15)))
                             .child("Bluetooth"),
                     )
-                    .child(theme::filament_switch(bt_on, true))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let target = !this.deck.system_status.bluetooth_powered.unwrap_or(false);
-                        this.deck.system_status.bluetooth_powered = Some(target);
-                        cx.background_executor()
-                            .spawn(async move {
-                                let _ = raesir_backend::overlay::system::toggle_bluetooth(target);
-                            })
-                            .detach();
-                        cx.notify();
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(rems(0.4))
+                            .child(
+                                div()
+                                    .text_color(if bt_on {
+                                        rgb(0x8be0b0)
+                                    } else {
+                                        rgb(theme::TEXT_MID)
+                                    })
+                                    .child(if bt_on { "On" } else { "Off" }),
+                            )
+                            .child(icon("next").size(rems(1.0)).text_color(rgb(theme::TEXT_MID))),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_qam_bluetooth(cx);
                     })),
             )
             .child(
@@ -846,6 +1355,304 @@ impl Launcher {
                     })),
             );
 
+        let (header_icon, header_title, body_list) = match page {
+            QamPage::Main => ("gauge", "Quick Access", rows_list),
+            QamPage::Wifi => {
+                let mut list = div()
+                    .id("deck-qam-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.deck.qam_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.4))
+                    .child(
+                        row_box("deck-qam-wifi-toggle", focus == 0)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.55))
+                                    .child(icon("wifi").size(rems(1.15)))
+                                    .child("Wi-Fi"),
+                            )
+                            .child(theme::filament_switch(wifi_on, true))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.deck.qam_focus = 0;
+                                this.on_deck_qam_wifi_pad(Pad::A, cx);
+                            })),
+                    )
+                    .child(
+                        row_box("deck-qam-wifi-scan", focus == 1)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.55))
+                                    .child(icon("sync").size(rems(1.15)))
+                                    .child(if self.deck.qam_wifi_busy {
+                                        "Scanning…"
+                                    } else {
+                                        "Scan networks"
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_wifi_networks(true, cx);
+                            })),
+                    );
+                if let Some(status) = self.deck.qam_wifi_status.as_ref() {
+                    list = list.child(
+                        div()
+                            .px(rems(0.4))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                            .text_color(rgb(theme::TEXT_MID))
+                            .child(status.clone()),
+                    );
+                }
+                for (i, net) in self.deck.qam_wifi_networks.iter().enumerate() {
+                    let row_focused = focus == i + 2;
+                    let net_click = net.clone();
+                    let status_text = if net.active {
+                        "Connected"
+                    } else if net.known {
+                        "Saved"
+                    } else {
+                        ""
+                    };
+                    list = list.child(
+                        div()
+                            .id(("deck-qam-wifi-net", i))
+                            .w_full()
+                            .flex_none()
+                            .rounded(rems(0.85))
+                            .border_2()
+                            .border_color(if row_focused {
+                                rgba(theme::FOCUS_RING)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .px(rems(0.8))
+                            .py(rems(0.42))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(rems(0.45))
+                            .cursor_pointer()
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                            .bg(if row_focused {
+                                rgba(theme::FOCUSED)
+                            } else {
+                                rgba(theme::INK_ELEVATED)
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.45))
+                                    .child(
+                                        icon(if net.active { "check" } else { "wifi" })
+                                            .size(rems(1.1))
+                                            .when(net.active, |ic| ic.text_color(rgb(0x8be0b0))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(if net.active {
+                                                rgb(0x8be0b0)
+                                            } else {
+                                                rgb(theme::TEXT_HI)
+                                            })
+                                            .child(net.ssid.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.35))
+                                    .when(!status_text.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_color(if net.active {
+                                                    rgb(0x8be0b0)
+                                                } else {
+                                                    rgb(theme::TEXT_MID)
+                                                })
+                                                .child(status_text),
+                                        )
+                                    })
+                                    .when(net.secured && !net.active, |d| {
+                                        d.child(
+                                            icon("age")
+                                                .size(rems(0.95))
+                                                .text_color(rgb(theme::TEXT_MID)),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(rgb(theme::TEXT_MID))
+                                            .child(format!("{}%", net.signal)),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if net_click.active {
+                                    this.disconnect_wifi_network(net_click.ssid.clone(), cx);
+                                } else if net_click.known || !net_click.secured {
+                                    this.connect_wifi_network(net_click.ssid.clone(), None, cx);
+                                } else {
+                                    let title = format!("Wi-Fi password · {}", net_click.ssid);
+                                    this.open_osk(
+                                        &title,
+                                        OskTarget::WifiPassword {
+                                            ssid: net_click.ssid.clone(),
+                                        },
+                                        "",
+                                        cx,
+                                    );
+                                }
+                            })),
+                    );
+                }
+                ("wifi", "Wi-Fi", list)
+            }
+            QamPage::Bluetooth => {
+                let mut list = div()
+                    .id("deck-qam-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.deck.qam_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(rems(0.4))
+                    .child(
+                        row_box("deck-qam-bt-toggle", focus == 0)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.55))
+                                    .child(icon("bluetooth").size(rems(1.15)))
+                                    .child("Bluetooth"),
+                            )
+                            .child(theme::filament_switch(bt_on, true))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.deck.qam_focus = 0;
+                                this.on_deck_qam_bt_pad(Pad::A, cx);
+                            })),
+                    )
+                    .child(
+                        row_box("deck-qam-bt-scan", focus == 1)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.55))
+                                    .child(icon("sync").size(rems(1.15)))
+                                    .child(if self.deck.qam_bt_busy {
+                                        "Scanning…"
+                                    } else {
+                                        "Scan for devices"
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_bluetooth_devices(5, cx);
+                            })),
+                    );
+                if let Some(status) = self.deck.qam_bt_status.as_ref() {
+                    list = list.child(
+                        div()
+                            .px(rems(0.4))
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                            .text_color(rgb(theme::TEXT_MID))
+                            .child(status.clone()),
+                    );
+                }
+                for (i, dev) in self.deck.qam_bt_devices.iter().enumerate() {
+                    let row_focused = focus == i + 2;
+                    let dev_click = dev.clone();
+                    let state_label = if dev.connected {
+                        "Connected"
+                    } else if dev.paired {
+                        "Paired"
+                    } else {
+                        "Pair"
+                    };
+                    list = list.child(
+                        div()
+                            .id(("deck-qam-bt-dev", i))
+                            .w_full()
+                            .flex_none()
+                            .rounded(rems(0.85))
+                            .border_2()
+                            .border_color(if row_focused {
+                                rgba(theme::FOCUS_RING)
+                            } else {
+                                rgba(0x00000000)
+                            })
+                            .px(rems(0.8))
+                            .py(rems(0.42))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(rems(0.45))
+                            .cursor_pointer()
+                            .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                            .bg(if row_focused {
+                                rgba(theme::FOCUSED)
+                            } else {
+                                rgba(theme::INK_ELEVATED)
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.45))
+                                    .child(
+                                        icon(if dev.connected { "check" } else { "bluetooth" })
+                                            .size(rems(1.1))
+                                            .when(dev.connected, |ic| ic.text_color(rgb(0x8be0b0))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(if dev.connected {
+                                                rgb(0x8be0b0)
+                                            } else {
+                                                rgb(theme::TEXT_HI)
+                                            })
+                                            .child(dev.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(if dev.connected {
+                                        rgb(0x8be0b0)
+                                    } else {
+                                        rgb(theme::TEXT_MID)
+                                    })
+                                    .child(state_label),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.activate_bluetooth_device(dev_click.clone(), cx);
+                            })),
+                    );
+                }
+                ("bluetooth", "Bluetooth", list)
+            }
+        };
+
         let panel = theme::ink_panel()
             .absolute()
             .top(rems(4.1))
@@ -869,13 +1676,17 @@ impl Launcher {
                             .flex()
                             .items_center()
                             .gap(rems(0.5))
-                            .child(icon("gauge").size(rems(1.2)).text_color(rgb(theme::ACCENT)))
+                            .child(
+                                icon(header_icon)
+                                    .size(rems(1.2))
+                                    .text_color(rgb(theme::ACCENT)),
+                            )
                             .child(
                                 div()
                                     .text_size(rems(1.25))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(theme::TEXT_HI))
-                                    .child("Quick Access"),
+                                    .child(header_title),
                             ),
                     )
                     .child(
@@ -883,13 +1694,23 @@ impl Launcher {
                             .id("deck-qam-close")
                             .cursor_pointer()
                             .child(glyph_badge(self.gamepad_family, Pad::B))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.deck.qam_open = false;
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                match page {
+                                    QamPage::Main => this.deck.qam_open = false,
+                                    QamPage::Wifi => {
+                                        this.deck.qam_page = QamPage::Main;
+                                        this.deck.qam_focus = 2;
+                                    }
+                                    QamPage::Bluetooth => {
+                                        this.deck.qam_page = QamPage::Main;
+                                        this.deck.qam_focus = 3;
+                                    }
+                                }
                                 cx.notify();
                             })),
                     ),
             )
-            .child(rows_list)
+            .child(body_list)
             .with_animation(
                 ("deck-qam-in", qam_anim_seq),
                 Animation::new(millis(200)).with_easing(ease_out_quint()),

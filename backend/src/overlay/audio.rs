@@ -237,7 +237,14 @@ mod linux {
     use super::*;
 
     fn pactl(args: &[&str]) -> Option<String> {
-        let out = Command::new("pactl")
+        let mut cmd = if std::path::Path::new("/.flatpak-info").is_file() {
+            let mut c = Command::new("flatpak-spawn");
+            c.args(["--host", "pactl"]);
+            c
+        } else {
+            Command::new("pactl")
+        };
+        let out = cmd
             .args(args)
             .stdin(Stdio::null())
             .output()
