@@ -160,13 +160,8 @@ jobs:
             ${{ steps.ucrt64.outputs.cargo-target }}/release/.fingerprint
             ${{ steps.ucrt64.outputs.cargo-target }}/release/build
             ${{ steps.ucrt64.outputs.cargo-target }}/release/deps
-          key: cargo-ucrt64-release-v2-${{ steps.ucrt64.outputs.toolchain }}-${{ steps.ucrt64.outputs.deps-hash }}
-          restore-keys: cargo-ucrt64-release-v2-${{ steps.ucrt64.outputs.toolchain }}-
-
-      - name: Test Windows client download and Steam bridges
-        run: |
-          cargo test --release --locked --package raesir-backend --lib -- \
-            client_downloads::peer::tests client_control::tests mods::steam::tests steam_ipc::tests steam_control::tests
+          key: cargo-ucrt64-release-v3-${{ steps.ucrt64.outputs.toolchain }}-${{ steps.ucrt64.outputs.deps-hash }}
+          restore-keys: cargo-ucrt64-release-v3-${{ steps.ucrt64.outputs.toolchain }}-
 
       - name: Build and verify NSIS installer
         run: ./scripts/package-windows.sh
@@ -199,6 +194,74 @@ jobs:
           path: dist/raesir-windows-x64-setup.exe
           if-no-files-found: error
           compression-level: 0
+
+  windows-test:
+    name: Windows x64 tests
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release ')) }}
+    runs-on: windows-latest
+    env:
+      CARGO_INCREMENTAL: '0'
+      RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-lld
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-python
+
+      - name: Identify the UCRT64 test cache key
+        id: ucrt64-test
+        run: |
+          set -euo pipefail
+          toolchain="$( { rustc -vV; gcc --version | head -n 1; } | sha256sum | cut -d' ' -f1)"
+          deps_hash="$(python - <<'PY'
+          import hashlib, pathlib, re
+          lock = re.sub(
+              r'(\[\[package\]\]\nname = "raesir(?:-backend)?"\nversion = ")[^"]+(")',
+              r'\1WORKSPACE\2',
+              pathlib.Path("Cargo.lock").read_text(),
+          )
+          profile = pathlib.Path("Cargo.toml").read_text()
+          print(hashlib.sha256((lock + "\n" + profile).encode()).hexdigest())
+          PY
+          )"
+          cargo_home="$(cygpath -am "${CARGO_HOME:-$USERPROFILE/.cargo}")"
+          printf 'CARGO_HOME=%s\n' "$cargo_home" >> "$GITHUB_ENV"
+          {
+            printf 'toolchain=%s\n' "$toolchain"
+            printf 'deps-hash=%s\n' "$deps_hash"
+            printf 'cargo-home=%s\n' "$cargo_home"
+            printf 'cargo-target=%s\n' "$(cygpath -am "${CARGO_TARGET_DIR:-$PWD/target}")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Cache Windows test build dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ${{ steps.ucrt64-test.outputs.cargo-home }}/registry
+            ${{ steps.ucrt64-test.outputs.cargo-home }}/git
+            ${{ steps.ucrt64-test.outputs.cargo-target }}/debug/.fingerprint
+            ${{ steps.ucrt64-test.outputs.cargo-target }}/debug/build
+            ${{ steps.ucrt64-test.outputs.cargo-target }}/debug/deps
+          key: cargo-ucrt64-test-v1-${{ steps.ucrt64-test.outputs.toolchain }}-${{ steps.ucrt64-test.outputs.deps-hash }}
+          restore-keys: cargo-ucrt64-test-v1-${{ steps.ucrt64-test.outputs.toolchain }}-
+
+      - name: Test Windows client download and Steam bridges
+        run: |
+          cargo test --locked --package raesir-backend --lib -- \
+            client_downloads::peer::tests client_control::tests mods::steam::tests steam_ipc::tests steam_control::tests
 
   linux:
     name: Linux x64 Flatpak
@@ -282,8 +345,8 @@ jobs:
             .flatpak-builder/cargo-target/release/.fingerprint
             .flatpak-builder/cargo-target/release/build
             .flatpak-builder/cargo-target/release/deps
-          key: cargo-flatpak-v2-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-${{ steps.linux-deps.outputs.deps-hash }}
-          restore-keys: cargo-flatpak-v2-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-
+          key: cargo-flatpak-v3-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-${{ steps.linux-deps.outputs.deps-hash }}
+          restore-keys: cargo-flatpak-v3-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-
 
       - name: Build Flatpak bundle
         env:
@@ -354,7 +417,7 @@ jobs:
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [validate, windows, linux, flatpak-pages]
+    needs: [validate, windows, windows-test, linux, flatpak-pages]
     runs-on: ubuntu-latest
     permissions:
       contents: write
