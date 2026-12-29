@@ -49,6 +49,18 @@ PY
   if [[ ! -d "$vendor_dir" || ! -f "$vendor_config" || "$(cat "$vendor_stamp" 2>/dev/null || true)" != "$lock_hash" ]]; then
     rm -rf -- "$vendor_dir"
     cargo vendor --locked --versioned-dirs "$vendor_dir" > "$vendor_config"
+    python3 - "$vendor_dir" <<'PY'
+import os, sys
+root = sys.argv[1]
+t = int(os.path.getmtime(root))
+for dirpath, _, filenames in os.walk(root):
+    for name in filenames:
+        p = os.path.join(dirpath, name)
+        if not os.path.islink(p):
+            os.utime(p, (t, t))
+for dirpath, _, _ in os.walk(root, topdown=False):
+    os.utime(dirpath, (t, t))
+PY
     printf '%s\n' "$lock_hash" > "$vendor_stamp"
   fi
   cp "$vendor_config" "$stage/.cargo/config.toml"
@@ -118,6 +130,22 @@ fi
 flatpak-builder --force-clean --disable-rofiles-fuse "${cache_options[@]}" "${builder_extra[@]}" \
   --delete-build-dirs --state-dir="$state_dir" --repo="$repo_dir" \
   "$build_dir" "$manifest"
+if [[ -n "$cargo_target" && -d "$cargo_target/release/incremental" ]]; then
+  python3 - "$cargo_target/release/incremental" <<'PY'
+import pathlib, shutil, sys
+inc = pathlib.Path(sys.argv[1])
+for crate_dir in inc.iterdir():
+    if not crate_dir.is_dir():
+        continue
+    sessions = sorted(
+        (p for p in crate_dir.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in sessions[1:]:
+        shutil.rmtree(stale, ignore_errors=True)
+PY
+fi
 if [[ "$fast_mode" == "1" ]]; then
   exit 0
 fi

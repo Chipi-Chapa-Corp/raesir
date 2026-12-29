@@ -7,7 +7,7 @@ if [[ "${MSYSTEM:-}" != UCRT64 ]]; then
   echo 'Run this script in an MSYS2 UCRT64 shell (see build/README.md).' >&2
   exit 1
 fi
-export CARGO_INCREMENTAL=0
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-1}"
 export CARGO_PROFILE_RELEASE_STRIP=symbols
 if [[ -z "${RUSTFLAGS:-}" ]] && command -v ld.lld >/dev/null 2>&1; then
   export RUSTFLAGS="-C link-arg=-fuse-ld=lld"

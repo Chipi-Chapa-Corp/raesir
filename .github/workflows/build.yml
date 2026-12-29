@@ -97,7 +97,7 @@ jobs:
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'Release ')) }}
     runs-on: windows-latest
     env:
-      CARGO_INCREMENTAL: '0'
+      CARGO_INCREMENTAL: '1'
       CARGO_PROFILE_RELEASE_STRIP: symbols
       RUSTFLAGS: '-C link-arg=-fuse-ld=lld'
     defaults:
@@ -160,11 +160,34 @@ jobs:
             ${{ steps.ucrt64.outputs.cargo-target }}/release/.fingerprint
             ${{ steps.ucrt64.outputs.cargo-target }}/release/build
             ${{ steps.ucrt64.outputs.cargo-target }}/release/deps
-          key: cargo-ucrt64-release-v3-${{ steps.ucrt64.outputs.toolchain }}-${{ steps.ucrt64.outputs.deps-hash }}
-          restore-keys: cargo-ucrt64-release-v3-${{ steps.ucrt64.outputs.toolchain }}-
+          key: cargo-ucrt64-release-v4-${{ steps.ucrt64.outputs.toolchain }}-${{ steps.ucrt64.outputs.deps-hash }}
+          restore-keys: cargo-ucrt64-release-v4-${{ steps.ucrt64.outputs.toolchain }}-
+
+      - name: Cache Windows incremental build state
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.ucrt64.outputs.cargo-target }}/release/incremental
+          key: cargo-ucrt64-inc-v4-${{ steps.ucrt64.outputs.toolchain }}-${{ steps.ucrt64.outputs.deps-hash }}-${{ github.sha }}
+          restore-keys: cargo-ucrt64-inc-v4-${{ steps.ucrt64.outputs.toolchain }}-${{ steps.ucrt64.outputs.deps-hash }}-
 
       - name: Build and verify NSIS installer
-        run: ./scripts/package-windows.sh
+        run: |
+          ./scripts/package-windows.sh
+          python - "${{ steps.ucrt64.outputs.cargo-target }}/release/incremental" <<'PY'
+          import pathlib, shutil, sys
+          inc = pathlib.Path(sys.argv[1])
+          if inc.is_dir():
+              for crate_dir in inc.iterdir():
+                  if not crate_dir.is_dir():
+                      continue
+                  sessions = sorted(
+                      (p for p in crate_dir.iterdir() if p.is_dir()),
+                      key=lambda p: p.stat().st_mtime,
+                      reverse=True,
+                  )
+                  for stale in sessions[1:]:
+                      shutil.rmtree(stale, ignore_errors=True)
+          PY
 
       - name: Verify installation
         shell: pwsh
@@ -318,13 +341,13 @@ jobs:
       - name: Identify the Flatpak build environment
         id: flatpak-sdk
         run: |
-          sdk="$( {
+          modules="$( {
             flatpak-builder --version
-            flatpak info --system --show-commit org.freedesktop.Platform//25.08
             flatpak info --system --show-commit org.freedesktop.Sdk//25.08
-            flatpak info --system --show-commit org.freedesktop.Sdk.Extension.rust-stable//25.08
           } | sha256sum | cut -d' ' -f1)"
-          printf 'revision=%s\n' "$sdk" >> "$GITHUB_OUTPUT"
+          rust="$(flatpak info --system --show-commit org.freedesktop.Sdk.Extension.rust-stable//25.08 | sha256sum | cut -d' ' -f1)"
+          printf 'modules=%s\n' "$modules" >> "$GITHUB_OUTPUT"
+          printf 'rust=%s\n' "$rust" >> "$GITHUB_OUTPUT"
 
       - name: Cache Flatpak modules
         uses: actions/cache@v5
@@ -332,8 +355,10 @@ jobs:
           path: |
             .flatpak-builder/cache
             .flatpak-builder/downloads
-          key: flatpak-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-${{ hashFiles('build/com.chipichapa.raesir.json') }}
-          restore-keys: flatpak-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-
+          key: flatpak-v2-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.modules }}-${{ hashFiles('build/com.chipichapa.raesir.json') }}
+          restore-keys: |
+            flatpak-v2-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.modules }}-
+            flatpak-v2-${{ runner.arch }}-
 
       - name: Cache Flatpak Rust build dependencies
         uses: actions/cache@v5
@@ -345,8 +370,15 @@ jobs:
             .flatpak-builder/cargo-target/release/.fingerprint
             .flatpak-builder/cargo-target/release/build
             .flatpak-builder/cargo-target/release/deps
-          key: cargo-flatpak-v3-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-${{ steps.linux-deps.outputs.deps-hash }}
-          restore-keys: cargo-flatpak-v3-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.revision }}-
+          key: cargo-flatpak-v4-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.rust }}-${{ steps.linux-deps.outputs.deps-hash }}
+          restore-keys: cargo-flatpak-v4-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.rust }}-
+
+      - name: Cache Flatpak incremental build state
+        uses: actions/cache@v5
+        with:
+          path: .flatpak-builder/cargo-target/release/incremental
+          key: cargo-flatpak-inc-v4-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.rust }}-${{ steps.linux-deps.outputs.deps-hash }}-${{ github.sha }}
+          restore-keys: cargo-flatpak-inc-v4-${{ runner.arch }}-${{ steps.flatpak-sdk.outputs.rust }}-${{ steps.linux-deps.outputs.deps-hash }}-
 
       - name: Build Flatpak bundle
         env:

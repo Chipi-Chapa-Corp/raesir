@@ -20,8 +20,9 @@
     "--system-talk-name=org.freedesktop.UDisks2"
   ],
   "build-options": {
+    "no-debuginfo": true,
     "append-path": "/usr/lib/sdk/rust-stable/bin",
-    "env": {"CARGO_INCREMENTAL": "0", "CARGO_PROFILE_RELEASE_STRIP": "debuginfo", "PYTHONPATH": "/app/lib/build-python"}
+    "env": {"CARGO_INCREMENTAL": "1", "CARGO_PROFILE_RELEASE_STRIP": "symbols", "PYTHONPATH": "/app/lib/build-python"}
   },
   "cleanup": ["/include", "/lib/pkgconfig", "/lib/build-python", "/share/man", "*.a", "*.la"],
   "modules": [

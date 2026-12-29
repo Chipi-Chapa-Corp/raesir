@@ -5,11 +5,10 @@ resolver = "3"
 
 [profile.release]
 lto = "off"
-codegen-units = 32
 strip = true
 
 [profile.release.package.raesir]
-opt-level = 2
+opt-level = 1
 
 [profile.release.package.raesir-backend]
 opt-level = 2
