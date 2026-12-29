@@ -417,12 +417,24 @@ impl Launcher {
         }
         let bounds = self.downloads_bounds.get();
         let margin = self.zoom * 1.1;
-        let width = (self.zoom * 38.).min((self.header_state.viewport - margin * 2.).max(0.));
-        let left = (f32::from(bounds.origin.x + bounds.size.width / 2.) - width / 2.).clamp(
-            margin,
-            (self.header_state.viewport - width - margin).max(margin),
-        );
-        let top = f32::from(bounds.bottom()) + self.zoom * 0.45;
+        let width = if self.console_mode {
+            (self.zoom * 48.).min((self.header_state.viewport - margin * 2.).max(0.))
+        } else {
+            (self.zoom * 38.).min((self.header_state.viewport - margin * 2.).max(0.))
+        };
+        let left = if self.console_mode {
+            ((self.header_state.viewport - width) / 2.).max(margin)
+        } else {
+            (f32::from(bounds.origin.x + bounds.size.width / 2.) - width / 2.).clamp(
+                margin,
+                (self.header_state.viewport - width - margin).max(margin),
+            )
+        };
+        let top = if self.console_mode {
+            self.zoom * 4.75
+        } else {
+            f32::from(bounds.bottom()) + self.zoom * 0.45
+        };
         let max_list_height = (self.viewport_height - top - self.zoom * 8.).max(self.zoom * 4.);
         let rows = if count <= 8 {
             // Let short queues size to their wrapped text. Large queues retain
@@ -499,8 +511,9 @@ impl Launcher {
                     .child(
                         div()
                             .flex()
-                            .items_baseline()
+                            .items_center()
                             .justify_between()
+                            .gap(rems(0.75))
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -508,15 +521,33 @@ impl Launcher {
                                     .text_color(rgb(theme::TEXT_HI))
                                     .child("Downloads"),
                             )
-                            .when_some(speed, |d, speed| {
-                                d.child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                                        .text_color(rgb(theme::ACCENT))
-                                        .child(speed),
-                                )
-                            }),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(rems(0.65))
+                                    .when_some(speed, |d, speed| {
+                                        d.child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                                .text_color(rgb(theme::ACCENT))
+                                                .child(speed),
+                                        )
+                                    })
+                                    .when(self.console_mode, |d| {
+                                        d.child(
+                                            crate::console::glyphs::modal_close_button(
+                                                "close-downloads-popup",
+                                                true,
+                                                self.gamepad_family,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_downloads(cx);
+                                            })),
+                                        )
+                                    }),
+                            ),
                     )
                     .children(runtimes.iter().map(|(title, state)| {
                         let pct = state.percent.map(|p| (p as f32 / 100.).clamp(0., 1.));

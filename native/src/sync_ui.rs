@@ -342,8 +342,12 @@ impl Launcher {
             });
         let is_error = state.error.is_some();
 
+        let console_active = self.console_mode;
         modal(40., |panel| {
             panel
+                .when(console_active, |p| {
+                    p.w(relative(0.86)).max_h(relative(0.92))
+                })
                 .child(
                     div()
                         .flex()
@@ -356,9 +360,12 @@ impl Launcher {
                                 .child("Sync & Backups"),
                         )
                         .child(
-                            crate::header::button("close-sync-modal", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| this.close_sync_modal(cx)),
-                            ),
+                            crate::console::glyphs::modal_close_button(
+                                "close-sync-modal",
+                                console_active,
+                                self.gamepad_family,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.close_sync_modal(cx))),
                         ),
                 )
                 .child(

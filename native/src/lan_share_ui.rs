@@ -536,10 +536,15 @@ impl Launcher {
         let share_dir_display = share_dir.to_string_lossy().into_owned();
         let focus = (self.console_mode || self.desktop_pad.visible).then_some(state.focus);
 
+        let console_active = self.console_mode;
         modal(46., |panel| {
             panel
-                .max_h(rems(46.))
-                .gap(rems(0.95))
+                .when(console_active, |p| {
+                    p.w(relative(0.86))
+                        .max_h(relative(0.92))
+                        .gap(rems(0.7))
+                })
+                .when(!console_active, |p| p.max_h(rems(46.)).gap(rems(0.95)))
                 .child(
                     div()
                         .flex()
@@ -569,9 +574,12 @@ impl Launcher {
                                 ),
                         )
                         .child(
-                            crate::header::button("lan-share-close", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| this.close_lan_share_modal(cx)),
-                            ),
+                            crate::console::glyphs::modal_close_button(
+                                "lan-share-close",
+                                console_active,
+                                self.gamepad_family,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.close_lan_share_modal(cx))),
                         ),
                 )
                 .child(

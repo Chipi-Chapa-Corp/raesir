@@ -259,10 +259,17 @@ impl Launcher {
             .unwrap_or_else(|| "Auto".into());
         let replay_hotkeys = ["Alt+F10", "Ctrl+Shift+S", "Ctrl+Shift+R", "F10"];
 
+        let console_active = self.console_mode;
         modal(44., |dialog| {
             dialog
-                .max_h(relative(0.9))
-                .gap(rems(0.85))
+                .when(console_active, |d| {
+                    d.w(relative(0.86))
+                        .max_h(relative(0.92))
+                        .gap(rems(0.6))
+                })
+                .when(!console_active, |d| {
+                    d.max_h(relative(0.9)).gap(rems(0.85))
+                })
                 .child(
                     div()
                         .flex()
@@ -275,12 +282,15 @@ impl Launcher {
                                 .child("Instant Replay"),
                         )
                         .child(
-                            crate::header::button("close-replay-modal", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.replay_modal_open = false;
-                                    cx.notify();
-                                }),
-                            ),
+                            crate::console::glyphs::modal_close_button(
+                                "close-replay-modal",
+                                console_active,
+                                self.gamepad_family,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.replay_modal_open = false;
+                                cx.notify();
+                            })),
                         ),
                 )
                 .child(status_pill)

@@ -270,9 +270,13 @@ impl Launcher {
         let default_name = cfg.default_proton.clone();
         let selected_source = state.selected_source;
 
+        let console_active = self.console_mode;
         modal(42., |panel| {
             panel
-                .max_h(relative(0.86))
+                .when(console_active, |p| {
+                    p.w(relative(0.86)).max_h(relative(0.92))
+                })
+                .when(!console_active, |p| p.max_h(relative(0.86)))
                 .child(
                     div()
                         .flex()
@@ -301,10 +305,14 @@ impl Launcher {
                                     )),
                                 )
                                 .child(
-                                    crate::header::button("close-proton-modal", "close", false)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_proton_manager(cx)
-                                        })),
+                                    crate::console::glyphs::modal_close_button(
+                                        "close-proton-modal",
+                                        self.console_mode,
+                                        self.gamepad_family,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_proton_manager(cx)
+                                    })),
                                 ),
                         ),
                 )

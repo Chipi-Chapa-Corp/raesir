@@ -381,18 +381,28 @@ impl Launcher {
         let switch_key = game_key.clone();
         let replay_game = std::sync::Arc::new(state.game.clone());
 
+        let console_active = self.console_mode;
+        let console_glyphs = console_active.then_some(self.gamepad_family);
+        let family = self.gamepad_family;
         modal(GAME_SETTINGS_MODAL_WIDTH, |panel| {
             panel
-                .max_h(relative(0.88))
+                .when(console_active, |p| {
+                    p.w(relative(0.86)).max_h(relative(0.92))
+                })
+                .when(!console_active, |p| p.max_h(relative(0.88)))
                 .child(game_settings_header(
                     state.game.title.clone(),
                     store_display(&state.game.store),
-                    crate::header::button("close-launch-settings", "close", false).on_click(
-                        cx.listener(|this, _, _, cx| this.save_and_close_launch_settings(cx)),
-                    ),
+                    crate::console::glyphs::modal_close_button(
+                        "close-launch-settings",
+                        console_active,
+                        family,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.save_and_close_launch_settings(cx))),
                 ))
                 .child(game_settings_tab_bar(
                     GameSettingsTab::Launch,
+                    console_glyphs,
                     move |this, window, cx| {
                         this.save_and_close_launch_settings(cx);
                         this.open_game_settings(&switch_key, window, cx);

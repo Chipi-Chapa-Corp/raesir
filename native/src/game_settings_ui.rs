@@ -1,6 +1,6 @@
 use crate::{
     Launcher,
-    header::{Tooltip, button as icon_button, button_tooltip, spinner},
+    header::{Tooltip, button_tooltip, spinner},
     icons::icon,
     theme,
     views::{modal, primary_button, secondary_button, text_button},
@@ -66,6 +66,7 @@ pub(crate) fn game_settings_header(
 
 pub(crate) fn game_settings_tab_bar(
     active: GameSettingsTab,
+    console_glyphs: Option<crate::gamepad::GlyphFamily>,
     on_general: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
     on_launch: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
     on_replay: impl Fn(&mut Launcher, &mut Window, &mut Context<Launcher>) + 'static,
@@ -111,9 +112,19 @@ pub(crate) fn game_settings_tab_bar(
         .w_full()
         .flex()
         .items_center()
-        .gap(rems(1.6))
+        .gap(rems(1.2))
         .border_b_1()
         .border_color(rgba(theme::HAIRLINE))
+        .when_some(console_glyphs, |d, family| {
+            d.child(
+                div()
+                    .pb(rems(0.55))
+                    .child(crate::console::glyphs::glyph_badge(
+                        family,
+                        crate::gamepad::Pad::LB,
+                    )),
+            )
+        })
         .child(
             tab("gs-tab-general", "General", active == GameSettingsTab::General).when(
                 active != GameSettingsTab::General,
@@ -132,6 +143,16 @@ pub(crate) fn game_settings_tab_bar(
                 |d| d.on_click(cx.listener(move |this, _, window, cx| on_replay(this, window, cx))),
             ),
         )
+        .when_some(console_glyphs, |d, family| {
+            d.child(
+                div()
+                    .pb(rems(0.55))
+                    .child(crate::console::glyphs::glyph_badge(
+                        family,
+                        crate::gamepad::Pad::RB,
+                    )),
+            )
+        })
 }
 
 pub(crate) struct GameSettingsState {
@@ -1695,9 +1716,15 @@ impl Launcher {
         let launch_key = game_key.clone();
         let replay_key = game_key.clone();
 
+        let console_active = self.console_mode;
+        let console_glyphs = console_active.then_some(self.gamepad_family);
+        let family = self.gamepad_family;
         modal(GAME_SETTINGS_MODAL_WIDTH, |panel| {
             panel
-                .max_h(relative(0.88))
+                .when(console_active, |p| {
+                    p.w(relative(0.86)).max_h(relative(0.92))
+                })
+                .when(!console_active, |p| p.max_h(relative(0.88)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     div()
@@ -1721,16 +1748,20 @@ impl Launcher {
                             div().flex_1().min_w_0().child(game_settings_header(
                                 title,
                                 store_name,
-                                icon_button("close-game-settings", "close", false).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.close_game_settings(window, cx);
-                                    }),
-                                ),
+                                crate::console::glyphs::modal_close_button(
+                                    "close-game-settings",
+                                    console_active,
+                                    family,
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_game_settings(window, cx);
+                                })),
                             )),
                         ),
                 )
                 .child(game_settings_tab_bar(
                     GameSettingsTab::General,
+                    console_glyphs,
                     |_, _, _| {},
                     move |this, window, cx| {
                         this.close_game_settings(window, cx);

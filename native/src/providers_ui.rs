@@ -35,6 +35,10 @@ impl Launcher {
     pub(crate) fn open_providers(&mut self, cx: &mut Context<Self>) {
         self.menu = false;
         self.providers_open = true;
+        if self.console_mode || self.desktop_pad.visible {
+            self.desktop_pad.focus = crate::desktop_pad::DesktopFocus::Providers(0);
+            self.desktop_pad.show();
+        }
         self.refresh_detected_emulators(cx);
         cx.notify();
     }
@@ -1019,6 +1023,7 @@ impl Launcher {
                                     }
                                 });
 
+                            let row_focused = focused_action.is_some_and(|f| f / 2 == idx);
                             let focus_fill = |control: Div, slot: usize| {
                                 control.p(rems(0.3)).rounded_full().when(
                                     focused_action == Some(idx * 2 + slot),
@@ -1032,7 +1037,17 @@ impl Launcher {
                                 .gap(rems(0.45))
                                 .p(rems(0.85))
                                 .rounded(rems(0.9))
-                                .bg(rgba(0xffffff0f))
+                                .bg(if row_focused {
+                                    rgba(0xffffff18)
+                                } else {
+                                    rgba(0xffffff0f)
+                                })
+                                .border_2()
+                                .border_color(if row_focused {
+                                    rgba(crate::theme::FOCUS_RING)
+                                } else {
+                                    rgba(0x00000000)
+                                })
                                 .child(
                                     div()
                                         .flex()

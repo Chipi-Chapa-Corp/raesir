@@ -889,28 +889,47 @@ fn parse_bluetoothctl_devices(
     out
 }
 
+pub fn in_gamescope_session() -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+        || std::env::var("SteamGamepadUI").as_deref() == Ok("1")
+        || std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|d| d.to_ascii_lowercase().contains("gamescope"))
+}
+
 pub fn run_power_action(action: PowerAction) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
+        if action == PowerAction::DesktopMode {
+            if !in_gamescope_session() {
+                return Err("Already in Desktop Mode".into());
+            }
+            if host_has("steamos-session-select") {
+                host_command("steamos-session-select")
+                    .arg("plasma")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("steamos-session-select failed: {e}"))?;
+                return Ok(());
+            }
+            let sid = std::env::var("XDG_SESSION_ID")
+                .map_err(|_| "No active graphical session to switch from")?;
+            host_command("loginctl")
+                .args(["terminate-session", &sid])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("loginctl failed: {e}"))?;
+            return Ok(());
+        }
         let (program, args): (&str, &[&str]) = match action {
             PowerAction::Sleep => ("systemctl", &["suspend"]),
-            PowerAction::DesktopMode => {
-                if host_has("steamos-session-select") {
-                    ("steamos-session-select", &["plasma"])
-                } else {
-                    let sid = std::env::var("XDG_SESSION_ID")
-                        .map_err(|_| "No active graphical session to switch from")?;
-                    let out = host_command("loginctl")
-                        .args(["terminate-session", &sid])
-                        .stdin(Stdio::null())
-                        .output()
-                        .map_err(|e| format!("loginctl failed: {e}"))?;
-                    if out.status.success() {
-                        return Ok(());
-                    }
-                    return Err("Could not switch to Desktop Mode".into());
-                }
-            }
+            PowerAction::DesktopMode => unreachable!(),
             PowerAction::Reboot => ("systemctl", &["reboot"]),
             PowerAction::Shutdown => ("systemctl", &["poweroff"]),
         };

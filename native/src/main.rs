@@ -1182,6 +1182,7 @@ impl Launcher {
             self.deck.power_confirm = None;
             self.desktop_pad.hide();
         }
+        self.rows.remeasure_items(0..1);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1208,6 +1209,7 @@ impl Launcher {
         self.osk = None;
         self.pad_search_open = false;
         self.search.update(cx, |s, cx| s.emplace("", cx));
+        self.rows.remeasure_items(0..1);
         window.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1795,15 +1797,21 @@ impl Launcher {
         } else {
             Vec::new()
         };
+        let compact_store_card = self.console_mode || width < self.zoom * 14.5;
         let badges = div()
             .absolute()
             .inset_0()
             .when(wishlisted, |d| {
                 let overlap = width * CARD_POSTER_RATIO * CARD_TITLE_OVERLAP;
+                let extra_bottom = if compact_store_card && store_rows.is_some() {
+                    self.zoom * 2.4
+                } else {
+                    0.
+                };
                 d.child(
                     div()
                         .absolute()
-                        .bottom(px(self.zoom * 0.55 + overlap))
+                        .bottom(px(self.zoom * 0.55 + overlap + extra_bottom))
                         .left(rems(0.5))
                         .px(rems(0.55))
                         .py(rems(0.15))
@@ -1815,6 +1823,93 @@ impl Launcher {
                 )
             })
             .when_some(store_rows, |d, rows| {
+                if compact_store_card {
+                    let first_compat = rows.iter().find_map(|(_, c, _, _, _, _)| c.clone());
+                    let primary_price = rows
+                        .iter()
+                        .find(|(_, _, d, p, owned, _)| !*owned && (d.is_some() || p.is_some()))
+                        .or_else(|| {
+                            rows.iter()
+                                .find(|(_, _, d, p, _, _)| d.is_some() || p.is_some())
+                        })
+                        .map(|(_, _, disc, price, owned, tip)| {
+                            (disc.clone(), price.clone(), *owned, tip.clone())
+                        });
+                    return d
+                        .child(
+                            div()
+                                .absolute()
+                                .top(rems(0.5))
+                                .left(rems(0.5))
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.3))
+                                .children(rows.iter().take(2).map(|(store_icon, _, _, _, _, _)| {
+                                    div()
+                                        .size(rems(1.9))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .bg(rgba(0x101010b3))
+                                        .child(icon(store_icon))
+                                }))
+                                .when_some(first_compat, |d, (badge, reason)| {
+                                    d.child(
+                                        div()
+                                            .id(("store-row-compat", i * 16))
+                                            .size(rems(1.9))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(rgba(0x101010b3))
+                                            .child(badge.icon().size(rems(1.4)))
+                                            .tooltip(move |_, cx| {
+                                                cx.new(|_| crate::header::Tooltip(reason.into()))
+                                                    .into()
+                                            }),
+                                    )
+                                }),
+                        )
+                        .when_some(primary_price, |d, (discount, price_text, owned, tip)| {
+                            d.child(
+                                div()
+                                    .id(("store-row-price", i * 16))
+                                    .absolute()
+                                    .bottom(rems(0.5))
+                                    .left(rems(0.5))
+                                    .h(rems(2.05))
+                                    .px(rems(0.55))
+                                    .gap(rems(0.3))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .whitespace_nowrap()
+                                    .bg(rgba(0x101010d9))
+                                    .text_size(rems(CARD_TITLE_FONT_SIZE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .when_some(discount, |d, pct| {
+                                        d.child(div().text_color(rgb(0x9ff4bc)).child(pct))
+                                    })
+                                    .when_some(price_text, |d, text| {
+                                        d.child(
+                                            div()
+                                                .text_color(if owned {
+                                                    rgb(0x9ff4bc)
+                                                } else {
+                                                    rgb(0xf0f8f3)
+                                                })
+                                                .child(text),
+                                        )
+                                    })
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| crate::header::Tooltip(tip.clone())).into()
+                                    }),
+                            )
+                        });
+                }
                 d.child(
                     div()
                         .absolute()
@@ -2569,6 +2664,11 @@ impl Render for Launcher {
             .unwrap_or_else(|_| div().into_any_element())
         })
         .size_full();
+        if self.console_mode && self.details.is_none() {
+            self.request_console_focused_hero(cx);
+        }
+        let deck_hero_bg = (self.console_mode && self.details.is_none())
+            .then(|| self.render_deck_hero_backdrop());
         let checking_verification =
             self.active_verification().is_some() && self.compatibility.checking();
         let deck_menu_view = (self.console_mode && self.deck.menu_open)
@@ -2594,7 +2694,12 @@ impl Render for Launcher {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x000000))
+            .bg(if self.console_mode {
+                rgb(0x07080a)
+            } else {
+                rgb(0x000000)
+            })
+            .when_some(deck_hero_bg, |d, bg| d.child(bg))
             .font_family(if cfg!(windows) {
                 "Segoe UI"
             } else {

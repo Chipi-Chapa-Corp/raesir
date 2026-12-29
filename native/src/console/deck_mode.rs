@@ -1,5 +1,6 @@
 use crate::{
     Launcher,
+    artwork::HeroImages,
     console::{feedback::UiSound, glyphs::glyph_badge, osk::OskTarget},
     gamepad::{GlyphFamily, HapticCue, Pad},
     header::{BAR_HEIGHT, pill},
@@ -8,8 +9,10 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use raesir_backend::overlay::system::{
-    BluetoothDevice, NetworkStatus, PowerAction, SystemStatus, WifiNetwork, run_power_action,
+    BluetoothDevice, NetworkStatus, PowerAction, SystemStatus, WifiNetwork, in_gamescope_session,
+    run_power_action,
 };
+use std::collections::{HashMap, HashSet};
 
 pub const CONSOLE_TABS: [(u8, &str, &str); 5] = [
     (0, "all", "All"),
@@ -31,6 +34,8 @@ pub enum QamPage {
 pub struct DeckState {
     pub shelf_anim_seq: u64,
     pub shelf_slide_dir: f32,
+    pub hero_cache: HashMap<String, HeroImages>,
+    pub hero_pending: HashSet<String>,
     pub menu_anim_seq: u64,
     pub qam_anim_seq: u64,
     pub menu_open: bool,
@@ -157,10 +162,227 @@ impl Launcher {
         self.set_console_access(next, cx);
     }
 
+    pub(crate) fn console_focused_game(&self) -> Option<&crate::library::Game> {
+        let games = self.active_games();
+        let vis_pos = self
+            .desktop_pad
+            .focused_grid()
+            .unwrap_or(self.desktop_pad.last_grid);
+        let idx = self
+            .visible
+            .get(vis_pos)
+            .or_else(|| self.visible.first())
+            .copied()?;
+        games.get(idx)
+    }
+
+    pub(crate) fn request_console_focused_hero(&mut self, cx: &mut Context<Self>) {
+        let Some(source) = self.console_focused_game().map(|g| g.source.clone()) else {
+            return;
+        };
+        let key = source.key.clone();
+        if self.deck.hero_cache.contains_key(&key) || !self.deck.hero_pending.insert(key.clone()) {
+            return;
+        }
+        let backend = self.backend.clone();
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { crate::artwork::load_hero(&backend, &source) })
+                .await;
+            this.update(cx, |this, cx| {
+                this.deck.hero_pending.remove(&key);
+                this.deck.hero_cache.insert(key, loaded);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_deck_hero_backdrop(&self) -> AnyElement {
+        let focused_key = self.console_focused_game().map(|g| g.source.key.as_str());
+        let hero_img = focused_key
+            .and_then(|key| self.deck.hero_cache.get(key))
+            .and_then(|imgs| imgs.hero.clone());
+        let fallback_bg = focused_key
+            .and_then(|key| self.artwork_cache.peek(key))
+            .map(|ready| ready.background);
+
+        if let Some(hero) = hero_img {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(rems(32.))
+                .overflow_hidden()
+                .child(img(hero).size_full().object_fit(ObjectFit::Cover))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    90.,
+                    linear_color_stop(rgba(0x07080ad8), 0.),
+                    linear_color_stop(rgba(0x07080a22), 1.),
+                )))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgba(0x07080a44), 0.),
+                    linear_color_stop(rgba(0x07080aff), 1.),
+                )))
+                .into_any_element()
+        } else if let Some(bg) = fallback_bg {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(rems(32.))
+                .overflow_hidden()
+                .child(img(bg).size_full().object_fit(ObjectFit::Cover))
+                .child(div().absolute().inset_0().bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgba(0x07080a88), 0.),
+                    linear_color_stop(rgba(0x07080aff), 1.),
+                )))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        }
+    }
+
+    pub(crate) fn render_deck_hero_header(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let game = self.console_focused_game()?;
+        let key = game.source.key.clone();
+        let title = game.title.clone();
+        let is_installed = raesir_backend::catalog::local(&game.source.installations);
+        let can_mods = raesir_backend::mods::can_browse_mods(&game.source);
+        let hours = {
+            let steam_secs = u64::from(
+                game.source
+                    .steam_play_history
+                    .and_then(|h| h.minutes_played)
+                    .unwrap_or_default(),
+            ) * 60;
+            let secs = self
+                .backend
+                .local_playtime_seconds(&key)
+                .max(steam_secs);
+            (secs >= 60).then(|| {
+                let h = secs as f64 / 3600.0;
+                if h >= 10.0 {
+                    format!("{h:.0}h")
+                } else {
+                    format!("{h:.1}h")
+                }
+            })
+        };
+        let logo = self
+            .deck
+            .hero_cache
+            .get(&key)
+            .and_then(|imgs| imgs.logo.clone());
+
+        let launch_key = key.clone();
+        let mods_key = key.clone();
+        let play_label = if is_installed { "Play" } else { "Open" };
+
+        Some(
+            div()
+                .w_full()
+                .h(rems(12.0))
+                .pb(rems(0.9))
+                .flex()
+                .flex_col()
+                .justify_end()
+                .gap(rems(0.75))
+                .child(if let Some(logo) = logo {
+                    let (w, h) = logo_rems(&logo, 26., 5.2);
+                    div()
+                        .flex()
+                        .items_end()
+                        .child(
+                            img(logo)
+                                .w(rems(w))
+                                .h(rems(h))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .max_w(rems(38.))
+                        .truncate()
+                        .text_size(rems(2.25))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(theme::TEXT_HI))
+                        .child(title)
+                        .into_any_element()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(rems(0.6))
+                        .child(
+                            div()
+                                .id("deck-hero-play")
+                                .h(rems(2.9))
+                                .px(rems(1.35))
+                                .rounded_full()
+                                .bg(rgb(theme::TEXT_HI))
+                                .text_color(rgb(0x141618))
+                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                .font_weight(FontWeight::BOLD)
+                                .shadow(theme::floating_shadow())
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(rems(0.45))
+                                .child(icon("play").size(rems(1.15)).text_color(rgb(0x141618)))
+                                .child(play_label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if is_installed {
+                                        this.action(launch_key.clone(), "launch", cx);
+                                    } else {
+                                        this.open_details(&launch_key, cx);
+                                    }
+                                })),
+                        )
+                        .when(can_mods, |d| {
+                            d.child(
+                                pill()
+                                    .id("deck-hero-mods")
+                                    .h(rems(2.9))
+                                    .px(rems(0.95))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(rgba(theme::BAR_BG_ACTIVE)))
+                                    .gap(rems(0.45))
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme::TEXT_HI))
+                                    .child(icon("mods").size(rems(1.1)))
+                                    .child("Mods")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_mods(&mods_key, window, cx);
+                                    })),
+                            )
+                        })
+                        .when_some(hours, |d, hrs| {
+                            d.child(
+                                pill()
+                                    .h(rems(2.9))
+                                    .px(rems(0.85))
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                    .text_color(rgb(theme::TEXT_MID))
+                                    .child(hrs),
+                            )
+                        }),
+                ),
+        )
+    }
+
     pub(crate) fn on_deck_menu_pad(
         &mut self,
         pad: Pad,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let has_running = self.active_running_game().is_some();
@@ -257,7 +479,7 @@ impl Launcher {
                 } else {
                     let p_idx = idx - DECK_MENU_ITEMS.len();
                     if let Some(&(action, _)) = POWER_ACTIONS.get(p_idx) {
-                        self.request_power_action(action, cx);
+                        self.request_power_action(action, window, cx);
                     }
                 }
             }
@@ -265,9 +487,22 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn request_power_action(&mut self, action: PowerAction, cx: &mut Context<Self>) {
-        if matches!(action, PowerAction::Reboot | PowerAction::Shutdown)
-            && self.deck.power_confirm != Some(action)
+    pub(crate) fn request_power_action(
+        &mut self,
+        action: PowerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action == PowerAction::DesktopMode && !in_gamescope_session() {
+            self.deck.power_confirm = None;
+            self.deck.menu_open = false;
+            self.toggle_console_mode(window, cx);
+            return;
+        }
+        if matches!(
+            action,
+            PowerAction::DesktopMode | PowerAction::Reboot | PowerAction::Shutdown
+        ) && self.deck.power_confirm != Some(action)
         {
             self.deck.power_confirm = Some(action);
             cx.notify();
@@ -1974,8 +2209,8 @@ impl Launcher {
                             } else {
                                 rgb(theme::TEXT_HI)
                             }))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.request_power_action(action, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.request_power_action(action, window, cx);
                             }))
                     })),
             )
@@ -2246,6 +2481,13 @@ pub(crate) fn render_deck_topbar(
                 .child(sys_pill)
                 .child(menu_pill),
         )
+}
+
+fn logo_rems(logo: &RenderImage, max_w: f32, max_h: f32) -> (f32, f32) {
+    let sz = logo.size(0);
+    let ratio = (sz.width.0 as f32 / sz.height.0.max(1) as f32).clamp(0.4, 8.);
+    let h = max_h.min(max_w / ratio);
+    (h * ratio, h)
 }
 
 #[cfg(test)]

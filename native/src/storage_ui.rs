@@ -190,10 +190,14 @@ impl Launcher {
                                         }),
                                 )
                                 .child(
-                                    crate::header::button("close-storage-modal", "close", false)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_storage_modal(cx);
-                                        })),
+                                    crate::console::glyphs::modal_close_button(
+                                        "close-storage-modal",
+                                        console_active,
+                                        self.gamepad_family,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_storage_modal(cx);
+                                    })),
                                 ),
                         ),
                 )

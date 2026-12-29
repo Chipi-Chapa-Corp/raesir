@@ -640,13 +640,26 @@ impl Launcher {
                                     cx.notify();
                                 }),
                             ))
-                            .child(icon_btn("friends-close-btn", "close", 0.92).on_click(
-                                cx.listener(|this, _, _, cx| {
+                            .child(if self.console_mode {
+                                crate::console::glyphs::modal_close_button(
+                                    "friends-close-btn",
+                                    true,
+                                    self.gamepad_family,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.friends_panel.open = false;
                                     this.friends_panel.status_menu_open = false;
                                     cx.notify();
-                                }),
-                            )),
+                                }))
+                            } else {
+                                icon_btn("friends-close-btn", "close", 0.92).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.friends_panel.open = false;
+                                        this.friends_panel.status_menu_open = false;
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
                     ),
             )
             .when(self.friends_panel.status_menu_open && can_set_status, |d| {

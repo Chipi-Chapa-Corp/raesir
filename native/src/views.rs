@@ -278,6 +278,11 @@ impl Launcher {
                 d.bg(rgba(theme::FOCUSED))
             })
         };
+        let deck_hero = if self.console_mode {
+            self.render_deck_hero_header(cx)
+        } else {
+            None
+        };
         div()
             .w_full()
             .pt(rems(
@@ -286,10 +291,11 @@ impl Launcher {
                     + if self.console_mode { 0.55 } else { 0. },
             ))
             .px(rems(1.5))
-            .pb(rems(if volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() && app_update.is_none() && diagnostic_banner.is_none() { 0. } else { BANNER_GAP }))
+            .pb(rems(if deck_hero.is_none() && volumes.is_empty() && !xbox_notice && ferestre_setup.is_none() && epic_v2_banner.is_none() && app_update.is_none() && diagnostic_banner.is_none() { 0. } else { BANNER_GAP }))
             .flex()
             .flex_col()
             .gap(rems(0.5))
+            .when_some(deck_hero, |d, hero| d.child(hero))
             .when_some(diagnostic_banner, |d, banner| d.child(banner))
             .when_some(app_update, |d, state| {
                 let version = state.release().version.clone();

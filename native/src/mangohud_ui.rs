@@ -178,9 +178,13 @@ impl Launcher {
         let font_pct = (cfg.font_scale * 100.0).round() as i32;
         let opacity_pct = (cfg.opacity * 100.0).round() as i32;
 
+        let console_active = self.console_mode;
         modal(40., |panel| {
             panel
-                .max_h(relative(0.85))
+                .when(console_active, |p| {
+                    p.w(relative(0.86)).max_h(relative(0.92))
+                })
+                .when(!console_active, |p| p.max_h(relative(0.85)))
                 .child(
                     div()
                         .flex()
@@ -193,9 +197,14 @@ impl Launcher {
                                 .child("MangoHud"),
                         )
                         .child(
-                            crate::header::button("close-mangohud", "close", false).on_click(
-                                cx.listener(|this, _, _, cx| this.close_mangohud_settings(cx)),
-                            ),
+                            crate::console::glyphs::modal_close_button(
+                                "close-mangohud",
+                                console_active,
+                                self.gamepad_family,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_mangohud_settings(cx)
+                            })),
                         ),
                 )
                 .when(!state.install_state.available(), |d| {

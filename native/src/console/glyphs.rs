@@ -12,6 +12,21 @@ pub fn glyph_badge_compact(family: GlyphFamily, pad: Pad) -> Div {
     render_glyph(family, pad, true)
 }
 
+pub fn modal_close_button(
+    id: impl Into<ElementId>,
+    console_mode: bool,
+    family: GlyphFamily,
+) -> Stateful<Div> {
+    if console_mode {
+        div()
+            .id(id)
+            .cursor_pointer()
+            .child(glyph_badge(family, Pad::B))
+    } else {
+        crate::header::button(id, "close", false)
+    }
+}
+
 fn render_glyph(family: GlyphFamily, pad: Pad, compact: bool) -> Div {
     let label = family.button_label(pad);
     let bg = rgba(0xffffff20);

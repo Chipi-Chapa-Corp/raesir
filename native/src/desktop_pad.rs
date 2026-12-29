@@ -815,42 +815,156 @@ impl Launcher {
             return true;
         }
 
-        if self.game_settings.is_some() {
-            if pad == Pad::B {
-                self.close_game_settings(window, cx);
-                self.desktop_pad.return_to_grid(self.visible.len());
+        if let Some(state) = self.game_settings.as_mut() {
+            match pad {
+                Pad::Up | Pad::ScrollUp => {
+                    let off = state.scroll.offset();
+                    state
+                        .scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let off = state.scroll.offset();
+                    state.scroll.set_offset(point(off.x, off.y - px(110.)));
+                    cx.notify();
+                }
+                Pad::RB | Pad::RT => {
+                    let key = state.game_key.clone();
+                    self.close_game_settings(window, cx);
+                    self.open_launch_settings(key, cx);
+                    self.feedback(UiSound::TabRight, HapticCue::Tab);
+                }
+                Pad::LB | Pad::LT => {
+                    let game = std::sync::Arc::new(state.game.clone());
+                    self.close_game_settings(window, cx);
+                    self.open_replay_game_settings(game, cx);
+                    self.feedback(UiSound::TabLeft, HapticCue::Tab);
+                }
+                Pad::B => {
+                    self.close_game_settings(window, cx);
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    self.feedback(UiSound::Close, HapticCue::Back);
+                }
+                _ => {}
             }
             return true;
         }
 
-        if self.game_settings_modal.is_some() {
-            if pad == Pad::B {
-                self.save_and_close_launch_settings(cx);
-                self.desktop_pad.return_to_grid(self.visible.len());
+        if let Some(state) = self.game_settings_modal.as_mut() {
+            match pad {
+                Pad::Up | Pad::ScrollUp => {
+                    let off = state.scroll.offset();
+                    state
+                        .scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let off = state.scroll.offset();
+                    state.scroll.set_offset(point(off.x, off.y - px(110.)));
+                    cx.notify();
+                }
+                Pad::LB | Pad::LT => {
+                    let key = state.game.key.clone();
+                    self.save_and_close_launch_settings(cx);
+                    self.open_game_settings(&key, window, cx);
+                    self.feedback(UiSound::TabLeft, HapticCue::Tab);
+                }
+                Pad::RB | Pad::RT => {
+                    let game = std::sync::Arc::new(state.game.clone());
+                    self.save_and_close_launch_settings(cx);
+                    self.open_replay_game_settings(game, cx);
+                    self.feedback(UiSound::TabRight, HapticCue::Tab);
+                }
+                Pad::B => {
+                    self.save_and_close_launch_settings(cx);
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    self.feedback(UiSound::Close, HapticCue::Back);
+                }
+                _ => {}
             }
             return true;
         }
 
-        if self.proton_modal.is_some() {
-            if pad == Pad::B {
-                self.close_proton_manager(cx);
-                self.desktop_pad.return_to_grid(self.visible.len());
+        if let Some(state) = self.proton_modal.as_mut() {
+            match pad {
+                Pad::Up | Pad::ScrollUp => {
+                    let off = state.scroll.offset();
+                    state
+                        .scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let off = state.scroll.offset();
+                    state.scroll.set_offset(point(off.x, off.y - px(110.)));
+                    cx.notify();
+                }
+                Pad::B => {
+                    self.close_proton_manager(cx);
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    self.feedback(UiSound::Close, HapticCue::Back);
+                }
+                _ => {}
             }
             return true;
         }
 
-        if self.mangohud_modal.is_some() {
-            if pad == Pad::B {
-                self.close_mangohud_settings(cx);
-                self.desktop_pad.return_to_grid(self.visible.len());
+        if let Some(state) = self.mangohud_modal.as_mut() {
+            match pad {
+                Pad::Up | Pad::ScrollUp => {
+                    let off = state.scroll.offset();
+                    state
+                        .scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let off = state.scroll.offset();
+                    state.scroll.set_offset(point(off.x, off.y - px(110.)));
+                    cx.notify();
+                }
+                Pad::B => {
+                    self.close_mangohud_settings(cx);
+                    self.desktop_pad.return_to_grid(self.visible.len());
+                    self.feedback(UiSound::Close, HapticCue::Back);
+                }
+                _ => {}
             }
             return true;
         }
 
-        if self.replay_game_settings.is_some() {
-            if pad == Pad::B {
-                self.replay_game_settings = None;
-                cx.notify();
+        if let Some(game) = self.replay_game_settings.clone() {
+            match pad {
+                Pad::Up | Pad::ScrollUp => {
+                    let off = self.replay_game_settings_scroll.offset();
+                    self.replay_game_settings_scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let off = self.replay_game_settings_scroll.offset();
+                    self.replay_game_settings_scroll
+                        .set_offset(point(off.x, off.y - px(110.)));
+                    cx.notify();
+                }
+                Pad::LB | Pad::LT => {
+                    self.replay_game_settings = None;
+                    self.open_launch_settings(game.key.clone(), cx);
+                    self.feedback(UiSound::TabLeft, HapticCue::Tab);
+                }
+                Pad::RB | Pad::RT => {
+                    self.replay_game_settings = None;
+                    self.open_game_settings(&game.key, window, cx);
+                    self.feedback(UiSound::TabRight, HapticCue::Tab);
+                }
+                Pad::B => {
+                    self.replay_game_settings = None;
+                    self.feedback(UiSound::Close, HapticCue::Back);
+                    cx.notify();
+                }
+                _ => {}
             }
             return true;
         }
@@ -858,15 +972,32 @@ impl Launcher {
         if self.overlay_modal_open {
             if pad == Pad::B {
                 self.overlay_modal_open = false;
+                self.feedback(UiSound::Close, HapticCue::Back);
                 cx.notify();
             }
             return true;
         }
 
         if self.replay_modal_open {
-            if pad == Pad::B {
-                self.replay_modal_open = false;
-                cx.notify();
+            match pad {
+                Pad::Up | Pad::ScrollUp => {
+                    let off = self.replay_scroll.offset();
+                    self.replay_scroll
+                        .set_offset(point(off.x, (off.y + px(110.)).min(px(0.))));
+                    cx.notify();
+                }
+                Pad::Down | Pad::ScrollDown => {
+                    let off = self.replay_scroll.offset();
+                    self.replay_scroll
+                        .set_offset(point(off.x, off.y - px(110.)));
+                    cx.notify();
+                }
+                Pad::B => {
+                    self.replay_modal_open = false;
+                    self.feedback(UiSound::Close, HapticCue::Back);
+                    cx.notify();
+                }
+                _ => {}
             }
             return true;
         }
@@ -1096,7 +1227,23 @@ impl Launcher {
                     self.feedback(UiSound::Move, HapticCue::Tick);
                     if let DesktopFocus::Grid(vis_pos) = self.desktop_pad.focus {
                         let row = 1 + vis_pos / self.columns.max(1);
-                        self.rows.scroll_to_reveal_item(row);
+                        if row == 1 {
+                            self.rows.scroll_to(ListOffset {
+                                item_ix: 0,
+                                offset_in_item: px(0.),
+                            });
+                        } else if pad == Pad::Up && row <= self.rows.logical_scroll_top().item_ix + 1
+                        {
+                            self.rows.scroll_to(ListOffset {
+                                item_ix: row - 1,
+                                offset_in_item: px(0.),
+                            });
+                        } else {
+                            self.rows.scroll_to_reveal_item(row);
+                        }
+                        if self.console_mode {
+                            self.request_console_focused_hero(cx);
+                        }
                         if let Some(&game_idx) = self.visible.get(vis_pos) {
                             self.card_tilt.hover_at(
                                 game_idx as u64,
@@ -1109,7 +1256,10 @@ impl Launcher {
                         }
                     } else {
                         self.card_tilt.clear();
-                        self.rows.scroll_to_reveal_item(0);
+                        self.rows.scroll_to(ListOffset {
+                            item_ix: 0,
+                            offset_in_item: px(0.),
+                        });
                     }
                     cx.notify();
                 } else {
@@ -1118,7 +1268,14 @@ impl Launcher {
             }
             Pad::ScrollUp => {
                 let cur = self.rows.logical_scroll_top().item_ix;
-                self.rows.scroll_to_reveal_item(cur.saturating_sub(1));
+                if cur <= 1 {
+                    self.rows.scroll_to(ListOffset {
+                        item_ix: 0,
+                        offset_in_item: px(0.),
+                    });
+                } else {
+                    self.rows.scroll_to_reveal_item(cur - 1);
+                }
                 cx.notify();
             }
             Pad::ScrollDown => {

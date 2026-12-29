@@ -71,22 +71,32 @@ impl Launcher {
         let meta_key = key.clone();
         let launch_key = key.clone();
 
+        let console_active = self.console_mode;
+        let console_glyphs = console_active.then_some(self.gamepad_family);
+        let family = self.gamepad_family;
         modal(GAME_SETTINGS_MODAL_WIDTH, |dialog| {
             dialog
-                .max_h(relative(0.88))
+                .when(console_active, |d| {
+                    d.w(relative(0.86)).max_h(relative(0.92))
+                })
+                .when(!console_active, |d| d.max_h(relative(0.88)))
                 .gap(rems(0.85))
                 .child(game_settings_header(
                     game.title.clone(),
                     store_display(&game.store),
-                    crate::header::button("close-replay-game-settings", "close", false).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.replay_game_settings = None;
-                            cx.notify();
-                        }),
-                    ),
+                    crate::console::glyphs::modal_close_button(
+                        "close-replay-game-settings",
+                        console_active,
+                        family,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.replay_game_settings = None;
+                        cx.notify();
+                    })),
                 ))
                 .child(game_settings_tab_bar(
                     GameSettingsTab::Replay,
+                    console_glyphs,
                     move |this, window, cx| {
                         this.replay_game_settings = None;
                         this.open_game_settings(&meta_key, window, cx);
