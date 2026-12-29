@@ -30,10 +30,22 @@ pub enum QamPage {
     Bluetooth,
 }
 
+pub(crate) const PLAY_HOLD_DURATION: std::time::Duration = std::time::Duration::from_millis(380);
+
+pub struct PlayHoldState {
+    pub game_key: String,
+    pub anim_seq: u64,
+    _task: Task<()>,
+    pub(crate) key_release_task: Option<Task<()>>,
+}
+
 #[derive(Default)]
 pub struct DeckState {
     pub shelf_anim_seq: u64,
     pub shelf_slide_dir: f32,
+    pub play_hold_seq: u64,
+    pub play_hold: Option<PlayHoldState>,
+    pub play_hold_cooldown: Option<std::time::Instant>,
     pub hero_cache: HashMap<String, HeroImages>,
     pub hero_pending: HashSet<String>,
     pub menu_anim_seq: u64,
@@ -249,11 +261,116 @@ impl Launcher {
         }
     }
 
+    pub(crate) fn console_primary_action(&self, game: &crate::library::Game) -> Option<&'static str> {
+        let scope = self.library_scope();
+        let installed_here = game.installed(scope, self.host) == 1;
+        if installed_here && game.source.launch.is_some() {
+            Some("launch")
+        } else if scope != 2 && raesir_backend::actions::can_install(&game.source) {
+            Some("install")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn start_play_hold(
+        &mut self,
+        game_key: String,
+        action: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(hold) = self.deck.play_hold.as_mut()
+            && hold.game_key == game_key
+        {
+            hold.key_release_task = None;
+            return;
+        }
+        if self
+            .deck
+            .play_hold_cooldown
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(600))
+        {
+            return;
+        }
+        self.deck.play_hold_cooldown = None;
+        self.deck.play_hold_seq = self.deck.play_hold_seq.wrapping_add(1);
+        let anim_seq = self.deck.play_hold_seq;
+        let launch_key = game_key.clone();
+        self.feedback(UiSound::Move, HapticCue::Tick);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PLAY_HOLD_DURATION).await;
+            this.update(cx, |this, cx| {
+                if !this
+                    .deck
+                    .play_hold
+                    .as_ref()
+                    .is_some_and(|h| h.anim_seq == anim_seq)
+                {
+                    return;
+                }
+                this.deck.play_hold = None;
+                this.deck.play_hold_cooldown = Some(std::time::Instant::now());
+                this.feedback(UiSound::Confirm, HapticCue::Confirm);
+                this.action(launch_key, action, cx);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.deck.play_hold = Some(PlayHoldState {
+            game_key,
+            anim_seq,
+            _task: task,
+            key_release_task: None,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn defer_keyboard_play_hold_release(&mut self, cx: &mut Context<Self>) {
+        let Some(anim_seq) = self.deck.play_hold.as_ref().map(|h| h.anim_seq) else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(25))
+                .await;
+            this.update(cx, |this, cx| {
+                if this
+                    .deck
+                    .play_hold
+                    .as_ref()
+                    .is_some_and(|h| h.anim_seq == anim_seq)
+                {
+                    this.finish_play_hold_as_tap(cx);
+                }
+            })
+            .ok();
+        });
+        if let Some(hold) = self.deck.play_hold.as_mut() {
+            hold.key_release_task = Some(task);
+        }
+    }
+
+    pub(crate) fn finish_play_hold_as_tap(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(hold) = self.deck.play_hold.take() else {
+            return false;
+        };
+        self.feedback(UiSound::Confirm, HapticCue::Confirm);
+        self.open_details(&hold.game_key, cx);
+        true
+    }
+
+    pub(crate) fn cancel_play_hold(&mut self, cx: &mut Context<Self>) {
+        self.deck.play_hold_cooldown = None;
+        if self.deck.play_hold.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn render_deck_hero_header(&self, cx: &mut Context<Self>) -> Option<Div> {
         let game = self.console_focused_game()?;
         let key = game.source.key.clone();
         let title = game.title.clone();
-        let is_installed = raesir_backend::catalog::local(&game.source.installations);
+        let primary_action = self.console_primary_action(game);
         let can_mods = raesir_backend::mods::can_browse_mods(&game.source);
         let hours = {
             let steam_secs = u64::from(
@@ -283,7 +400,18 @@ impl Launcher {
 
         let launch_key = key.clone();
         let mods_key = key.clone();
-        let play_label = if is_installed { "Play" } else { "Open" };
+        let (play_icon, play_label) = match primary_action {
+            Some("launch") => ("play", "Play"),
+            Some("install") => ("install", "Install"),
+            _ => ("play", "Open"),
+        };
+        let hold_anim_seq = self
+            .deck
+            .play_hold
+            .as_ref()
+            .filter(|h| h.game_key == key)
+            .map(|h| h.anim_seq);
+        let a_label = self.gamepad_family.button_label(Pad::A);
 
         Some(
             div()
@@ -324,8 +452,10 @@ impl Launcher {
                         .child(
                             div()
                                 .id("deck-hero-play")
+                                .relative()
+                                .overflow_hidden()
                                 .h(rems(2.9))
-                                .px(rems(1.35))
+                                .px(rems(1.25))
                                 .rounded_full()
                                 .bg(rgb(theme::TEXT_HI))
                                 .text_color(rgb(0x141618))
@@ -335,12 +465,77 @@ impl Launcher {
                                 .cursor_pointer()
                                 .flex()
                                 .items_center()
-                                .gap(rems(0.45))
-                                .child(icon("play").size(rems(1.15)).text_color(rgb(0x141618)))
-                                .child(play_label)
+                                .when_some(hold_anim_seq, |d, seq| {
+                                    d.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .bottom_0()
+                                            .left_0()
+                                            .rounded_full()
+                                            .bg(rgb(theme::ACCENT))
+                                            .with_animation(
+                                                ("deck-play-hold", seq),
+                                                Animation::new(PLAY_HOLD_DURATION)
+                                                    .with_easing(linear),
+                                                |bar, p| bar.w(relative(p)),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex()
+                                        .items_center()
+                                        .gap(rems(0.5))
+                                        .child(
+                                            icon(play_icon)
+                                                .size(rems(1.15))
+                                                .text_color(rgb(0x141618)),
+                                        )
+                                        .child(play_label)
+                                        .when(primary_action.is_some(), |d| {
+                                            d.child(
+                                                div()
+                                                    .ml(rems(0.15))
+                                                    .pl(rems(0.45))
+                                                    .pr(rems(0.25))
+                                                    .h(rems(1.85))
+                                                    .rounded_full()
+                                                    .bg(rgba(0x1416181a))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(rems(0.3))
+                                                    .child(
+                                                        div()
+                                                            .text_size(rems(
+                                                                crate::CARD_TITLE_FONT_SIZE,
+                                                            ))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgba(0x141618b8))
+                                                            .child("Hold"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .size(rems(1.45))
+                                                            .rounded_full()
+                                                            .bg(rgba(0x141618cc))
+                                                            .text_color(rgb(theme::TEXT_HI))
+                                                            .text_size(rems(
+                                                                crate::CARD_TITLE_FONT_SIZE,
+                                                            ))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .child(a_label),
+                                                    ),
+                                            )
+                                        }),
+                                )
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_installed {
-                                        this.action(launch_key.clone(), "launch", cx);
+                                    if let Some(kind) = primary_action {
+                                        this.action(launch_key.clone(), kind, cx);
                                     } else {
                                         this.open_details(&launch_key, cx);
                                     }

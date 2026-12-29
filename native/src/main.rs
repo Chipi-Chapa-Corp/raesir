@@ -1180,6 +1180,7 @@ impl Launcher {
             self.deck.menu_open = false;
             self.deck.qam_open = false;
             self.deck.power_confirm = None;
+            self.deck.play_hold = None;
             self.desktop_pad.hide();
         }
         self.rows.remeasure_items(0..1);
@@ -1338,6 +1339,7 @@ impl Launcher {
             }
             gamepad::PadEvent::Disconnected { remaining } => {
                 self.gamepad_family = remaining.map_or(gamepad::GlyphFamily::Xbox, |(_, f)| f);
+                self.cancel_play_hold(cx);
                 cx.notify();
             }
             gamepad::PadEvent::Press(pad) => {
@@ -1346,6 +1348,22 @@ impl Launcher {
                 }
                 self.dispatch_pad(pad, window, cx);
             }
+            gamepad::PadEvent::Release(pad) => {
+                if !window.is_window_active() || self.closing {
+                    return;
+                }
+                self.dispatch_pad_release(pad, cx);
+            }
+        }
+    }
+
+    pub(crate) fn dispatch_pad_release(
+        &mut self,
+        pad: gamepad::Pad,
+        cx: &mut Context<Self>,
+    ) {
+        if pad == gamepad::Pad::A {
+            self.finish_play_hold_as_tap(cx);
         }
     }
 
@@ -1355,6 +1373,9 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if pad != gamepad::Pad::A {
+            self.cancel_play_hold(cx);
+        }
         if !self.lan_share_pending.is_empty() {
             match pad {
                 gamepad::Pad::A => self.approve_next_lan_command(cx),
@@ -2971,7 +2992,13 @@ impl Render for Launcher {
                     && !this.search.focus_handle(cx).is_focused(window)
                     && let Some(pad) = gamepad::pad_from_key(key)
                 {
-                    this.dispatch_pad(pad, window, cx);
+                    if event.is_held && pad == gamepad::Pad::A {
+                        if let Some(hold) = this.deck.play_hold.as_mut() {
+                            hold.key_release_task = None;
+                        }
+                    } else {
+                        this.dispatch_pad(pad, window, cx);
+                    }
                     cx.stop_propagation();
                     return;
                 }
@@ -3125,6 +3152,14 @@ impl Render for Launcher {
                     this.menu = false;
                     window.focus(&this.focus, cx);
                     cx.notify();
+                }
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                if this.console_mode
+                    && !this.search.focus_handle(cx).is_focused(window)
+                    && gamepad::pad_from_key(&event.keystroke) == Some(gamepad::Pad::A)
+                {
+                    this.defer_keyboard_play_hold_release(cx);
                 }
             }))
             .on_mouse_move(cx.listener(|this, _, _, cx| {

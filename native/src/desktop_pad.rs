@@ -1285,22 +1285,32 @@ impl Launcher {
                 cx.notify();
             }
             Pad::A => {
-                self.feedback(UiSound::Confirm, HapticCue::Confirm);
                 match self.desktop_pad.focus {
                     DesktopFocus::Grid(vis_pos) => {
                         if let Some(&game_idx) = self.visible.get(vis_pos)
                             && let Some(game) = self.active_games().get(game_idx)
                         {
                             let key = game.source.key.clone();
-                            self.open_details(&key, cx);
+                            let primary = self
+                                .console_mode
+                                .then(|| self.console_primary_action(game))
+                                .flatten();
+                            if let Some(kind) = primary {
+                                self.start_play_hold(key, kind, cx);
+                            } else {
+                                self.feedback(UiSound::Confirm, HapticCue::Confirm);
+                                self.open_details(&key, cx);
+                            }
                         }
                     }
                     DesktopFocus::Banner(idx) => {
+                        self.feedback(UiSound::Confirm, HapticCue::Confirm);
                         if let Some(action) = banner_actions.get(idx).cloned() {
                             self.run_banner_action(action, cx);
                         }
                     }
                     DesktopFocus::Header(idx) => {
+                        self.feedback(UiSound::Confirm, HapticCue::Confirm);
                         if let Some(&target) = header_list.get(idx) {
                             self.activate_header_target(target, window, cx);
                         }

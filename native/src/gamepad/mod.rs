@@ -186,6 +186,7 @@ impl GlyphFamily {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PadEvent {
     Press(Pad),
+    Release(Pad),
     Connected {
         name: String,
         family: GlyphFamily,
@@ -366,7 +367,7 @@ impl Translator {
             RawEvent::Button(button, false) => {
                 let pad = button_to_pad(button, swap_ab);
                 self.repeater.release(pad);
-                None
+                Some(PadEvent::Release(pad))
             }
             RawEvent::Axis(axis, value) => {
                 match axis {
@@ -566,8 +567,16 @@ mod tests {
             Some(PadEvent::Press(Pad::A))
         );
         assert_eq!(
+            tr.event(RawEvent::Button(PadButton::East, false), t),
+            Some(PadEvent::Release(Pad::A))
+        );
+        assert_eq!(
             tr.event(RawEvent::Button(PadButton::South, true), t),
             Some(PadEvent::Press(Pad::B))
+        );
+        assert_eq!(
+            tr.event(RawEvent::Button(PadButton::South, false), t),
+            Some(PadEvent::Release(Pad::B))
         );
         assert_eq!(
             tr.event(RawEvent::Axis(StickAxis::LeftY, 0.8), t),
