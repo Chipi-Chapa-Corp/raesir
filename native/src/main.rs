@@ -2160,8 +2160,12 @@ impl Launcher {
             .focused_grid()
             .and_then(|pos| self.visible.get(pos).copied())
             == Some(i);
-        let actions =
-            (can_uninstall || show_modded || has_primary || store_card_action.is_some()).then(|| {
+        let show_card_actions = if self.console_mode {
+            play_button.is_some() || working.is_some()
+        } else {
+            can_uninstall || show_modded || has_primary || store_card_action.is_some()
+        };
+        let actions = show_card_actions.then(|| {
                 div()
                     .when(can_uninstall && !self.console_mode, |d| {
                         d.child(
@@ -2213,7 +2217,9 @@ impl Launcher {
                             })),
                         )
                     })
-                    .when_some(store_card_action, |d, card_action| match card_action {
+                    .when_some(
+                        (!self.console_mode).then_some(store_card_action).flatten(),
+                        |d, card_action| match card_action {
                         StoreCardAction::SteamFreeInstall {
                             offer_key,
                             appid,
