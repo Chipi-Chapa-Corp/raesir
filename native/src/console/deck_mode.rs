@@ -30,6 +30,48 @@ pub enum QamPage {
     Bluetooth,
 }
 
+#[derive(Clone)]
+pub(crate) enum ConsolePrimaryAction {
+    Launch,
+    Install,
+    SteamFreeInstall {
+        offer_key: String,
+        appid: u32,
+        title: String,
+    },
+    EpicV2Checkout {
+        offer_key: String,
+        namespace: String,
+        offer_id: String,
+        title: String,
+        price: Option<String>,
+    },
+    OpenStore {
+        url: String,
+        price: Option<String>,
+    },
+}
+
+impl ConsolePrimaryAction {
+    fn icon(&self) -> &'static str {
+        match self {
+            Self::Launch => "play",
+            Self::Install | Self::SteamFreeInstall { .. } => "install",
+            Self::EpicV2Checkout { .. } | Self::OpenStore { .. } => "store",
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Launch => "Play".into(),
+            Self::Install => "Install".into(),
+            Self::SteamFreeInstall { .. } => "Install free".into(),
+            Self::EpicV2Checkout { price, .. } => price.clone().unwrap_or_else(|| "Store".into()),
+            Self::OpenStore { price, .. } => price.clone().unwrap_or_else(|| "Store".into()),
+        }
+    }
+}
+
 pub(crate) const PLAY_HOLD_DURATION: std::time::Duration = std::time::Duration::from_millis(380);
 
 pub struct PlayHoldState {
@@ -261,22 +303,145 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn console_primary_action(&self, game: &crate::library::Game) -> Option<&'static str> {
+    pub(crate) fn console_primary_action(
+        &self,
+        game: &crate::library::Game,
+    ) -> Option<ConsolePrimaryAction> {
         let scope = self.library_scope();
         let installed_here = game.installed(scope, self.host) == 1;
         if installed_here && game.source.launch.is_some() {
-            Some("launch")
-        } else if scope != 2 && raesir_backend::actions::can_install(&game.source) {
-            Some("install")
-        } else {
-            None
+            return Some(ConsolePrimaryAction::Launch);
+        }
+        if scope != 2 && raesir_backend::actions::can_install(&game.source) {
+            return Some(ConsolePrimaryAction::Install);
+        }
+        if let Some(listing) = self
+            .in_store_mode()
+            .then(|| self.store_listings.get(&game.source.key))
+            .flatten()
+        {
+            if self.steam_claim_available
+                && let Some(offer) = listing.offers.iter().find(|offer| {
+                    offer.game.store == "steam"
+                        && !offer.owned_on_store
+                        && !matches!(
+                            offer.eligibility.verdict,
+                            raesir_backend::store_search::EligibilityVerdict::Incompatible
+                                | raesir_backend::store_search::EligibilityVerdict::Unavailable
+                        )
+                        && offer.price.as_ref().is_some_and(|p| p.is_free)
+                        && offer.game.id.parse::<u32>().is_ok()
+                })
+                && let Ok(appid) = offer.game.id.parse::<u32>()
+            {
+                return Some(ConsolePrimaryAction::SteamFreeInstall {
+                    offer_key: offer.game.key.clone(),
+                    appid,
+                    title: offer.game.title.clone(),
+                });
+            }
+            if self.epic_v2_checkout_available
+                && let Some(offer) = listing.offers.iter().find(|offer| {
+                    offer.game.store == "epic_v2"
+                        && !offer.owned_on_store
+                        && !matches!(
+                            offer.eligibility.verdict,
+                            raesir_backend::store_search::EligibilityVerdict::Incompatible
+                                | raesir_backend::store_search::EligibilityVerdict::Unavailable
+                        )
+                        && offer.epic_namespace.is_some()
+                })
+                && let Some(namespace) = offer.epic_namespace.clone()
+            {
+                let price = offer.price.as_ref().map(|p| {
+                    if p.is_free {
+                        "Get free".into()
+                    } else {
+                        p.formatted.clone()
+                    }
+                });
+                return Some(ConsolePrimaryAction::EpicV2Checkout {
+                    offer_key: offer.game.key.clone(),
+                    namespace,
+                    offer_id: offer.game.id.clone(),
+                    title: offer.game.title.clone(),
+                    price,
+                });
+            }
+            if let Some(offer) = listing.offers.iter().find(|offer| {
+                matches!(
+                    offer.game.store_page.as_ref().map(|a| &a.target),
+                    Some(raesir_backend::model::ActionTarget::Url { .. })
+                )
+            }) && let Some(raesir_backend::model::ActionTarget::Url { url }) =
+                offer.game.store_page.as_ref().map(|a| &a.target)
+            {
+                let price = if offer.owned_on_store {
+                    Some("Store".into())
+                } else {
+                    offer.price.as_ref().map(|p| {
+                        if p.is_free {
+                            "Free".into()
+                        } else {
+                            p.formatted.clone()
+                        }
+                    })
+                };
+                return Some(ConsolePrimaryAction::OpenStore {
+                    url: url.clone(),
+                    price,
+                });
+            }
+        }
+        if let Some(raesir_backend::model::ActionTarget::Url { url }) =
+            game.source.store_page.as_ref().map(|a| &a.target)
+        {
+            return Some(ConsolePrimaryAction::OpenStore {
+                url: url.clone(),
+                price: None,
+            });
+        }
+        None
+    }
+
+    pub(crate) fn run_console_primary_action(
+        &mut self,
+        game_key: String,
+        action: ConsolePrimaryAction,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ConsolePrimaryAction::Launch => self.action(game_key, "launch", cx),
+            ConsolePrimaryAction::Install => self.action(game_key, "install", cx),
+            ConsolePrimaryAction::SteamFreeInstall {
+                offer_key,
+                appid,
+                title,
+            } => self.claim_steam_free(offer_key, appid, true, title, cx),
+            ConsolePrimaryAction::EpicV2Checkout {
+                offer_key,
+                namespace,
+                offer_id,
+                title,
+                ..
+            } => self.checkout_epic_v2(offer_key, namespace, offer_id, title, cx),
+            ConsolePrimaryAction::OpenStore { url, .. } => {
+                if std::env::var_os("RAESIR_DISABLE_ACTIONS").is_none() {
+                    cx.open_url(&url);
+                } else {
+                    self.notice(
+                        "Client actions are disabled in this diagnostic profile".into(),
+                        cx,
+                    );
+                }
+            }
         }
     }
 
     pub(crate) fn start_play_hold(
         &mut self,
         game_key: String,
-        action: &'static str,
+        action: ConsolePrimaryAction,
         cx: &mut Context<Self>,
     ) {
         if let Some(hold) = self.deck.play_hold.as_mut()
@@ -311,7 +476,7 @@ impl Launcher {
                 this.deck.play_hold = None;
                 this.deck.play_hold_cooldown = Some(std::time::Instant::now());
                 this.feedback(UiSound::Confirm, HapticCue::Confirm);
-                this.action(launch_key, action, cx);
+                this.run_console_primary_action(launch_key, action, cx);
                 cx.notify();
             })
             .ok();
@@ -400,11 +565,6 @@ impl Launcher {
 
         let launch_key = key.clone();
         let mods_key = key.clone();
-        let (play_icon, play_label) = match primary_action {
-            Some("launch") => ("play", "Play"),
-            Some("install") => ("install", "Install"),
-            _ => ("play", "Open"),
-        };
         let hold_anim_seq = self
             .deck
             .play_hold
@@ -449,53 +609,55 @@ impl Launcher {
                         .flex()
                         .items_center()
                         .gap(rems(0.6))
-                        .child(
-                            div()
-                                .id("deck-hero-play")
-                                .relative()
-                                .overflow_hidden()
-                                .h(rems(2.9))
-                                .px(rems(1.25))
-                                .rounded_full()
-                                .bg(rgb(theme::TEXT_HI))
-                                .text_color(rgb(0x141618))
-                                .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
-                                .font_weight(FontWeight::BOLD)
-                                .shadow(theme::floating_shadow())
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .when_some(hold_anim_seq, |d, seq| {
-                                    d.child(
-                                        div()
-                                            .absolute()
-                                            .top_0()
-                                            .bottom_0()
-                                            .left_0()
-                                            .rounded_full()
-                                            .bg(rgb(theme::ACCENT))
-                                            .with_animation(
-                                                ("deck-play-hold", seq),
-                                                Animation::new(PLAY_HOLD_DURATION)
-                                                    .with_easing(linear),
-                                                |bar, p| bar.w(relative(p)),
-                                            ),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex()
-                                        .items_center()
-                                        .gap(rems(0.5))
-                                        .child(
-                                            icon(play_icon)
-                                                .size(rems(1.15))
-                                                .text_color(rgb(0x141618)),
+                        .when_some(primary_action, |d, primary| {
+                            let play_icon = primary.icon();
+                            let play_label = primary.label();
+                            d.child(
+                                div()
+                                    .id("deck-hero-play")
+                                    .relative()
+                                    .overflow_hidden()
+                                    .h(rems(2.9))
+                                    .px(rems(1.25))
+                                    .rounded_full()
+                                    .bg(rgb(theme::TEXT_HI))
+                                    .text_color(rgb(0x141618))
+                                    .text_size(rems(crate::CARD_TITLE_FONT_SIZE))
+                                    .font_weight(FontWeight::BOLD)
+                                    .shadow(theme::floating_shadow())
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .when_some(hold_anim_seq, |d, seq| {
+                                        d.child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .rounded_full()
+                                                .bg(rgb(theme::ACCENT))
+                                                .with_animation(
+                                                    ("deck-play-hold", seq),
+                                                    Animation::new(PLAY_HOLD_DURATION)
+                                                        .with_easing(linear),
+                                                    |bar, p| bar.w(relative(p)),
+                                                ),
                                         )
-                                        .child(play_label)
-                                        .when(primary_action.is_some(), |d| {
-                                            d.child(
+                                    })
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
+                                            .gap(rems(0.5))
+                                            .child(
+                                                icon(play_icon)
+                                                    .size(rems(1.15))
+                                                    .text_color(rgb(0x141618)),
+                                            )
+                                            .child(play_label)
+                                            .child(
                                                 div()
                                                     .ml(rems(0.15))
                                                     .pl(rems(0.45))
@@ -530,17 +692,17 @@ impl Launcher {
                                                             .justify_center()
                                                             .child(a_label),
                                                     ),
-                                            )
-                                        }),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(kind) = primary_action {
-                                        this.action(launch_key.clone(), kind, cx);
-                                    } else {
-                                        this.open_details(&launch_key, cx);
-                                    }
-                                })),
-                        )
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_console_primary_action(
+                                            launch_key.clone(),
+                                            primary.clone(),
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
                         .when(can_mods, |d| {
                             d.child(
                                 pill()
